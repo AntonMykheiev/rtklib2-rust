@@ -12,7 +12,10 @@ URL:      https://github.com/rtklibexplorer/RTKLIB
 Tag:      v2.5.1
 Commit:   62d4677ed8425a4e2748c6d390b500d1afb493fc
 
-Clone commands (the folder reference/ is local and ignored by Git):
+Run the clone commands and the build command from the repository root. The folder
+reference/ is local and ignored by Git.
+
+Clone commands:
 
   git clone https://github.com/rtklibexplorer/RTKLIB.git reference/RTKLIB-EX
   git -C reference/RTKLIB-EX checkout 62d4677ed8425a4e2748c6d390b500d1afb493fc
