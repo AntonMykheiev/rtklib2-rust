@@ -83,3 +83,33 @@ Run spp_gps_0759
               milestone.
               No status file is made (no -y option) and no trace file is made (no -x
               option). The trace has the run time in it, so two runs differ.
+
+Run spp_gps_0759_trace
+  Purpose:    the same run as spp_gps_0759 with the trace on (-x 4). The stored extract
+              of the trace checks the steps inside the program, not only the final .pos.
+  Command:    <bin>/rnx2rtkp -x 4 -p 0 -sys G -o <out>/spp_gps_0759.pos testdata/rinex/07590920.05o testdata/rinex/07590920.05n
+  Filter:     grep -E '^(4 readrnxobs: nobs=|4 uniqeph: n=|3 satposs : teph=|4 satposs: |2 [0-9:.]+: point pos error)' <out>/spp_gps_0759.pos.trace > testdata/reference/spp_gps_0759_trace.txt
+  Stored:     testdata/reference/spp_gps_0759_trace.txt. It is the exact output of the
+              filter, not edited. It has 1075 lines. The kept line kinds are:
+              - 1 line "4 readrnxobs: nobs=948 stat=1": the number of satellite
+                records read (readrnxobs in src/rinex.c).
+              - 1 line "4 uniqeph: n=162": the number of GPS ephemerides after sort and
+                removal of doubles (uniqeph in src/rtkcmn.c).
+              - 120 lines "3 satposs : teph=...": one per epoch, with the time and the
+                number of satellite records (satposs in src/ephemeris.c).
+              - 948 lines "4 satposs: ...": one per satellite with a pseudorange and an
+                ephemeris. Each has the satellite number, the fraction of the
+                transmission time, the clock correction used, the pseudorange, the
+                ECEF position, the clock with relativity and the ephemeris variance
+                (satposs in src/ephemeris.c).
+              - 5 lines "2 hh:mm:ss.ss: point pos error (...)": one per epoch without
+                a solution (rtkpos in src/rtkpos.c, with the message of pntpos in
+                src/pntpos.c).
+  Not stored: <out>/spp_gps_0759.pos.trace, the full trace. It is large and has lines
+              with the run time in milliseconds, so two runs differ.
+              <out>/spp_gps_0759.pos. It is byte equal to the stored spp_gps_0759.pos.
+              <out>/spp_gps_0759_events.pos. It has only header lines, as for the
+              first run.
+              rnx2rtkp.trace in the working folder. With -x the program opens it before
+              it opens the trace file of the output. Delete rnx2rtkp.trace from the
+              working folder after the run.
