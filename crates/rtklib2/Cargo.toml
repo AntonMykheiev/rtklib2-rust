@@ -1,0 +1,8 @@
+[package]
+name = "rtklib2"
+description = "The main crate of a Rust rewrite of RTKLIB, with no API yet."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
