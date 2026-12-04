@@ -1,0 +1,33 @@
+# Operating-system metadata.
+.DS_Store
+._*
+
+# Local credentials.
+.env
+.env.*
+!.env.example
+
+# Agent rules, role guides, skills, workflow docs and study notes.
+# They are local files of the main checkout and are not part of the library.
+/CLAUDE.md
+/AGENTS.md
+/RTKLIB_REPORT.md
+/agents/
+/.agents/
+/.claude/
+/docs/engineering/
+/docs/superpowers/
+.mcp.json
+
+# No Markdown files in the repository, except the README.
+*.md
+!/README.md
+
+# Clone of the C reference source and programs built from it.
+/reference/
+
+# Cargo build output.
+/target/
+
+# Task worktrees.
+/.worktrees/
