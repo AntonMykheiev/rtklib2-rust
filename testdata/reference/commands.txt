@@ -1,0 +1,82 @@
+Reference output of the C program rnx2rtkp
+===========================================
+
+This file is the one owner of the build commands, the platform and the run commands
+of the stored reference output. Later runs are added here.
+
+
+1. Source
+
+Project:  RTKLIB-EX (a fork of RTKLIB by T. Takasu)
+URL:      https://github.com/rtklibexplorer/RTKLIB
+Tag:      v2.5.1
+Commit:   62d4677ed8425a4e2748c6d390b500d1afb493fc
+
+Clone commands (the folder reference/ is local and ignored by Git):
+
+  git clone https://github.com/rtklibexplorer/RTKLIB.git reference/RTKLIB-EX
+  git -C reference/RTKLIB-EX checkout 62d4677ed8425a4e2748c6d390b500d1afb493fc
+
+
+2. Build command
+
+<ref> is the clone, for example reference/RTKLIB-EX. <bin> is the build folder, for
+example reference/bin. Make the folder <bin> first. The command works in any POSIX
+shell.
+
+  cc -O2 -ffp-contract=off -w -std=c99 -I<ref>/src -DTRACE -DENAGLO -DENAQZS -DENAGAL -DENACMP -DENAIRN -DNFREQ=4 -DNEXOBS=3 -o <bin>/rnx2rtkp <ref>/app/consapp/rnx2rtkp/rnx2rtkp.c <ref>/src/rtkcmn.c <ref>/src/trace.c <ref>/src/rinex.c <ref>/src/rtkpos.c <ref>/src/postpos.c <ref>/src/solution.c <ref>/src/lambda.c <ref>/src/geoid.c <ref>/src/sbas.c <ref>/src/preceph.c <ref>/src/pntpos.c <ref>/src/ephemeris.c <ref>/src/options.c <ref>/src/ppp.c <ref>/src/ppp_ar.c <ref>/src/rtcm.c <ref>/src/rtcm2.c <ref>/src/rtcm3.c <ref>/src/rtcm3e.c <ref>/src/ionex.c <ref>/src/tides.c <ref>/src/sofa.c -lm
+
+The source list and the defines are the same as in the makefile of the fork
+(app/consapp/rnx2rtkp/gcc/makefile). The flag -ffp-contract=off stops the compiler from
+fusing a multiply and an add into one instruction. Apple clang does this by default on
+arm64, but GCC in ISO mode (as in the makefile of the fork) and Rust do not.
+
+
+3. Platform of the stored output
+
+  OS:            macOS 27.0.1 (build 26A434)
+  CPU:           arm64
+  cc --version:  Apple clang version 21.0.0 (clang-2100.3.34.2)
+
+The output can be made again byte for byte on this platform. A run on another OS or
+CPU may give other bytes (other math library, other compiler). This was not tested.
+
+
+4. Run rules
+
+- The working folder is the repository root. The input paths are relative to it, and
+  the program writes them into the header of the output as they are given.
+- <out> is a new empty folder outside the repository.
+- The program writes line ends as it likes: the header lines end with LF, and the
+  column legend and the solution lines end with CR LF. Do not change them. Do not open
+  the file in an editor that fixes line ends. Compare with cmp.
+- Rust tests skip the lines that start with %.
+
+
+5. Input files
+
+testdata/rinex/07590920.05o
+  Source:  test/data/rinex/07590920.05o at the reference commit
+  Origin:  GSI Japan (from the RINEX header), station 0759. It comes with RTKLIB-EX
+           under its BSD 2-Clause license.
+
+testdata/rinex/07590920.05n
+  Source:  test/data/rinex/07590920.05n at the reference commit
+  Origin:  GSI Japan (from the RINEX header). It comes with RTKLIB-EX under its
+           BSD 2-Clause license.
+
+Both files are byte copies of the source files.
+
+
+6. Runs
+
+Run spp_gps_0759
+  Purpose:    single point positioning, GPS only, station 0759, all epochs, all other
+              options at the defaults of rnx2rtkp.
+  Command:    <bin>/rnx2rtkp -p 0 -sys G -o <out>/spp_gps_0759.pos testdata/rinex/07590920.05o testdata/rinex/07590920.05n
+  Stored:     testdata/reference/spp_gps_0759.pos
+  Not stored: <out>/spp_gps_0759_events.pos. The program always writes it. For this
+              data it has only header lines, and time events are not in the first
+              milestone.
+              No status file is made (no -y option) and no trace file is made (no -x
+              option). The trace has the run time in it, so two runs differ.
