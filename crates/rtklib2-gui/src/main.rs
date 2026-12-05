@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod history;
 mod message;
 mod panels;
 mod recorder;
