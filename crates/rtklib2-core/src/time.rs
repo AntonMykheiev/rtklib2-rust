@@ -357,8 +357,9 @@ impl Time {
     /// `src/rtkcmn.c:169`). C sets the time of week to 0 when it is below -1E9 or above
     /// 1E9 (`src/rtkcmn.c:1736`); this function returns [`Error::InvalidTime`] for that,
     /// and for a value that is not finite, as [`Time::from_gps_week`] does. For a negative
-    /// time of week with a fraction the whole seconds are rounded down (C truncates and
-    /// keeps a negative fraction); the result is the same time up to the rounding.
+    /// time of week with a fraction the whole seconds are rounded down (C truncates with
+    /// `(int)sec` and keeps a negative fraction, `src/rtkcmn.c:1737-1738`); the result is
+    /// the same time up to the rounding.
     ///
     /// Use [`Time::bdt_to_gps`] to get GPS time.
     ///
@@ -1156,6 +1157,30 @@ mod tests {
         assert_eq!(r.adjust_day(r), r);
         // It moves by one day only, as C does (not to the nearest day).
         assert_eq!((r + 200000.0).adjust_day(r), r + 200000.0 - 86400.0);
+    }
+
+    /// Negative time of week with a fraction, as `gps_week_negative_tow_with_fraction`.
+    /// rtkcmn.c:1737-1738: `t.time += 86400*7*week + (int)sec; t.sec = sec - (int)sec;`
+    /// gives for week 1 and sec -0.25 the moment BDT origin + 604800 s - 0.25 s.
+    #[test]
+    fn bdt_week_negative_sow_with_fraction() {
+        let origin = Time::from_bdt_week(0, 0.0).unwrap();
+        for (week, sow, expected) in [
+            (1, -0.25, 604800.0 - 0.25),
+            (1, -1.5, 604800.0 - 1.5),
+            (2, -86400.75, 2.0 * 604800.0 - 86400.75),
+            (0, -0.1, -0.1),
+        ] {
+            let t = Time::from_bdt_week(week, sow).unwrap();
+            assert!(
+                ((t - origin) - expected).abs() < 1e-9,
+                "week {week} sow {sow}"
+            );
+            assert!((0.0..=1.0).contains(&t.frac()));
+        }
+        // The exact case: 0.25 is exact in f64.
+        let t = Time::from_bdt_week(1, -0.25).unwrap();
+        assert_eq!(t - origin, 604799.75);
     }
 
     /// The BeiDou origin as a calendar time.

@@ -511,20 +511,26 @@ mod tests {
         assert_eq!(Code::L5Q.frequency_index(System::Navic), Some(0));
     }
 
-    /// GLONASS bands 1 and 2: `FREQ + DFRQ * channel` for -7..=6 (rtkcmn.c:629-635),
-    /// `None` for 7 and -8 (return -1, the frequency stays 0.0). Literals of rtklib.h:110-113.
+    /// GLONASS bands 1 and 2 for channels -7..=6, `None` for 7 and -8 (rtkcmn.c:629 and 633
+    /// `if (fcn<-7||fcn>6) return -1;`, printed again; the formula is at 630 and 634).
+    /// Expected values do not use the code's expression: they are the GLONASS ICD formula
+    /// G1 = 1602 MHz + k * 0.5625 MHz and G2 = 1246 MHz + k * 0.4375 MHz, written as
+    /// literals in Hz and as integer arithmetic in Hz (1_602_000_000 + k * 562_500 and
+    /// 1_246_000_000 + k * 437_500). The integer value is below 2^53, so the conversion
+    /// to `f64` is exact, and the code's `f64` sum is exact for the same reason.
     #[test]
     fn glonass_frequency_by_channel() {
         for (code, base, step) in [
-            (Code::L1C, 1.60200E9, 0.56250E6),
-            (Code::L1P, 1.60200E9, 0.56250E6),
-            (Code::L2C, 1.24600E9, 0.43750E6),
-            (Code::L2P, 1.24600E9, 0.43750E6),
+            (Code::L1C, 1_602_000_000_i64, 562_500_i64),
+            (Code::L1P, 1_602_000_000, 562_500),
+            (Code::L2C, 1_246_000_000, 437_500),
+            (Code::L2P, 1_246_000_000, 437_500),
         ] {
             for channel in -7..=6 {
+                let hertz = base + step * i64::from(channel);
                 assert_eq!(
                     code.glonass_frequency(channel),
-                    Some(base + step * f64::from(channel)),
+                    Some(hertz as f64),
                     "{code} channel {channel}"
                 );
             }
@@ -534,16 +540,21 @@ mod tests {
             // The channel is needed: no channel-free frequency (rtkcmn.c:629, 633).
             assert_eq!(code.frequency(System::Glonass), None);
         }
-        // Spot values: channel -7 and 6 of G1 (rtklib.h:110-111).
-        assert_eq!(
-            Code::L1C.glonass_frequency(-7),
-            Some(1.60200E9 - 7.0 * 0.56250E6)
-        );
-        assert_eq!(
-            Code::L1C.glonass_frequency(6),
-            Some(1.60200E9 + 6.0 * 0.56250E6)
-        );
-        assert_eq!(Code::L2C.glonass_frequency(0), Some(1.24600E9));
+        // ICD literals (Hz), checked by hand: 1602 MHz - 7 * 562.5 kHz = 1_598_062_500, and so on.
+        for (code, channel, hertz) in [
+            (Code::L1C, -7, 1_598_062_500.0),
+            (Code::L1C, 0, 1_602_000_000.0),
+            (Code::L1C, 6, 1_605_375_000.0),
+            (Code::L2C, -7, 1_242_937_500.0),
+            (Code::L2C, 0, 1_246_000_000.0),
+            (Code::L2C, 6, 1_248_625_000.0),
+        ] {
+            assert_eq!(
+                code.glonass_frequency(channel),
+                Some(hertz),
+                "{code} {channel}"
+            );
+        }
     }
 
     /// Bands 3, 4 and 6 ignore the channel (rtkcmn.c:636-638); other bands have no
