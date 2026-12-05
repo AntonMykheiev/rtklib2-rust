@@ -2215,14 +2215,15 @@ mod tests {
     #[test]
     fn poll_ignores_other_frames_and_a_second_answer() {
         let mut poll = ram_poll();
-        // The poll itself (version 0), a payload that ends inside the value, a frame of
-        // another id and an ACK are not answers.
+        // The poll itself (version 0), a payload that ends inside the value (CFG-RATE-MEAS,
+        // 0x30210001, has 2 bytes and 1 follows), a frame of another id and an ACK are not
+        // answers.
         let own = valget(Layer::Ram, 0, &[keys::TMODE_MODE.id]).unwrap();
         assert!(!poll.on_frame(&own));
         let cut = Frame::new(
             0x06,
             0x8b,
-            vec![0x01, 0x00, 0x00, 0x00, 0x21, 0x30, 0x01, 0x00, 0xc8],
+            vec![0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x21, 0x30, 0xc8],
         )
         .unwrap();
         assert!(!poll.on_frame(&cut));
