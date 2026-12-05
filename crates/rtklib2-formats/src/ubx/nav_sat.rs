@@ -480,6 +480,7 @@ fn sig_entry(fields: &Fields<'_>, n: usize) -> Result<SignalInfo, Error> {
 impl Message for NavSat {
     const CLASS: u8 = CLASS_NAV;
     const ID: u8 = ID_NAV_SAT;
+    const NAME: &'static str = "NAV-SAT";
 
     fn from_payload(payload: &[u8]) -> Result<NavSat, Error> {
         let fields = Fields::new(CLASS_NAV, ID_NAV_SAT, payload);
@@ -497,6 +498,7 @@ impl Message for NavSat {
 impl Message for NavSig {
     const CLASS: u8 = CLASS_NAV;
     const ID: u8 = ID_NAV_SIG;
+    const NAME: &'static str = "NAV-SIG";
 
     fn from_payload(payload: &[u8]) -> Result<NavSig, Error> {
         let fields = Fields::new(CLASS_NAV, ID_NAV_SIG, payload);

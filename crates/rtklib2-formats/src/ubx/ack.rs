@@ -52,6 +52,7 @@ fn read(id: u8, payload: &[u8]) -> Result<(u8, u8), Error> {
 impl Message for AckAck {
     const CLASS: u8 = CLASS_ACK;
     const ID: u8 = ID_ACK;
+    const NAME: &'static str = "ACK-ACK";
 
     fn from_payload(payload: &[u8]) -> Result<AckAck, Error> {
         let (class, id) = read(Self::ID, payload)?;
@@ -62,6 +63,7 @@ impl Message for AckAck {
 impl Message for AckNak {
     const CLASS: u8 = CLASS_ACK;
     const ID: u8 = ID_NAK;
+    const NAME: &'static str = "ACK-NAK";
 
     fn from_payload(payload: &[u8]) -> Result<AckNak, Error> {
         let (class, id) = read(Self::ID, payload)?;
