@@ -11,6 +11,7 @@
 use crate::sat::Satellite;
 use crate::signal::Code;
 use crate::time::Time;
+use alloc::vec::Vec;
 
 /// All observations of one epoch.
 #[derive(Clone, Debug, PartialEq)]

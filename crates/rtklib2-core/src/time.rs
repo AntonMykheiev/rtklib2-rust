@@ -3,8 +3,11 @@
 //! GPS time with the precision of the C type `gtime_t`.
 
 use crate::Error;
-use std::cmp::Ordering;
-use std::ops::{Add, RangeInclusive, Sub};
+use crate::math;
+use alloc::format;
+use alloc::string::String;
+use core::cmp::Ordering;
+use core::ops::{Add, RangeInclusive, Sub};
 
 /// Seconds from 1970-01-01 00:00:00 to the GPS time origin 1980-01-06 00:00:00.
 /// C: `epoch2time(gpst0)`, `gpst0` at `src/rtkcmn.c:167`.
@@ -156,12 +159,12 @@ impl Time {
     /// is not finite, for a field (the whole second counted) that does not fit the C
     /// type `int`, and for a result that does not fit in `i64`; it never clamps.
     pub fn from_calendar(ep: [f64; 6]) -> Result<Time, Error> {
-        let year = int_field(ep[0].trunc())?;
-        let mon = int_field(ep[1].trunc())?;
-        let day = int_field(ep[2].trunc())?;
-        let hour = int_field(ep[3].trunc())?;
-        let min = int_field(ep[4].trunc())?;
-        let sec = ep[5].floor();
+        let year = int_field(math::trunc(ep[0]))?;
+        let mon = int_field(math::trunc(ep[1]))?;
+        let day = int_field(math::trunc(ep[2]))?;
+        let hour = int_field(math::trunc(ep[3]))?;
+        let min = int_field(math::trunc(ep[4]))?;
+        let sec = math::floor(ep[5]);
         let whole = int_field(sec)?;
         if !YEAR_RANGE.contains(&year) || !(FIRST_NUMBER..=MONTHS_PER_YEAR).contains(&mon) {
             return Err(Error::InvalidTime);
@@ -227,7 +230,7 @@ impl Time {
         if !tow.is_finite() || !(-MAX_TOW..=MAX_TOW).contains(&tow) {
             return Err(Error::InvalidTime);
         }
-        let whole = tow.floor();
+        let whole = math::floor(tow);
         Ok(Time {
             secs: GPS_EPOCH_SECS + SECS_PER_WEEK * i64::from(week) + whole as i64,
             frac: tow - whole,
@@ -280,7 +283,7 @@ impl Time {
     pub fn format(self, decimals: usize) -> String {
         let n = decimals.min(MAX_DECIMALS);
         let mut t = self;
-        if 1.0 - t.frac < HALF_UNIT / DECIMAL_BASE.powi(n as i32) {
+        if 1.0 - t.frac < HALF_UNIT / math::powi(DECIMAL_BASE, n as i32) {
             t.secs = t.secs.saturating_add(1);
             t.frac = 0.0;
         }
@@ -307,7 +310,7 @@ impl Add<f64> for Time {
     fn add(self, dt: f64) -> Time {
         let mut t = self;
         t.frac += dt;
-        let tt = t.frac.floor();
+        let tt = math::floor(t.frac);
         t.secs = t.secs.saturating_add(tt as i64);
         t.frac -= tt;
         t

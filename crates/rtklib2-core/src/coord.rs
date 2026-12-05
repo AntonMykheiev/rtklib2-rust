@@ -10,7 +10,8 @@
 //! not finite or is meaningless; no function panics.
 
 use crate::consts::{FE_WGS84, RE_WGS84};
-use std::f64::consts::FRAC_PI_2;
+use crate::math;
+use core::f64::consts::FRAC_PI_2;
 
 /// Stop limit of the height iteration of `ecef_to_geodetic` (m). C: `1E-4`,
 /// `src/rtkcmn.c:2126`.
@@ -62,7 +63,7 @@ pub(crate) fn norm(a: &[f64]) -> f64 {
     for x in a.iter().rev() {
         c += x * x;
     }
-    c.sqrt()
+    math::sqrt(c)
 }
 
 /// Transforms an ECEF position (m) to a geodetic position `[latitude (rad),
@@ -97,24 +98,24 @@ pub fn ecef_to_geodetic(r: &[f64; 3]) -> [f64; 3] {
     let mut rounds = 0;
     while (z - zk).abs() >= HEIGHT_ITER_TOL && rounds < MAX_HEIGHT_ITER {
         zk = z;
-        let sinp = z / (r2 + z * z).sqrt();
-        v = RE_WGS84 / (1.0 - E2_WGS84 * sinp * sinp).sqrt();
+        let sinp = z / math::sqrt(r2 + z * z);
+        v = RE_WGS84 / math::sqrt(1.0 - E2_WGS84 * sinp * sinp);
         z = r[2] + v * E2_WGS84 * sinp;
         rounds += 1;
     }
     let lat = if r2 > POLAR_AXIS_R2 {
-        (z / r2.sqrt()).atan()
+        math::atan(z / math::sqrt(r2))
     } else if r[2] > 0.0 {
         FRAC_PI_2
     } else {
         -FRAC_PI_2
     };
     let lon = if r2 > POLAR_AXIS_R2 {
-        r[1].atan2(r[0])
+        math::atan2(r[1], r[0])
     } else {
         0.0
     };
-    [lat, lon, (r2 + z * z).sqrt() - v]
+    [lat, lon, math::sqrt(r2 + z * z) - v]
 }
 
 /// Transforms a geodetic position `[latitude (rad), longitude (rad), ellipsoidal
@@ -123,9 +124,9 @@ pub fn ecef_to_geodetic(r: &[f64; 3]) -> [f64; 3] {
 /// C: `pos2ecef`, `src/rtkcmn.c:2143`. Input that is not finite gives a result that
 /// is not finite; the function does not panic.
 pub fn geodetic_to_ecef(pos: &[f64; 3]) -> [f64; 3] {
-    let (sinp, cosp) = (pos[0].sin(), pos[0].cos());
-    let (sinl, cosl) = (pos[1].sin(), pos[1].cos());
-    let v = RE_WGS84 / (1.0 - E2_WGS84 * sinp * sinp).sqrt();
+    let (sinp, cosp) = (math::sin(pos[0]), math::cos(pos[0]));
+    let (sinl, cosl) = (math::sin(pos[1]), math::cos(pos[1]));
+    let v = RE_WGS84 / math::sqrt(1.0 - E2_WGS84 * sinp * sinp);
     [
         (v + pos[2]) * cosp * cosl,
         (v + pos[2]) * cosp * sinl,
@@ -141,8 +142,8 @@ pub fn geodetic_to_ecef(pos: &[f64; 3]) -> [f64; 3] {
 /// function returns the same matrix by rows. Input that is not finite gives
 /// elements that are not finite; the function does not panic.
 pub fn enu_rotation(pos: &[f64; 3]) -> [[f64; 3]; 3] {
-    let (sinp, cosp) = (pos[0].sin(), pos[0].cos());
-    let (sinl, cosl) = (pos[1].sin(), pos[1].cos());
+    let (sinp, cosp) = (math::sin(pos[0]), math::cos(pos[0]));
+    let (sinl, cosl) = (math::sin(pos[1]), math::cos(pos[1]));
     [
         [-sinl, cosl, 0.0],
         [-sinp * cosl, -sinp * sinl, cosp],
@@ -196,7 +197,7 @@ pub fn covariance_to_enu(pos: &[f64; 3], p: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
 mod tests {
     use super::*;
     use crate::consts::{FE_WGS84, RE_WGS84};
-    use std::f64::consts::{FRAC_PI_2, PI};
+    use core::f64::consts::{FRAC_PI_2, PI};
 
     /// C: `D2R`, `src/rtklib.h:87`.
     const D2R: f64 = PI / 180.0;

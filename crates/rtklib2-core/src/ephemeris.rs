@@ -8,9 +8,11 @@
 
 use crate::atmos::Klobuchar;
 use crate::consts::{CLIGHT, OMGE};
+use crate::math;
 use crate::sat::{Satellite, System};
 use crate::time::Time;
-use std::cmp::Ordering;
+use alloc::vec::Vec;
+use core::cmp::Ordering;
 
 /// Gravitational constant of GPS (m^3/s^2). C: `MU_GPS`, `src/ephemeris.c:81`.
 const MU_GPS: f64 = 3.9860050E14;
@@ -172,44 +174,45 @@ impl Ephemeris {
         let tk = time - self.toe;
         let mu = MU_GPS;
         let omge = OMGE;
-        let m = self.m0 + ((mu / (self.a * self.a * self.a)).sqrt() + self.deln) * tk;
+        let m = self.m0 + (math::sqrt(mu / (self.a * self.a * self.a)) + self.deln) * tk;
 
         let mut ea = m;
         let mut ek = 0.0;
         let mut n = 0;
         while (ea - ek).abs() > RTOL_KEPLER && n < MAX_ITER_KEPLER {
             ek = ea;
-            ea -= (ea - self.e * ea.sin() - m) / (1.0 - self.e * ea.cos());
+            ea -= (ea - self.e * math::sin(ea) - m) / (1.0 - self.e * math::cos(ea));
             n += 1;
         }
-        let sin_e = ea.sin();
-        let cos_e = ea.cos();
+        let sin_e = math::sin(ea);
+        let cos_e = math::cos(ea);
 
-        let mut u = ((1.0 - self.e * self.e).sqrt() * sin_e).atan2(cos_e - self.e) + self.omg;
+        let mut u =
+            math::atan2(math::sqrt(1.0 - self.e * self.e) * sin_e, cos_e - self.e) + self.omg;
         let mut r = self.a * (1.0 - self.e * cos_e);
         let mut i = self.i0 + self.idot * tk;
-        let sin2u = (2.0 * u).sin();
-        let cos2u = (2.0 * u).cos();
+        let sin2u = math::sin(2.0 * u);
+        let cos2u = math::cos(2.0 * u);
         u += self.cus * sin2u + self.cuc * cos2u;
         r += self.crs * sin2u + self.crc * cos2u;
         i += self.cis * sin2u + self.cic * cos2u;
-        let x = r * u.cos();
-        let y = r * u.sin();
-        let cosi = i.cos();
+        let x = r * math::cos(u);
+        let y = r * math::sin(u);
+        let cosi = math::cos(i);
 
         let o = self.omg0 + (self.omgd - omge) * tk - omge * self.toes;
-        let sin_o = o.sin();
-        let cos_o = o.cos();
+        let sin_o = math::sin(o);
+        let cos_o = math::cos(o);
         let position = [
             x * cos_o - y * cosi * sin_o,
             x * sin_o + y * cosi * cos_o,
-            y * i.sin(),
+            y * math::sin(i),
         ];
 
         let tk = time - self.toc;
         let mut clock_bias = self.f0 + self.f1 * tk + self.f2 * tk * tk;
         // relativity correction
-        clock_bias -= 2.0 * (mu * self.a).sqrt() * self.e * sin_e / (CLIGHT * CLIGHT);
+        clock_bias -= 2.0 * math::sqrt(mu * self.a) * self.e * sin_e / (CLIGHT * CLIGHT);
 
         Some(SatPosition {
             position,

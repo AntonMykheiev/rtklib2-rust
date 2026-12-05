@@ -42,10 +42,12 @@ use crate::coord::{covariance_to_enu, ecef_to_geodetic, norm, sum_products};
 use crate::ephemeris::{Navigation, SatState};
 use crate::error::Error;
 use crate::geometry::{azimuth_elevation, dops, geometric_distance, invert4, sqrt_or_zero};
+use crate::math;
 use crate::obs::ObsEpoch;
 use crate::sat::{Satellite, System};
 use crate::signal::Code;
 use crate::time::Time;
+use alloc::vec::Vec;
 
 /// Number of estimated states: the position and the receiver clock. C: `NX` is 9
 /// (4 and five clock offsets of other systems), `src/pntpos.c:36`.
@@ -211,9 +213,9 @@ pub struct EnuDeviations {
 /// C: `sqvar`, `src/solution.c:132`.
 fn signed_sqrt(covar: f64) -> f64 {
     if covar < 0.0 {
-        -(-covar).sqrt()
+        -math::sqrt(-covar)
     } else {
-        covar.sqrt()
+        math::sqrt(covar)
     }
 }
 
@@ -296,7 +298,7 @@ fn pseudorange_variance(elevation: f64) -> f64 {
     if el < min_el {
         el = min_el;
     }
-    let mut varr = sqr(ERR_BASE) + sqr(ERR_ELEVATION) / el.sin();
+    let mut varr = sqr(ERR_BASE) + sqr(ERR_ELEVATION) / math::sin(el);
     varr *= sqr(CODE_ERROR_RATIO);
     sqr(ERROR_FACTOR_GPS) * varr
 }
@@ -374,7 +376,7 @@ fn rescode(
             vion *= sqr(sqr(FREQL1 / freq));
             // tropospheric correction, `tropcorr` (`src/pntpos.c:261-264`)
             dtrp = saastamoinen_delay(&pos, el, REL_HUMI);
-            vtrp = sqr(ERR_SAAS / (el.sin() + TROP_VAR_SIN_OFFSET));
+            vtrp = sqr(ERR_SAAS / (math::sin(el) + TROP_VAR_SIN_OFFSET));
         }
         // pseudorange with the group delay (C: `prange`, `src/pntpos.c:110-191`)
         let Some((_, pr)) = sat.observation else {
@@ -486,7 +488,7 @@ impl Spp {
             let weighted: Vec<([f64; NX], f64)> = rows
                 .iter()
                 .map(|row| {
-                    let sig = row.var.sqrt();
+                    let sig = math::sqrt(row.var);
                     (row.h.map(|h| h / sig), row.v / sig)
                 })
                 .collect();

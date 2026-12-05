@@ -9,3 +9,9 @@ repository.workspace = true
 
 [dependencies]
 nalgebra.workspace = true
+libm = { version = "0.2.16", optional = true }
+
+[features]
+default = ["std"]
+std = ["nalgebra/std"]
+libm = ["dep:libm", "nalgebra/libm", "nalgebra/alloc"]

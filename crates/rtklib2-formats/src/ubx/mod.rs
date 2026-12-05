@@ -15,9 +15,9 @@
 //!   (1.5.2 to 1.5.4);
 //! - [`ack`] decodes UBX-ACK-ACK and UBX-ACK-NAK (3.9).
 //!
-//! The decoders take byte slices and use only `core` and `alloc` items. The modules
-//! `nav`, `nav_sat`, `mon`, `cfg`, `rawx` and `sfrbx` belong to later tasks and are
-//! empty here.
+//! The decoders take byte slices and use only `core` and `alloc` items. The message
+//! decoders live in the modules `nav`, `nav_sat`, `mon`, `cfg`, `rawx` and `sfrbx`;
+//! each module documents the messages that it decodes.
 //!
 //! ```
 //! use rtklib2_formats::ubx::{Frame, FrameReader};

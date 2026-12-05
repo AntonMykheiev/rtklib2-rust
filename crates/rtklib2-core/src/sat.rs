@@ -7,9 +7,9 @@
 //! derived order of `Satellite` is the order of the C satellite numbers.
 
 use crate::Error;
-use std::fmt;
-use std::ops::RangeInclusive;
-use std::str::FromStr;
+use core::fmt;
+use core::ops::RangeInclusive;
+use core::str::FromStr;
 
 /// PRN range of GPS. C: `MINPRNGPS`, `MAXPRNGPS`, `src/rtklib.h:167-168`.
 const GPS_PRNS: RangeInclusive<u8> = 1..=32;

@@ -10,4 +10,4 @@ license = "BSD-2-Clause"
 repository = "https://github.com/AntonMykheiev/rtklib2-rust"
 
 [workspace.dependencies]
-nalgebra = { version = "0.35.0", default-features = false, features = ["std"] }
+nalgebra = { version = "0.35.0", default-features = false }
