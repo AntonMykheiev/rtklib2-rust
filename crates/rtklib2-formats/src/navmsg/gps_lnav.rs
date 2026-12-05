@@ -74,7 +74,7 @@
 use alloc::collections::BTreeMap;
 
 use rtklib2_core::atmos::Klobuchar;
-use rtklib2_core::ephemeris::Ephemeris;
+use rtklib2_core::ephemeris::{Ephemeris, GroupDelay};
 use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::time::Time;
 
@@ -421,7 +421,7 @@ fn decode_ephemeris(subframes: &Subframes, satellite: Satellite, time: Time) -> 
         f0,
         f1,
         f2,
-        tgd: group_delay(tgd),
+        group_delay: GroupDelay::Tgd(group_delay(tgd)),
     })
 }
 
@@ -823,7 +823,7 @@ pub(crate) mod tests {
             Time::from_gps_week(week, p.toc_raw as f64 * 16.0).unwrap()
         );
 
-        assert_eq!(eph.tgd, scaled(p.tgd_raw, -31));
+        assert_eq!(eph.group_delay, GroupDelay::Tgd(scaled(p.tgd_raw, -31)));
         assert_eq!(eph.f2, scaled(p.af2_raw, -55));
         assert_eq!(eph.f1, scaled(p.af1_raw, -43));
         assert_eq!(eph.f0, scaled(p.af0_raw, -31));
@@ -935,7 +935,7 @@ pub(crate) mod tests {
             ..params()
         };
         let eph = ephemeris(push_all(&mut GpsLnav::new(), 5, &p));
-        assert_eq!(eph.tgd, 0.0);
+        assert_eq!(eph.group_delay, GroupDelay::Tgd(0.0));
         assert_eq!(eph.fit, 4.0);
         // -127 is a value: -127 * 2^-31
         let p = Params {
@@ -943,7 +943,7 @@ pub(crate) mod tests {
             ..params()
         };
         let eph = ephemeris(push_all(&mut GpsLnav::new(), 5, &p));
-        assert_eq!(eph.tgd, -127.0 * two(-31));
+        assert_eq!(eph.group_delay, GroupDelay::Tgd(-127.0 * two(-31)));
     }
 
     /// Outcome rule 1: the ionosphere page gives the eight Klobuchar values. Scales:

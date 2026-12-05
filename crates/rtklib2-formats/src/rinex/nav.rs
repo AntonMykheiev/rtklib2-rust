@@ -12,7 +12,7 @@ use super::{
 };
 use crate::Error;
 use rtklib2_core::atmos::Klobuchar;
-use rtklib2_core::ephemeris::{Ephemeris, Navigation, ura_index};
+use rtklib2_core::ephemeris::{Ephemeris, GroupDelay, Navigation, ura_index};
 use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::time::Time;
 use std::io::BufRead;
@@ -106,8 +106,8 @@ type Values = [f64; RECORD_VALUES];
 ///
 /// Reads the header and the records, and gives the container of the records and of
 /// the Klobuchar parameters. The records go through [`Navigation::new`], which sorts
-/// them and removes duplicates as C `uniqnav` (`uniqeph`, `src/rtkcmn.c:2972`) does;
-/// the reader itself does neither.
+/// them and removes duplicates by its own rule; this is the known difference D11 from C
+/// `uniqnav` (`uniqeph`, `src/rtkcmn.c:2972`). The reader itself does neither.
 ///
 /// The C chain is `readrnxnav` (`src/rinex.c:1531`) around `readrnxnavb`
 /// (`src/rinex.c:1400`), which calls `decode_eph` (`src/rinex.c:1197`), and `readrnxh`
@@ -476,6 +476,6 @@ fn decode_eph(
         f0: value(F0),
         f1: value(F1),
         f2: value(F2),
-        tgd: value(TGD),
+        group_delay: GroupDelay::Tgd(value(TGD)),
     })
 }

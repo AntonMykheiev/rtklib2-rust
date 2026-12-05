@@ -13,7 +13,7 @@ mod common;
 
 use common::{read_trace_extract, testdata};
 use rtklib2_core::consts::CLIGHT;
-use rtklib2_core::ephemeris::{Ephemeris, Navigation};
+use rtklib2_core::ephemeris::{Ephemeris, GroupDelay, Navigation};
 use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::time::Time;
 use rtklib2_formats::Error;
@@ -176,7 +176,7 @@ fn record_of_lines_13_to_20_matches_field_by_field() {
         f0: 3.966595977540E-04,
         f1: 1.705302565820E-12,
         f2: 0.0,
-        tgd: -3.259629011150E-09,
+        group_delay: GroupDelay::Tgd(-3.259629011150E-09),
     };
     assert_eq!(*eph, expected);
 }
@@ -222,7 +222,7 @@ fn later_record_of_one_satellite_matches_field_by_field() {
         f0: 9.675230830910E-05,
         f1: 3.069544618480E-12,
         f2: 0.0,
-        tgd: -4.190951585770E-09,
+        group_delay: GroupDelay::Tgd(-4.190951585770E-09),
     };
     assert_eq!(*eph, expected);
     // The earlier record of lines 21 to 28 is a different record (selection check).
@@ -682,7 +682,7 @@ fn blank_values_inside_a_record_are_zero() {
     assert_eq!(eph.f2, 0.0);
     assert_eq!(eph.crs, 0.0);
     assert_eq!(eph.deln, 5.376652456590E-09);
-    assert_eq!(eph.tgd, 0.0);
+    assert_eq!(eph.group_delay, GroupDelay::Tgd(0.0));
     // Line 4 holds toes, cic, OMG0 and cis: all 0.0.
     assert_eq!(eph.toes, 0.0);
     assert_eq!(eph.cic, 0.0);
