@@ -52,6 +52,10 @@ pub(crate) const PRESET_NO_CONNECT_READ_TEXT: &str = "The read at connect did no
 /// The reason of a request that was not sent because the connection ended.
 pub(crate) const DISCONNECTED_REASON: &str = "disconnected";
 
+/// Said of a write or a delete that has no answer when the connection ends: its frame
+/// may have been written, so the receiver may hold the change (never "not sent").
+pub(crate) const INTERRUPTED_TEXT: &str = "disconnected before the answer: the receiver may hold the change; read all layers after the next connect";
+
 /// The layers that the screen reads, in the order of the columns (RAM, BBR, Flash,
 /// Default; 6.3).
 pub(crate) const LAYERS: [Layer; 4] = [Layer::Ram, Layer::Bbr, Layer::Flash, Layer::Default];
@@ -196,9 +200,9 @@ fn screen_keys() -> Vec<KeyId> {
     keys::ALL.iter().map(|info| info.id).collect()
 }
 
-/// The info of a key of the library.
+/// The info of a key of the library (see [`keys::info`]).
 fn info_of(id: KeyId) -> Option<KeyInfo> {
-    keys::ALL.iter().copied().find(|info| info.id == id)
+    keys::info(id).copied()
 }
 
 /// The most decimals of a number on the screen. The smallest scale of an item is
@@ -294,6 +298,8 @@ pub(crate) enum ItemState {
     },
     /// The write was not sent.
     NotSent(String),
+    /// The connection ended before the answer; the receiver may hold the change.
+    Interrupted,
 }
 
 /// The state of an item with its notes.
@@ -322,6 +328,7 @@ impl ItemStatus {
                 format!("differs: {} holds {read}", layer_name(*layer))
             }
             ItemState::NotSent(reason) => format!("not sent: {reason}"),
+            ItemState::Interrupted => INTERRUPTED_TEXT.to_owned(),
         };
         if let Some(note) = self.answer_note {
             if self.state == ItemState::Rejected {
@@ -349,6 +356,8 @@ enum WriteEnd {
     NoAnswer,
     Rejected,
     NotSent(String),
+    /// The connection ended before the answer; the frame may have been written.
+    Interrupted,
 }
 
 /// What one read-back found for one key in one layer.
@@ -367,6 +376,9 @@ struct WriteJob {
     layers: Vec<Layer>,
     answer: WriteEnd,
     uncertain: bool,
+    /// A read-back report of this job was not certain (B1): a state that rests on it
+    /// shows the clause.
+    readback_uncertain: bool,
     /// By key and the value of the layer (`Layer` has no hash).
     verdicts: HashMap<(KeyId, u8), Verdict>,
 }
@@ -384,6 +396,10 @@ impl WriteJob {
             WriteEnd::Pending => return status,
             WriteEnd::NotSent(reason) => {
                 status.state = ItemState::NotSent(reason.clone());
+                return status;
+            }
+            WriteEnd::Interrupted => {
+                status.state = ItemState::Interrupted;
                 return status;
             }
             WriteEnd::Rejected if !self.uncertain => {
@@ -405,6 +421,7 @@ impl WriteJob {
             .iter()
             .map(|layer| (*layer, self.verdicts.get(&(key, layer.value()))))
             .collect();
+        status.uncertain |= self.readback_uncertain;
         status.readback_failed = verdicts
             .iter()
             .any(|(_, verdict)| matches!(verdict, Some(Verdict::Failed)));
@@ -858,12 +875,30 @@ impl ConfigModel {
         Some(ReportEffect { follow_up, what })
     }
 
-    /// The connection ended: every request without a report gets `NotSent`
-    /// ("disconnected"). No follow-up is made.
+    /// The connection ended. No follow-up is made. A request without a report gets
+    /// `NotSent` ("disconnected"), except a write and a delete: their frame may have
+    /// been written already, so they say [`INTERRUPTED_TEXT`], never "not sent".
     pub(crate) fn on_disconnect(&mut self, tags: &mut TagIssuer) {
         let mut open: Vec<Tag> = self.jobs.keys().copied().collect();
         open.sort();
         for tag in open {
+            match self.jobs.get(&tag) {
+                Some(Job::Write(index)) => {
+                    let index = *index;
+                    self.jobs.remove(&tag);
+                    if let Some(job) = self.writes.get_mut(index) {
+                        job.answer = WriteEnd::Interrupted;
+                    }
+                    continue;
+                }
+                Some(Job::Delete(layer)) => {
+                    let name = layer_name(*layer);
+                    self.note = format!("Delete from {name}: {INTERRUPTED_TEXT}");
+                    self.jobs.remove(&tag);
+                    continue;
+                }
+                _ => {}
+            }
             let report = RequestReport {
                 tag,
                 class_id: None,
@@ -936,6 +971,9 @@ impl ConfigModel {
             }
             ReadPurpose::ReadBack(job_index) => {
                 let answer = Self::answered(report);
+                if let Column::Values { uncertain, .. } = &mut self.columns[index] {
+                    *uncertain |= report.uncertain;
+                }
                 if let Some(values) = &answer
                     && let Column::Values { values: column, .. } = &mut self.columns[index]
                 {
@@ -953,6 +991,7 @@ impl ConfigModel {
                 let Some(job) = self.writes.get_mut(job_index) else {
                     return;
                 };
+                job.readback_uncertain |= report.uncertain;
                 for (id, written) in &job.items {
                     let verdict = match &answer {
                         None => Verdict::Failed,
@@ -992,7 +1031,7 @@ impl ConfigModel {
         let read_back = match job.answer {
             WriteEnd::Acked | WriteEnd::NoAnswer => true,
             WriteEnd::Rejected => job.uncertain,
-            WriteEnd::Pending | WriteEnd::NotSent(_) => false,
+            WriteEnd::Pending | WriteEnd::NotSent(_) | WriteEnd::Interrupted => false,
         };
         if !read_back {
             return Vec::new();
@@ -1032,12 +1071,21 @@ impl ConfigModel {
             RequestOutcome::Ack(AckOutcome::Acked) => {
                 self.note =
                     format!("Delete from {name} acknowledged. The defaults act after a restart.");
+                if report.uncertain {
+                    self.note.push_str(UNCERTAIN_CLAUSE);
+                }
                 self.restart_hint = true;
                 self.start_column_read(tags, layer, &screen_keys())
             }
-            RequestOutcome::Ack(AckOutcome::Rejected) => {
+            // A certain rejection is final. An uncertain one can be the late answer of an
+            // earlier message, and no answer says nothing: the read of the layer decides.
+            RequestOutcome::Ack(AckOutcome::Rejected) if !report.uncertain => {
                 self.note = format!("Delete from {name} rejected by the receiver");
                 Vec::new()
+            }
+            RequestOutcome::Ack(AckOutcome::Rejected) => {
+                self.note = format!("Delete from {name}: rejected, not certain{UNCERTAIN_CLAUSE}");
+                self.start_column_read(tags, layer, &screen_keys())
             }
             RequestOutcome::NotSent(reason) => {
                 self.note = format!("Delete from {name} was not sent: {reason}");
@@ -1045,7 +1093,7 @@ impl ConfigModel {
             }
             _ => {
                 self.note = format!("Delete from {name}: no answer from the receiver");
-                Vec::new()
+                self.start_column_read(tags, layer, &screen_keys())
             }
         }
     }
@@ -1137,6 +1185,8 @@ impl ConfigModel {
                 Ok(())
             }
             Err(reason) => {
+                // A refused text leaves no older accepted value for the next write.
+                self.edited.remove(&id);
                 self.refused.insert(id, reason.clone());
                 Err(reason)
             }
@@ -1178,6 +1228,7 @@ impl ConfigModel {
             Ok(number) => self.set_number(id, number),
             Err(_) => {
                 let reason = "this is not a number".to_owned();
+                self.edited.remove(&id);
                 self.refused.insert(id, reason.clone());
                 Err(reason)
             }
@@ -1366,6 +1417,9 @@ impl ConfigModel {
     /// of BBR and Flash are off again after the button.
     pub(crate) fn press_write(&mut self, tags: &mut TagIssuer) -> Vec<(Tag, Request)> {
         let (also_bbr, also_flash) = self.chosen_layers();
+        // The choices are off after every press, also when nothing is written.
+        self.choose_bbr = false;
+        self.choose_flash = false;
         if self.busy() {
             self.note = "Wait: an earlier request has no report yet".to_owned();
             return Vec::new();
@@ -1375,8 +1429,6 @@ impl ConfigModel {
             self.note = "No changes".to_owned();
             return Vec::new();
         }
-        self.choose_bbr = false;
-        self.choose_flash = false;
         if also_flash {
             self.confirm = Some(Confirm::Write {
                 also_bbr,
@@ -1412,6 +1464,7 @@ impl ConfigModel {
                 layers: layers.clone(),
                 answer: WriteEnd::Pending,
                 uncertain: false,
+                readback_uncertain: false,
                 verdicts: HashMap::new(),
             });
             for (id, _) in chunk {
@@ -1949,9 +2002,36 @@ mod tests {
         assert!(model.set_number(id, 128.0).is_err());
         assert_eq!(
             model.current_value(id),
-            Some(raw(&keys::RATE_NAV, 127)),
-            "a refused value changes nothing"
+            Some(raw(&keys::RATE_NAV, 1)),
+            "a refused value takes the edit away: the RAM value shows again"
         );
+    }
+
+    // N2: typing 200 into the navigation ratio takes 2, 20 and then refuses 200. The
+    // refusal must not leave the 20 for the next write.
+    #[test]
+    fn a_refused_text_leaves_no_older_accepted_value_for_the_next_write() {
+        let (mut model, mut tags) = loaded();
+        let id = keys::RATE_NAV.id;
+        model.set_number_text(id, "2").unwrap();
+        model.set_number_text(id, "20").unwrap();
+        assert_eq!(model.changes(), vec![(id, raw(&keys::RATE_NAV, 20))]);
+        assert!(model.set_number_text(id, "200").is_err());
+        assert!(model.refused(id).is_some());
+        assert!(!model.edited.contains_key(&id), "the item has no edit");
+        assert!(model.changes().is_empty());
+        assert!(
+            model.press_write(&mut tags).is_empty(),
+            "Write builds no request"
+        );
+        // A text that is not a number does the same.
+        model.set_number_text(id, "3").unwrap();
+        assert!(model.set_number_text(id, "3x").is_err());
+        assert!(model.changes().is_empty());
+        // And a value of the type that cannot hold it.
+        model.set_number(id, 4.0).unwrap();
+        assert!(model.set_number(id, 70000.0).is_err());
+        assert!(model.changes().is_empty());
     }
 
     #[test]
@@ -2479,14 +2559,19 @@ mod tests {
         }
     }
 
+    /// The text of a write or a delete that has no answer at the disconnect, by hand.
+    const INTERRUPTED: &str = "disconnected before the answer: the receiver may hold the change; read all layers after the next connect";
+
+    // B2: a write or a delete may have been written already, so it never says "not
+    // sent" at a disconnect; a read, which changes nothing, does.
     #[test]
-    fn a_disconnect_gives_not_sent_to_every_request_without_a_report() {
+    fn a_disconnect_gives_not_sent_to_a_read_and_the_interrupted_text_to_a_write() {
         let (mut model, mut tags, _requests) = write_dynmodel(false, false);
         assert!(model.busy());
         model.on_disconnect(&mut tags);
         let status = status_of(&model);
-        assert_eq!(status.state, ItemState::NotSent("disconnected".to_owned()));
-        assert_eq!(status.text(), "not sent: disconnected");
+        assert_eq!(status.state, ItemState::Interrupted);
+        assert_eq!(status.text(), INTERRUPTED);
         assert!(!model.busy());
         // A column that was being read says so too.
         let mut model = ConfigModel::new();
@@ -2497,6 +2582,108 @@ mod tests {
             model.cell_text(Layer::Flash, &keys::RATE_MEAS),
             "not sent: disconnected"
         );
+    }
+
+    // M2: a write whose frame was written (Flash, after the OK) has no answer when the
+    // connection ends. Nothing says "not sent".
+    #[test]
+    fn a_write_that_was_written_and_has_no_answer_at_the_disconnect_says_so() {
+        let (mut model, mut tags, _) = write_dynmodel(false, true);
+        let built = model.confirm_ok(&mut tags);
+        assert_eq!(built.len(), 1);
+        model.on_disconnect(&mut tags);
+        let text = status_of(&model).text();
+        assert_eq!(text, INTERRUPTED);
+        assert!(!text.contains("not sent"));
+        // A write that was acknowledged keeps "acknowledged": its read-backs end as
+        // not sent, which says "read-back failed".
+        let (mut model, mut tags, requests) = write_dynmodel(true, false);
+        answer_write(
+            &mut model,
+            &mut tags,
+            requests[0].0,
+            AckOutcome::Acked,
+            false,
+        );
+        model.on_disconnect(&mut tags);
+        let text = status_of(&model).text();
+        assert_eq!(text, "acknowledged; read-back failed");
+        // A delete that has no answer: the note says the same.
+        let (mut model, mut tags) = loaded();
+        model.ask_defaults();
+        model.set_defaults_layers(false, true);
+        model.confirm_ok(&mut tags);
+        model.on_disconnect(&mut tags);
+        assert_eq!(model.note(), format!("Delete from Flash: {INTERRUPTED}"));
+        assert!(!model.note().contains("not sent"));
+        assert!(!model.busy());
+    }
+
+    // B1/M1: the write was acknowledged with certainty, the read-back report is not
+    // certain: the clause shows on the item and on the RAM column.
+    #[test]
+    fn an_uncertain_read_back_shows_the_clause_on_the_item_and_on_the_ram_column() {
+        let (mut model, mut tags, requests) = write_dynmodel(true, false);
+        let reads = answer_write(
+            &mut model,
+            &mut tags,
+            requests[0].0,
+            AckOutcome::Acked,
+            false,
+        );
+        let written = vec![(keys::NAVSPG_DYNMODEL.id, raw(&keys::NAVSPG_DYNMODEL, 2))];
+        assert_eq!(model.column_note(Layer::Ram), None);
+        model.on_report(
+            &mut tags,
+            &report(reads[0].0, answer(Layer::Ram, written.clone()), true),
+        );
+        assert_eq!(model.column_note(Layer::Ram), Some(CLAUSE));
+        // The BBR read-back is certain, yet the item rests on an uncertain report.
+        model.on_report(
+            &mut tags,
+            &report(reads[1].0, answer(Layer::Bbr, written), false),
+        );
+        let status = status_of(&model);
+        assert_eq!(status.state, ItemState::Confirmed);
+        assert_eq!(status.text(), format!("confirmed{CLAUSE}"));
+        // A certain read-back stays without the clause.
+        let (mut model, mut tags, requests) = write_dynmodel(false, false);
+        let reads = answer_write(
+            &mut model,
+            &mut tags,
+            requests[0].0,
+            AckOutcome::Acked,
+            false,
+        );
+        let written = vec![(keys::NAVSPG_DYNMODEL.id, raw(&keys::NAVSPG_DYNMODEL, 2))];
+        model.on_report(
+            &mut tags,
+            &report(reads[0].0, answer(Layer::Ram, written), false),
+        );
+        assert_eq!(status_of(&model).text(), "confirmed");
+        assert_eq!(model.column_note(Layer::Ram), None);
+    }
+
+    // N3: the choices of BBR and Flash are off after every press of Write.
+    #[test]
+    fn the_choices_are_off_after_every_press_of_write_also_when_nothing_is_written() {
+        let (mut model, mut tags) = loaded();
+        model.choose_bbr(true);
+        model.choose_flash(true);
+        assert!(model.press_write(&mut tags).is_empty());
+        assert_eq!(model.note(), "No changes");
+        assert_eq!(model.chosen_layers(), (false, false));
+        // A cancelled dialog turns them off too.
+        let (mut model, _tags, _) = write_dynmodel(true, true);
+        assert!(model.confirm().is_some());
+        model.confirm_cancel();
+        assert_eq!(model.chosen_layers(), (false, false));
+        // And a press while a request is open.
+        let (mut model, mut tags, _) = write_dynmodel(false, false);
+        model.choose_bbr(true);
+        assert!(model.press_write(&mut tags).is_empty());
+        assert!(model.note().starts_with("Wait"));
+        assert_eq!(model.chosen_layers(), (false, false));
     }
 
     #[test]
@@ -2617,6 +2804,75 @@ mod tests {
         assert!(effect.follow_up.is_empty());
         assert_eq!(model.note(), "Delete from Flash rejected by the receiver");
         assert!(!model.restart_hint());
+    }
+
+    // N1/M5: a delete with no answer or with an uncertain rejection is read back; a
+    // delete that was not sent, or a certain rejection, is not.
+    #[test]
+    fn the_delete_notes_and_follow_ups_after_every_end() {
+        let all: Vec<KeyId> = keys::ALL.iter().map(|info| info.id).collect();
+        let ack = |outcome| RequestOutcome::Ack(outcome);
+        let cases: Vec<(RequestOutcome, bool, String, bool)> = vec![
+            (
+                ack(AckOutcome::NoAnswer),
+                false,
+                "Delete from BBR: no answer from the receiver".to_owned(),
+                true,
+            ),
+            (
+                RequestOutcome::NotSent("gone".to_owned()),
+                false,
+                "Delete from BBR was not sent: gone".to_owned(),
+                false,
+            ),
+            (
+                ack(AckOutcome::Rejected),
+                true,
+                format!("Delete from BBR: rejected, not certain{CLAUSE}"),
+                true,
+            ),
+            (
+                ack(AckOutcome::Rejected),
+                false,
+                "Delete from BBR rejected by the receiver".to_owned(),
+                false,
+            ),
+            (
+                ack(AckOutcome::Acked),
+                true,
+                format!("Delete from BBR acknowledged. The defaults act after a restart.{CLAUSE}"),
+                true,
+            ),
+        ];
+        for (outcome, uncertain, note, reads) in cases {
+            let (mut model, mut tags) = loaded();
+            model.ask_defaults();
+            model.set_defaults_layers(true, false);
+            let requests = model.confirm_ok(&mut tags);
+            let effect = model
+                .on_report(
+                    &mut tags,
+                    &report(requests[0].0, outcome.clone(), uncertain),
+                )
+                .unwrap();
+            assert_eq!(model.note(), note, "{outcome:?} {uncertain}");
+            if reads {
+                assert_eq!(
+                    effect
+                        .follow_up
+                        .iter()
+                        .map(|(_, r)| r.clone())
+                        .collect::<Vec<_>>(),
+                    vec![Request::Read(ReadRequest {
+                        layer: Layer::Bbr,
+                        keys: all.clone()
+                    })],
+                    "{outcome:?} {uncertain}"
+                );
+            } else {
+                assert!(effect.follow_up.is_empty(), "{outcome:?} {uncertain}");
+            }
+        }
     }
 
     #[test]
@@ -2879,18 +3135,30 @@ mod tests {
         matches!(request, Request::User(_))
     }
 
-    // S4 (RR-25, D7): after a read, every kind of report, every edit and every preset,
-    // the model has built no request of a user action. Only the buttons Write (RAM and
-    // BBR) and OK of a dialog build one (the tests above show their bytes).
-    #[test]
-    fn s4_nothing_builds_a_user_request_except_the_write_button_and_the_confirm() {
-        let mut model = ConfigModel::new();
-        let mut tags = TagIssuer::default();
-        let mut built: Vec<(Tag, Request)> = Vec::new();
-        built.extend(model.press_read(&mut tags));
-        // Every kind of report for each of the four reads, in turn.
-        let reads = built.clone();
-        let outcomes = [
+    // S4 (RR-25, D7 and rule 1): the model builds a request of a user action only for
+    // the button Write (RAM and BBR) and the OK of a dialog. Every other path gives
+    // polls only: a report of any kind, and the end of the connection, for every kind
+    // of open job.
+
+    /// The kinds of open jobs that the test opens, in the order of `open_job`.
+    const S4_KINDS: [&str; 7] = [
+        "column read",
+        "write",
+        "read-back",
+        "delete",
+        "read after a delete",
+        "reset",
+        "connect read",
+    ];
+
+    /// The user requests that the buttons of each kind build while the job is opened:
+    /// the Write button, the OK of the defaults dialog (two layers) and the OK of the
+    /// reset dialog.
+    const S4_USER_REQUESTS: [usize; 7] = [0, 1, 1, 2, 2, 1, 0];
+
+    /// The nine ends of a request that a report can carry.
+    fn all_outcomes() -> [RequestOutcome; 9] {
+        [
             RequestOutcome::Sent,
             RequestOutcome::Ack(AckOutcome::Acked),
             RequestOutcome::Ack(AckOutcome::Rejected),
@@ -2900,65 +3168,203 @@ mod tests {
             read_end(AckOutcome::NoAnswer),
             RequestOutcome::NotSent("x".to_owned()),
             answer(Layer::Ram, ram_fixture()),
-        ];
-        for (n, (tag, _)) in reads.iter().enumerate() {
-            let outcome = outcomes[n % outcomes.len()].clone();
-            if let Some(effect) = model.on_report(&mut tags, &report(*tag, outcome, n % 2 == 0)) {
-                built.extend(effect.follow_up);
+        ]
+    }
+
+    /// A model with a job of the kind `kind` open, every request built to open it, and
+    /// the tags that have no report yet.
+    fn open_job(kind: usize) -> (ConfigModel, TagIssuer, Vec<(Tag, Request)>, Vec<Tag>) {
+        let (mut model, mut tags) = loaded();
+        let mut built: Vec<(Tag, Request)>;
+        let mut open: Vec<Tag>;
+        match kind {
+            0 => {
+                built = model.press_read(&mut tags);
+                open = built.iter().map(|(tag, _)| *tag).collect();
+            }
+            1 | 2 => {
+                model.set_named(keys::NAVSPG_DYNMODEL.id, 2).unwrap();
+                built = model.press_write(&mut tags);
+                open = vec![built[0].0];
+                if kind == 2 {
+                    let reads =
+                        answer_write(&mut model, &mut tags, open[0], AckOutcome::Acked, false);
+                    open = reads.iter().map(|(tag, _)| *tag).collect();
+                    built.extend(reads);
+                }
+            }
+            3 | 4 => {
+                model.ask_defaults();
+                model.set_defaults_layers(true, true);
+                built = model.confirm_ok(&mut tags);
+                open = built.iter().map(|(tag, _)| *tag).collect();
+                if kind == 4 {
+                    let mut reads = Vec::new();
+                    for tag in open {
+                        let ack = report(tag, RequestOutcome::Ack(AckOutcome::Acked), false);
+                        reads.extend(model.on_report(&mut tags, &ack).unwrap().follow_up);
+                    }
+                    open = reads.iter().map(|(tag, _)| *tag).collect();
+                    built.extend(reads);
+                }
+            }
+            5 => {
+                model.ask_reset(ResetKind::Restart);
+                built = model.confirm_ok(&mut tags);
+                open = vec![built[0].0];
+            }
+            _ => {
+                let tag = tags.issue();
+                let eight: Vec<KeyId> = GUI_MESSAGE_ITEMS
+                    .iter()
+                    .chain(RAW_MESSAGE_ITEMS.iter())
+                    .map(|info| info.id)
+                    .collect();
+                model.expect_connect_read(tag, eight);
+                built = Vec::new();
+                open = vec![tag];
             }
         }
-        // A full RAM read, edits and presets.
-        let (mut model2, mut tags2) = loaded();
+        (model, tags, built, open)
+    }
+
+    /// Gives every tag a report of `outcome` and returns the requests that follow, as
+    /// pairs of tag and request.
+    fn feed(
+        model: &mut ConfigModel,
+        tags: &mut TagIssuer,
+        open: &[Tag],
+        outcome: &RequestOutcome,
+        uncertain: bool,
+        fed: &mut usize,
+    ) -> Vec<(Tag, Request)> {
+        let mut follow_up = Vec::new();
+        for tag in open {
+            *fed += 1;
+            let effect = model
+                .on_report(tags, &report(*tag, outcome.clone(), uncertain))
+                .expect("the tag is open");
+            follow_up.extend(effect.follow_up);
+        }
+        follow_up
+    }
+
+    #[test]
+    fn s4_nothing_builds_a_user_request_except_the_write_button_and_the_confirm() {
+        let outcomes = all_outcomes();
+        assert_eq!(outcomes.len(), 9);
+        let mut fed = 0;
+        for (kind, name) in S4_KINDS.iter().enumerate() {
+            // The setup: only the buttons build a user request, as many as expected.
+            let (_, _, built, open) = open_job(kind);
+            let users = built.iter().filter(|(_, request)| is_user(request)).count();
+            assert_eq!(users, S4_USER_REQUESTS[kind], "setup of {name}");
+            assert!(!open.is_empty(), "{name}");
+            // The full product: two reports in a row, each of the 9 ends with
+            // `uncertain` true and false. The follow-ups of each are polls only.
+            for first in &outcomes {
+                for first_uncertain in [false, true] {
+                    for second in &outcomes {
+                        for second_uncertain in [false, true] {
+                            let (mut model, mut tags, _, open) = open_job(kind);
+                            let step1 = feed(
+                                &mut model,
+                                &mut tags,
+                                &open,
+                                first,
+                                first_uncertain,
+                                &mut fed,
+                            );
+                            let again: Vec<Tag> = step1.iter().map(|(tag, _)| *tag).collect();
+                            let step2 = feed(
+                                &mut model,
+                                &mut tags,
+                                &again,
+                                second,
+                                second_uncertain,
+                                &mut fed,
+                            );
+                            for (_, request) in step1.iter().chain(step2.iter()) {
+                                assert!(
+                                    matches!(request, Request::Read(_)),
+                                    "{name}: {first:?} {first_uncertain} then {second:?}: {request:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // The end of the connection with the job open builds nothing and leaves no
+            // job open.
+            let (mut model, mut tags, _, _) = open_job(kind);
+            model.on_disconnect(&mut tags);
+            assert!(!model.busy(), "{name}");
+        }
+        // 7 kinds, 18 first reports, and the second reports of the follow-ups. The
+        // count proves that the loops ran.
+        assert!(fed >= S4_KINDS.len() * 18, "{fed}");
+    }
+
+    #[test]
+    fn s4_a_disconnect_with_jobs_of_every_kind_open_builds_nothing() {
+        // The buttons do not allow a write and a delete together, so three models hold
+        // the kinds that can be open at one time.
+        let (mut model, mut tags) = loaded();
+        model.set_named(keys::NAVSPG_DYNMODEL.id, 2).unwrap();
+        let mut built = model.press_write(&mut tags);
+        model.ask_reset(ResetKind::Hot);
+        built.extend(model.confirm_ok(&mut tags));
+        built.extend(model.press_read(&mut tags));
+        let connect = tags.issue();
+        model.expect_connect_read(connect, vec![keys::MSGOUT_UBX_NAV_PVT_USB.id]);
+        assert_eq!(built.iter().filter(|(_, r)| is_user(r)).count(), 2);
+        model.on_disconnect(&mut tags);
+        assert!(!model.busy());
+        assert_eq!(status_of(&model).state, ItemState::Interrupted);
+
+        let (mut model, mut tags) = loaded();
+        model.ask_defaults();
+        model.set_defaults_layers(true, true);
+        let deletes = model.confirm_ok(&mut tags);
+        assert_eq!(deletes.len(), 2);
+        let _ = model.press_read(&mut tags);
+        model.on_disconnect(&mut tags);
+        assert!(!model.busy());
+        assert!(model.note().contains("may hold the change"));
+
+        // Read-backs and a reset open at the same time.
+        let (mut model, mut tags) = loaded();
+        model.set_named(keys::NAVSPG_DYNMODEL.id, 2).unwrap();
+        model.choose_bbr(true);
+        let write = model.press_write(&mut tags);
+        let reads = answer_write(&mut model, &mut tags, write[0].0, AckOutcome::Acked, false);
+        assert_eq!(reads.len(), 2);
+        model.on_disconnect(&mut tags);
+        assert!(!model.busy());
+        let status = status_of(&model);
+        assert_eq!(status.state, ItemState::Acknowledged);
+        assert!(!status.text().contains("not sent"));
+    }
+
+    // Edits and presets return counts and results, never a request. The dialogs open
+    // and are cancelled without a request.
+    #[test]
+    fn s4_edits_presets_and_dialogs_build_no_request() {
+        let (mut model, mut tags) = loaded();
         for preset in Preset::ALL {
-            model2.apply_preset(preset);
+            model.apply_preset(preset);
         }
         for info in keys::ALL {
-            let _ = model2.set_bool(info.id, true);
-            let _ = model2.set_named(info.id, 1);
-            let _ = model2.set_number(info.id, 3.0);
+            let _ = model.set_bool(info.id, true);
+            let _ = model.set_named(info.id, 1);
+            let _ = model.set_number(info.id, 3.0);
         }
-        // The dialogs open without building anything.
-        model2.ask_defaults();
-        model2.set_defaults_layers(true, true);
-        model2.ask_reset(ResetKind::Restart);
-        model2.confirm_cancel();
-        // Reports of a write of every kind: their follow-ups are read-backs only.
-        model2.set_named(keys::NAVSPG_DYNMODEL.id, 2).unwrap();
-        let writes = model2.press_write(&mut tags2);
-        assert!(writes.iter().all(|(_, request)| is_user(request)));
-        for outcome in [
-            RequestOutcome::Ack(AckOutcome::Acked),
-            RequestOutcome::Ack(AckOutcome::Rejected),
-            RequestOutcome::Ack(AckOutcome::NoAnswer),
-            RequestOutcome::NotSent("x".to_owned()),
-        ] {
-            let (mut model3, mut tags3) = loaded();
-            model3.set_named(keys::NAVSPG_DYNMODEL.id, 2).unwrap();
-            model3.choose_bbr(true);
-            let writes = model3.press_write(&mut tags3);
-            let effect = model3
-                .on_report(&mut tags3, &report(writes[0].0, outcome, true))
-                .unwrap();
-            built.extend(effect.follow_up);
-        }
-        built.extend(writes);
-        // The only user request is the write of the button, made above on purpose.
-        let users: Vec<&(Tag, Request)> = built.iter().filter(|(_, r)| is_user(r)).collect();
-        assert_eq!(users.len(), 1, "{users:?}");
-        assert!(matches!(
-            users[0].1,
-            Request::User(UserRequest::Write {
-                also_bbr: false,
-                also_flash: false,
-                ..
-            })
-        ));
-        // Everything else is a poll.
-        assert!(
-            built
-                .iter()
-                .filter(|(_, r)| !is_user(r))
-                .all(|(_, r)| matches!(r, Request::Read(_)))
-        );
+        model.ask_defaults();
+        model.set_defaults_layers(true, true);
+        model.ask_reset(ResetKind::Restart);
+        model.confirm_cancel();
+        assert!(model.confirm().is_none());
+        assert!(!model.busy(), "nothing was built, so no job is open");
+        assert!(model.confirm_ok(&mut tags).is_empty());
     }
 }

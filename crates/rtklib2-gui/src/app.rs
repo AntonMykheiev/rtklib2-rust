@@ -930,6 +930,7 @@ mod tests {
     fn s2_no_event_makes_a_user_request() {
         let events = all_events();
         let mut kinds: Vec<&str> = events.iter().map(event_kind).collect();
+        kinds.sort_unstable();
         kinds.dedup();
         assert_eq!(kinds.len(), 9, "every kind of event is in the list");
         for options in hand_made_options() {

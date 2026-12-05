@@ -477,6 +477,11 @@ pub(crate) struct SessionCore {
     open_poll: Option<OpenPoll>,
     /// Class and id of every frame of this session whose wait ended with `NoAnswer`, or
     /// whose VALGET poll ended without its answer.
+    ///
+    /// A VALGET has two things that can come late: its answer frame and its ACK. Both
+    /// go into the one entry `(0x06, 0x8b)`, they are not tracked apart. This is safe:
+    /// the joined entry marks more later VALGET reports as not certain, never fewer, so
+    /// a late answer or a late ACK of an earlier poll can never be taken as certain.
     unanswered: Vec<(u8, u8)>,
 }
 
@@ -1657,6 +1662,21 @@ mod tests {
         0x21, 0x00, 0x11, 0x20, // CFG-NAVSPG-DYNMODEL
         0xec, 0x5e, // checksum
     ];
+    /// The polls of CFG-NAVSPG-DYNMODEL for Flash (layer 2) and Default (layer 7), as
+    /// 3.10.25 of UBX-22008968 R01 numbers the layers. The sums come from a separate
+    /// script and agree with the reviewer's own hand sums.
+    const READ_FLASH_DYNMODEL_BYTES: [u8; 16] = [
+        0xb5, 0x62, 0x06, 0x8b, 0x08, 0x00, // header
+        0x00, 0x02, 0x00, 0x00, // version 0, layer Flash (2), position 0
+        0x21, 0x00, 0x11, 0x20, // CFG-NAVSPG-DYNMODEL
+        0xed, 0x65, // checksum
+    ];
+    const READ_DEFAULT_DYNMODEL_BYTES: [u8; 16] = [
+        0xb5, 0x62, 0x06, 0x8b, 0x08, 0x00, // header
+        0x00, 0x07, 0x00, 0x00, // version 0, layer Default (7), position 0
+        0x21, 0x00, 0x11, 0x20, // CFG-NAVSPG-DYNMODEL
+        0xf2, 0x88, // checksum
+    ];
     const WRITE_RAM_BBR_DYNMODEL_BYTES: [u8; 17] = [
         0xb5, 0x62, 0x06, 0x8a, 0x09, 0x00, // header
         0x00, 0x03, 0x00, 0x00, // version 0, layers RAM and BBR (0x03), reserved
@@ -1822,9 +1842,9 @@ mod tests {
             Request::Read(read) => match read.layer {
                 Layer::Ram => READ_RAM_MSGOUT_BYTES.to_vec(),
                 Layer::Bbr => READ_BBR_DYNMODEL_BYTES.to_vec(),
-                Layer::Flash | Layer::Default | Layer::Other(_) => {
-                    panic!("no test case reads this layer")
-                }
+                Layer::Flash => READ_FLASH_DYNMODEL_BYTES.to_vec(),
+                Layer::Default => READ_DEFAULT_DYNMODEL_BYTES.to_vec(),
+                Layer::Other(_) => panic!("no test case reads this layer"),
             },
             Request::User(user) => match user {
                 UserRequest::Write {
@@ -1884,6 +1904,14 @@ mod tests {
             }),
             Request::Read(ReadRequest {
                 layer: Layer::Bbr,
+                keys: vec![dynmodel],
+            }),
+            Request::Read(ReadRequest {
+                layer: Layer::Flash,
+                keys: vec![dynmodel],
+            }),
+            Request::Read(ReadRequest {
+                layer: Layer::Default,
                 keys: vec![dynmodel],
             }),
             Request::User(UserRequest::Write {
@@ -1962,7 +1990,7 @@ mod tests {
     #[test]
     fn s1_every_request_gives_its_hand_written_bytes_and_checksum() {
         let cases = s1_cases();
-        assert_eq!(cases.len(), 19);
+        assert_eq!(cases.len(), 21);
         for request in &cases {
             let expected = hand_written_bytes(request);
             let frame = request_frame(request).unwrap();
