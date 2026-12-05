@@ -6,7 +6,16 @@ own projects with little effort.
 
 ## Status
 
-Early work. There is no usable code yet.
+Early work. Slice S2 of the first milestone works: the crate `rtklib2` reads RINEX 2
+observation and GPS navigation files, computes a single point position (GPS only) for
+each epoch and writes a `.pos` file in the format of RTKLIB. Each epoch of the stored
+GPS data set agrees with the C program RTKLIB-EX within the tolerances of the tests,
+and the written `.pos` file is compared with the stored C file line by line (a
+standard deviation can differ in the last digit, because C stores it as `float`). More
+satellite systems, RTK and more file formats come next.
+
+The Cargo checks run on GitHub Actions on Linux, macOS and Windows, each on x86-64 and
+ARM64. The libraries build for Android and iOS; nothing is linked or run there.
 
 ## Origin and thanks
 
