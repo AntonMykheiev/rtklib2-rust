@@ -1,0 +1,500 @@
+//! Shared helpers of the tests of `rtklib2-formats`: the path of the test data, the
+//! parser of the stored extract of the C trace, and the parser and the comparison of
+//! the solution lines of the stored `.pos` file.
+//!
+//! The format of the extract is owned by `testdata/reference/commands.txt` (the
+//! section "Run spp_gps_0759_trace", "Kept line kinds"). This file is the one parser
+//! of it; tests of other tasks use it and extend it.
+
+// Each test crate uses a part of this module.
+#![allow(dead_code)]
+
+use rtklib2_core::consts::RE_WGS84;
+use rtklib2_core::coord::ecef_to_geodetic;
+use rtklib2_core::spp::Solution;
+use std::path::PathBuf;
+
+/// The path of a file in the folder `testdata/` of the workspace root.
+pub fn testdata(relative: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("testdata")
+        .join(relative)
+}
+
+/// One line `4 satposs: ...`: the pseudorange and the satellite data of one satellite.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TraceSat {
+    /// Satellite number of RTKLIB (for GPS the PRN).
+    pub sat: u8,
+    /// Fraction of the second of the signal transmission time (s).
+    pub time: f64,
+    /// Satellite clock correction (s).
+    pub dt: f64,
+    /// First non-zero pseudorange of the satellite (m).
+    pub pr: f64,
+    /// Satellite position in ECEF (m).
+    pub rs: [f64; 3],
+    /// Satellite clock bias with relativity (ns).
+    pub dts: f64,
+    /// Variance of the satellite position and clock (m2).
+    pub var: f64,
+}
+
+/// One block: the line `3 satposs : ...` and the satellite lines after it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TraceEpoch {
+    /// Time of the first observation of the epoch, `yyyy/mm/dd hh:mm:ss.sss`.
+    pub teph: String,
+    /// Number of satellite records of the epoch.
+    pub n: usize,
+    /// Ephemeris option (0 is broadcast).
+    pub ephopt: i32,
+    /// The satellite lines, in the order of the file.
+    pub satellites: Vec<TraceSat>,
+}
+
+/// One line `2 hh:mm:ss.ss: point pos error (gdop error nv=.. gdop=..)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TracePointError {
+    /// Index in `epochs` of the block that stands before the line.
+    pub after_epoch: usize,
+    /// Time of the solution, `hh:mm:ss.ss`.
+    pub time: String,
+    /// Number of rows of the least squares system.
+    pub nv: usize,
+    /// GDOP.
+    pub gdop: f64,
+}
+
+/// The whole extract.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TraceExtract {
+    /// `nobs` of the line `4 readrnxobs`: satellite records of the whole file.
+    pub nobs: usize,
+    /// `stat` of the line `4 readrnxobs`.
+    pub stat: i32,
+    /// `n` of the line `4 uniqeph`.
+    pub uniqeph: usize,
+    /// The blocks, one per epoch.
+    pub epochs: Vec<TraceEpoch>,
+    /// The lines `2 ...: point pos error`.
+    pub point_errors: Vec<TracePointError>,
+}
+
+/// The text after `key` up to the next blank (or the end of the line).
+fn value_after<'a>(line: &'a str, key: &str) -> &'a str {
+    let rest = line
+        .split_once(key)
+        .unwrap_or_else(|| panic!("no {key:?} in {line:?}"))
+        .1
+        .trim_start();
+    rest.split_whitespace().next().unwrap_or("")
+}
+
+fn number<T: std::str::FromStr>(text: &str) -> T {
+    text.trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("not a number: {text:?}"))
+}
+
+fn parse_sat(line: &str) -> TraceSat {
+    // 4 satposs: 3,time=0.917287160 dt=0.000096731 pr=24767686.375 rs=-24595184.341 -10320589.582   1244218.674 dts=   96721.355 var=  5.760
+    let sat = line
+        .strip_prefix("4 satposs:")
+        .and_then(|rest| rest.split_once(','))
+        .unwrap_or_else(|| panic!("bad satellite line {line:?}"))
+        .0;
+    let (_, after_rs) = line.split_once(" rs=").expect("rs=");
+    let (rs_text, after_dts) = after_rs.split_once(" dts=").expect("dts=");
+    let (dts_text, var_text) = after_dts.split_once(" var=").expect("var=");
+    let rs: Vec<f64> = rs_text.split_whitespace().map(number).collect();
+    TraceSat {
+        sat: number(sat),
+        time: number(value_after(line, ",time=")),
+        dt: number(value_after(line, " dt=")),
+        pr: number(value_after(line, " pr=")),
+        rs: [rs[0], rs[1], rs[2]],
+        dts: number(dts_text),
+        var: number(var_text),
+    }
+}
+
+fn parse_point_error(line: &str, after_epoch: usize) -> TracePointError {
+    // 2 00:57:30.00: point pos error (gdop error nv=10 gdop=31.7)
+    let rest = line.strip_prefix("2 ").expect("level 2");
+    let (time, _) = rest
+        .split_once(": point pos error")
+        .expect("point pos error");
+    TracePointError {
+        after_epoch,
+        time: time.to_string(),
+        nv: number(value_after(line, " nv=")),
+        gdop: number(value_after(line, " gdop=").trim_end_matches(')')),
+    }
+}
+
+/// Parses the text of the extract (`testdata/reference/spp_gps_0759_trace.txt`).
+pub fn parse_trace_extract(text: &str) -> TraceExtract {
+    let mut nobs = None;
+    let mut stat = None;
+    let mut uniqeph = None;
+    let mut epochs: Vec<TraceEpoch> = Vec::new();
+    let mut point_errors = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("4 readrnxobs:") {
+            nobs = Some(number(value_after(line, "nobs=")));
+            stat = Some(number(value_after(line, "stat=")));
+        } else if line.starts_with("4 uniqeph:") {
+            uniqeph = Some(number(value_after(line, "n=")));
+        } else if line.starts_with("3 satposs :") {
+            epochs.push(TraceEpoch {
+                // The time text has a blank inside: "yyyy/mm/dd hh:mm:ss.sss".
+                teph: line
+                    .split_once("teph=")
+                    .and_then(|(_, rest)| rest.split_once(" n="))
+                    .expect("teph")
+                    .0
+                    .to_string(),
+                n: number(value_after(line, " n=")),
+                ephopt: number(value_after(line, "ephopt=")),
+                satellites: Vec::new(),
+            });
+        } else if line.starts_with("4 satposs:") {
+            epochs
+                .last_mut()
+                .expect("a satellite line before a block line")
+                .satellites
+                .push(parse_sat(line));
+        } else if line.starts_with("2 ") {
+            point_errors.push(parse_point_error(line, epochs.len().saturating_sub(1)));
+        } else {
+            panic!("unknown line in the trace extract: {line:?}");
+        }
+    }
+    TraceExtract {
+        nobs: nobs.expect("readrnxobs line"),
+        stat: stat.expect("stat"),
+        uniqeph: uniqeph.expect("uniqeph line"),
+        epochs,
+        point_errors,
+    }
+}
+
+/// Reads `testdata/reference/spp_gps_0759_trace.txt` and parses it.
+pub fn read_trace_extract() -> TraceExtract {
+    let path = testdata("reference").join("spp_gps_0759_trace.txt");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    parse_trace_extract(&text)
+}
+
+/// One solution line of a `.pos` file in the default format of `rnx2rtkp` (latitude,
+/// longitude, height): the 15 columns of `outsols` and `outpos`
+/// (`src/solution.c:1745` and `:1234`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PosLine {
+    /// GPS week.
+    pub week: i32,
+    /// Time of week (s), 3 decimals.
+    pub tow: f64,
+    /// Latitude (deg), 9 decimals.
+    pub latitude: f64,
+    /// Longitude (deg), 9 decimals.
+    pub longitude: f64,
+    /// Ellipsoidal height (m), 4 decimals.
+    pub height: f64,
+    /// Solution status Q.
+    pub q: u8,
+    /// Number of satellites.
+    pub ns: usize,
+    /// Standard deviation of north (m).
+    pub sdn: f64,
+    /// Standard deviation of east (m).
+    pub sde: f64,
+    /// Standard deviation of up (m).
+    pub sdu: f64,
+    /// Signed root of the north-east covariance (m).
+    pub sdne: f64,
+    /// Signed root of the east-up covariance (m).
+    pub sdeu: f64,
+    /// Signed root of the up-north covariance (m).
+    pub sdun: f64,
+    /// Age of the differential correction (s).
+    pub age: f64,
+    /// Ratio of the ambiguity test.
+    pub ratio: f64,
+}
+
+/// Number of columns of a solution line.
+const POS_COLUMNS: usize = 15;
+
+/// The names of the 15 columns of a solution line, in the order of the line.
+pub const POS_COLUMN_NAMES: [&str; POS_COLUMNS] = [
+    "week",
+    "tow",
+    "latitude",
+    "longitude",
+    "height",
+    "Q",
+    "ns",
+    "sdn",
+    "sde",
+    "sdu",
+    "sdne",
+    "sdeu",
+    "sdun",
+    "age",
+    "ratio",
+];
+
+/// The columns of the six standard deviations (`sdn` to `sdun`) in a solution line.
+pub const POS_DEVIATION_COLUMNS: std::ops::Range<usize> = 7..13;
+
+/// Bound of a standard deviation (m): the `.pos` file prints 4 decimals (one print step
+/// is 0.0001 m); the margin covers the `float` storage of C (K10). `untested`.
+pub const DEVIATION_BOUND: f64 = 0.0001 + 1e-9;
+
+/// The 15 whitespace separated fields of a solution line, as text.
+pub fn split_pos_fields(line: &str) -> Vec<&str> {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(fields.len(), POS_COLUMNS, "not 15 columns: {line:?}");
+    fields
+}
+
+/// One field that has another text in two solution lines.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PosFieldDifference {
+    /// Index of the column, 0 to 14 (see `POS_COLUMN_NAMES`).
+    pub column: usize,
+    /// The text of the first line.
+    pub first: String,
+    /// The text of the second line.
+    pub second: String,
+}
+
+/// Compares two solution lines field by field as text and returns the fields that
+/// differ. The widths of the fields are not compared, only the text of each field.
+pub fn pos_field_differences(first: &str, second: &str) -> Vec<PosFieldDifference> {
+    split_pos_fields(first)
+        .into_iter()
+        .zip(split_pos_fields(second))
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(column, (a, b))| PosFieldDifference {
+            column,
+            first: a.to_string(),
+            second: b.to_string(),
+        })
+        .collect()
+}
+
+fn parse_pos_line(line: &str) -> PosLine {
+    let fields = split_pos_fields(line);
+    PosLine {
+        week: number(fields[0]),
+        tow: number(fields[1]),
+        latitude: number(fields[2]),
+        longitude: number(fields[3]),
+        height: number(fields[4]),
+        q: number(fields[5]),
+        ns: number(fields[6]),
+        sdn: number(fields[7]),
+        sde: number(fields[8]),
+        sdu: number(fields[9]),
+        sdne: number(fields[10]),
+        sdeu: number(fields[11]),
+        sdun: number(fields[12]),
+        age: number(fields[13]),
+        ratio: number(fields[14]),
+    }
+}
+
+/// Parses the solution lines of a `.pos` text: lines that start with `%` are skipped;
+/// a line end of CR LF is accepted.
+pub fn parse_pos_lines(text: &str) -> Vec<PosLine> {
+    text.lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .filter(|line| !line.starts_with('%') && !line.trim().is_empty())
+        .map(parse_pos_line)
+        .collect()
+}
+
+/// Reads `testdata/reference/spp_gps_0759.pos` and parses its solution lines.
+pub fn read_pos_lines() -> Vec<PosLine> {
+    let path = testdata("reference").join("spp_gps_0759.pos");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    parse_pos_lines(&text)
+}
+
+/// The differences between a solution and a line of a `.pos` file. A value is an
+/// absolute difference.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PosDifference {
+    /// The weeks are equal.
+    pub same_week: bool,
+    /// Time of week (s).
+    pub time: f64,
+    /// North, east and up position (m), in the local frame of the line.
+    pub position: [f64; 3],
+    /// The Q of the solution equals the Q of the line.
+    pub same_q: bool,
+    /// The number of satellites equals `ns` of the line.
+    pub same_satellites: bool,
+    /// The six standard deviations, in the order of the columns `sdn` to `sdun` (m).
+    pub deviations: [f64; 6],
+    /// `age` and `ratio` of the solution are `None` and the line prints 0.
+    pub age_ratio_none: bool,
+}
+
+/// Compares a solution with a line of the `.pos` file. The position difference is
+/// in local metres: `dN = dlat * RE_WGS84`, `dE = dlon * RE_WGS84 * cos(lat)` and
+/// `dU = dh`, at the latitude of the line.
+pub fn compare_pos_line(solution: &Solution, line: &PosLine) -> PosDifference {
+    let (week, tow) = solution.time.to_gps_week();
+    let pos = ecef_to_geodetic(&solution.position);
+    let lat = line.latitude.to_radians();
+    let d = solution.enu_deviations();
+    let wanted = [
+        line.sdn, line.sde, line.sdu, line.sdne, line.sdeu, line.sdun,
+    ];
+    let got = [d.north, d.east, d.up, d.north_east, d.east_up, d.up_north];
+    let mut deviations = [0.0; 6];
+    for (out, (a, b)) in deviations.iter_mut().zip(got.iter().zip(&wanted)) {
+        *out = (a - b).abs();
+    }
+    PosDifference {
+        same_week: week == line.week,
+        time: (tow - line.tow).abs(),
+        position: [
+            ((pos[0] - lat) * RE_WGS84).abs(),
+            ((pos[1] - line.longitude.to_radians()) * RE_WGS84 * lat.cos()).abs(),
+            (pos[2] - line.height).abs(),
+        ],
+        same_q: solution.status.q() == line.q,
+        same_satellites: solution.satellites == line.ns,
+        deviations,
+        age_ratio_none: solution.age.is_none()
+            && solution.ratio.is_none()
+            && line.age == 0.0
+            && line.ratio == 0.0,
+    }
+}
+
+<<<<<<< HEAD
+// Helpers of the multi-system data set STR1 (task RR-52). The format of the extract
+// `testdata/reference/spp_multi_str1_trace.txt` is the one of `parse_trace_extract` and
+// the extra line `4 uniqgeph: ng=`; see `testdata/reference/commands.txt`, section 9.
+
+/// First C satellite number of each system, minus one: the number of the satellite with
+/// the PRN `MINPRN` of the system is this value plus one (R17 of the task RR-50;
+/// `satno`, `src/rtkcmn.c:398-430`).
+const C_NUMBER_GLONASS_BASE: u8 = 32;
+const C_NUMBER_GALILEO_BASE: u8 = 59;
+const C_NUMBER_QZSS_BASE: u8 = 95;
+const C_NUMBER_BEIDOU_BASE: u8 = 105;
+const C_NUMBER_NAVIC_BASE: u8 = 155;
+/// The number of an SBAS satellite is its PRN plus this value (R17).
+const C_NUMBER_SBAS_OFFSET: u8 = 50;
+/// The C number of the last NavIC satellite (`NSATGPS` ... `NSATIRN` summed, R17).
+const C_NUMBER_LAST_NAVIC: u8 = 169;
+/// The PRN that the library gives to the first QZSS satellite (`MINPRNQZS`, 193).
+const QZSS_PRN_BASE: u8 = 192;
+
+/// The satellite of a C satellite number (the number in the lines `4 satposs`), or
+/// `None` for a number without a satellite. The numbers follow R17: GPS PRN; GLONASS 32
+/// plus slot; Galileo 59 plus PRN; QZSS 95 plus the number of `Jnn` (J01 is 96); BeiDou
+/// 105 plus PRN; NavIC 155 plus PRN; SBAS PRN minus 50.
+pub fn satellite_of_c_number(number: u8) -> Option<rtklib2_core::sat::Satellite> {
+    use rtklib2_core::sat::{Satellite, System};
+    let (system, prn) = match number {
+        0 => return None,
+        1..=32 => (System::Gps, number),
+        33..=59 => (System::Glonass, number - C_NUMBER_GLONASS_BASE),
+        60..=95 => (System::Galileo, number - C_NUMBER_GALILEO_BASE),
+        96..=105 => (System::Qzss, QZSS_PRN_BASE + (number - C_NUMBER_QZSS_BASE)),
+        106..=155 => (System::BeiDou, number - C_NUMBER_BEIDOU_BASE),
+        156..=C_NUMBER_LAST_NAVIC => (System::Navic, number - C_NUMBER_NAVIC_BASE),
+        _ => (System::Sbas, number.checked_sub(C_NUMBER_SBAS_OFFSET)?),
+    };
+    Satellite::new(system, prn).ok()
+}
+
+/// The extract of the trace of a multi-system run: the lines of `TraceExtract` and the
+/// number `ng` of the line `4 uniqgeph`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultiTraceExtract {
+    /// The lines that `parse_trace_extract` reads.
+    pub extract: TraceExtract,
+    /// `ng` of the line `4 uniqgeph`.
+    pub uniqgeph: usize,
+}
+
+/// Parses the text of `testdata/reference/spp_multi_str1_trace.txt`.
+pub fn parse_multi_trace_extract(text: &str) -> MultiTraceExtract {
+    let mut uniqgeph = None;
+    let mut rest = String::new();
+    for line in text.lines() {
+        if line.starts_with("4 uniqgeph:") {
+            uniqgeph = Some(number(value_after(line, "ng=")));
+        } else {
+            rest.push_str(line);
+            rest.push('\n');
+        }
+    }
+    MultiTraceExtract {
+        extract: parse_trace_extract(&rest),
+        uniqgeph: uniqgeph.expect("uniqgeph line"),
+    }
+}
+
+/// Reads `testdata/reference/spp_multi_str1_trace.txt` and parses it.
+pub fn read_multi_trace_extract() -> MultiTraceExtract {
+    let path = testdata("reference").join("spp_multi_str1_trace.txt");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    parse_multi_trace_extract(&text)
+=======
+/// Name of the environment variable with the absolute path of the local test data
+/// folder (rule "Local data (Q3)" of the GUI epic).
+pub const LOCAL_TESTDATA_VARIABLE: &str = "RTKLIB2_LOCAL_TESTDATA";
+
+/// The folder of the local test data, from the value of the variable
+/// `RTKLIB2_LOCAL_TESTDATA`. Panics when the value is missing or is not a folder.
+///
+/// Receiver logs and the C output made from them are local and not in Git (Q3).
+pub fn local_testdata_dir_from(value: Option<std::ffi::OsString>) -> PathBuf {
+    let value = value.unwrap_or_else(|| {
+        panic!(
+            "set the variable {LOCAL_TESTDATA_VARIABLE} to the absolute path of the local \
+             test data folder (Q3: receiver logs stay local, not in Git)"
+        )
+    });
+    let dir = PathBuf::from(value);
+    assert!(
+        dir.is_dir(),
+        "the variable {LOCAL_TESTDATA_VARIABLE} is {} and that is not a folder (Q3)",
+        dir.display()
+    );
+    dir
+}
+
+/// The folder of the local test data, read from the environment (Q3).
+pub fn local_testdata_dir() -> PathBuf {
+    local_testdata_dir_from(std::env::var_os(LOCAL_TESTDATA_VARIABLE))
+}
+
+/// The path of a file in the local test data folder. Panics, and names the path, when
+/// the file does not exist.
+pub fn local_testdata(relative: &str) -> PathBuf {
+    let path = local_testdata_dir().join(relative);
+    assert!(
+        path.is_file(),
+        "the local test data file {} does not exist (Q3)",
+        path.display()
+    );
+    path
+>>>>>>> origin/main
+}
