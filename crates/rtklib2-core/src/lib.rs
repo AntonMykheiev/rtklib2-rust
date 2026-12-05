@@ -7,7 +7,11 @@
 
 mod error;
 
+pub mod atmos;
 pub mod consts;
+pub mod coord;
+pub mod ephemeris;
+pub mod geometry;
 
 pub mod obs;
 pub mod sat;
