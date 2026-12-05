@@ -2001,9 +2001,11 @@ mod tests {
     // Source of the value names: the Constant and Value columns of Table 23 (DGNSSMODE,
     // 6.9.13), Table 25 (FIXMODE, 6.9.14), Table 27 (DYNMODEL, 6.9.14) and Table 52
     // (TMODE-MODE, 6.9.28), written by hand.
+    type ValueName = (u64, &'static str);
+
     #[test]
     fn value_names_of_the_four_keys() {
-        let tables: [(KeyInfo, &[(u64, &str)], u64); 4] = [
+        let tables: [(KeyInfo, &[ValueName], u64); 4] = [
             (
                 keys::NAVHPG_DGNSSMODE,
                 &[(2, "RTK_FLOAT"), (3, "RTK_FIXED")],
