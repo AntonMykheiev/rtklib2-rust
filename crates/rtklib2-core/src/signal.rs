@@ -4,7 +4,7 @@
 
 use crate::consts::{FREQL1, FREQL2, FREQL5};
 use crate::sat::System;
-use std::fmt;
+use core::fmt;
 
 /// Highest priority value of a listed code; the next code of the string has one less.
 /// C: `14` in `getcodepri`, `src/rtkcmn.c:839`.
