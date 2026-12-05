@@ -1847,9 +1847,10 @@ mod tests {
     /// the position found, below the mask (the test result shows it):
     /// `satazel(...)<opt->elmin` skips it (`src/pntpos.c:311`), so `mask[1]` stays 0 and C
     /// ties column 4 with a constraint row (`src/pntpos.c:362-367`). By hand, in the last
-    /// iteration: 5 GPS rows and 5 constraint rows give `nv` = 10, not below `NX` = 9 (`src/pntpos.c:421`); the
-    /// count `ns` of used satellites is 5 (`src/pntpos.c:353`). The group is not in the
-    /// offsets, and `satellites` is the 5 rows of the last iteration, not the 6 of the first.
+    /// iteration: 5 GPS rows and 5 constraint rows give `nv` = 10, not below `NX` = 9
+    /// (`src/pntpos.c:421`); the count `ns` of used satellites is 5 (`src/pntpos.c:353`).
+    /// The group is not in the offsets, and `satellites` is the 5 rows of the last
+    /// iteration, not the 6 of the first.
     #[test]
     fn a_group_that_loses_its_only_row_is_not_listed() {
         use System::Gps;
