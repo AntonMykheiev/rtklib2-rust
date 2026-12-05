@@ -7,8 +7,10 @@
 
 use crate::consts::{CLIGHT, OMGE, RE_WGS84};
 use crate::coord::{dot2, ecef_to_enu, norm, sum_products};
+use crate::math;
+use alloc::vec::Vec;
+use core::f64::consts::{FRAC_PI_2, TAU};
 use nalgebra::Matrix4;
-use std::f64::consts::{FRAC_PI_2, TAU};
 
 /// Smallest horizontal length squared of the unit vector for which the azimuth is
 /// computed (otherwise the azimuth is 0). C: `1E-12`, `src/rtkcmn.c:3624`.
@@ -59,12 +61,12 @@ pub fn azimuth_elevation(pos: &[f64; 3], e: &[f64; 3]) -> (f64, f64) {
         az = if dot2(&enu, &enu) < MIN_HORIZONTAL_SQ {
             0.0
         } else {
-            enu[0].atan2(enu[1])
+            math::atan2(enu[0], enu[1])
         };
         if az < 0.0 {
             az += TAU;
         }
-        el = enu[2].asin();
+        el = math::asin(enu[2]);
     }
     (az, el)
 }
@@ -85,7 +87,11 @@ pub struct Dops {
 /// Square root that gives 0.0 for a negative number and for NaN.
 /// C: the macro `SQRT`, `src/rtkcmn.c:3640` (and `src/solution.c:63`).
 pub(crate) fn sqrt_or_zero(x: f64) -> f64 {
-    if x < 0.0 || x.is_nan() { 0.0 } else { x.sqrt() }
+    if x < 0.0 || x.is_nan() {
+        0.0
+    } else {
+        math::sqrt(x)
+    }
 }
 
 /// Inverse of a 4x4 matrix (rows), or `None` when it cannot be inverted (a zero
@@ -134,9 +140,9 @@ pub fn dops(azel: &[(f64, f64)], elevation_mask: f64) -> Option<Dops> {
         if el < elevation_mask || el <= 0.0 {
             continue;
         }
-        let cosel = el.cos();
-        let sinel = el.sin();
-        rows.push([cosel * az.sin(), cosel * az.cos(), sinel, 1.0]);
+        let cosel = math::cos(el);
+        let sinel = math::sin(el);
+        rows.push([cosel * math::sin(az), cosel * math::cos(az), sinel, 1.0]);
     }
     if rows.len() < 4 {
         return None;
@@ -161,7 +167,7 @@ pub fn dops(azel: &[(f64, f64)], elevation_mask: f64) -> Option<Dops> {
 mod tests {
     use super::*;
     use crate::consts::{CLIGHT, OMGE, RE_WGS84};
-    use std::f64::consts::{FRAC_PI_2, PI};
+    use core::f64::consts::{FRAC_PI_2, PI};
 
     // No upstream test exists for `geodist` and `satazel`. The expected values are
     // derived in each test; end-to-end checks come with the SPP task (RR-10).

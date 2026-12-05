@@ -8,8 +8,9 @@
 
 use crate::consts::CLIGHT;
 use crate::coord::norm;
+use crate::math;
 use crate::time::{SECS_PER_DAY, Time};
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use core::f64::consts::{FRAC_PI_2, PI, TAU};
 
 /// Height below which `klobuchar_delay` gives 0 (m). C: `-1E3`, `src/rtkcmn.c:3685`.
 const KLOB_MIN_HEIGHT: f64 = -1e3;
@@ -206,21 +207,22 @@ pub fn klobuchar_delay(
     let psi = KLOB_PSI_NUM / (elevation / PI + KLOB_PSI_ELEV_OFFSET) - KLOB_PSI_OFFSET;
 
     // subionospheric latitude/longitude (semi-circle)
-    let mut phi = pos[0] / PI + psi * azimuth.cos();
+    let mut phi = pos[0] / PI + psi * math::cos(azimuth);
     phi = phi.clamp(-KLOB_PHI_LIMIT, KLOB_PHI_LIMIT); // C: `src/rtkcmn.c:3693-3694`
-    let lam = pos[1] / PI + psi * azimuth.sin() / (phi * PI).cos();
+    let lam = pos[1] / PI + psi * math::sin(azimuth) / math::cos(phi * PI);
 
     // geomagnetic latitude (semi-circle)
-    phi += KLOB_GEOMAG_AMP * ((lam - KLOB_GEOMAG_LON) * PI).cos();
+    phi += KLOB_GEOMAG_AMP * math::cos((lam - KLOB_GEOMAG_LON) * PI);
 
     // local time (s), 0 <= tt < 86400
     let secs_per_day = SECS_PER_DAY as f64;
     let mut tt = KLOB_SECS_PER_SEMICIRCLE * lam + time.to_gps_week().1;
-    tt -= (tt / secs_per_day).floor() * secs_per_day;
+    tt -= math::floor(tt / secs_per_day) * secs_per_day;
 
     // slant factor
     let f = 1.0
-        + KLOB_SLANT_FACTOR * (KLOB_SLANT_ELEV_OFFSET - elevation / PI).powf(KLOB_SLANT_EXPONENT);
+        + KLOB_SLANT_FACTOR
+            * math::powf(KLOB_SLANT_ELEV_OFFSET - elevation / PI, KLOB_SLANT_EXPONENT);
 
     // ionospheric delay
     let mut amp = ion[0] + phi * (ion[1] + phi * (ion[2] + phi * ion[3]));
@@ -263,20 +265,20 @@ pub fn saastamoinen_delay(pos: &[f64; 3], elevation: f64, humidity: f64) -> f64 
 
     // standard atmosphere
     let hgt = if pos[2] < 0.0 { 0.0 } else { pos[2] };
-    let pres = TROP_PRES0 * (1.0 - TROP_PRES_HEIGHT_FACTOR * hgt).powf(TROP_PRES_EXPONENT);
+    let pres = TROP_PRES0 * math::powf(1.0 - TROP_PRES_HEIGHT_FACTOR * hgt, TROP_PRES_EXPONENT);
     let temp = TROP_TEMP0 - TROP_LAPSE_RATE * hgt + TROP_CELSIUS_TO_KELVIN;
     let e = TROP_VAPOR_FACTOR
         * humidity
-        * ((TROP_VAPOR_EXP_A * temp - TROP_VAPOR_EXP_B) / (temp - TROP_VAPOR_EXP_C)).exp();
+        * math::exp((TROP_VAPOR_EXP_A * temp - TROP_VAPOR_EXP_B) / (temp - TROP_VAPOR_EXP_C));
 
     // saastamoinen model
     let z = FRAC_PI_2 - elevation;
     let trph = TROP_HYDRO_FACTOR * pres
         / (1.0
-            - TROP_HYDRO_LAT_FACTOR * (2.0 * pos[0]).cos()
+            - TROP_HYDRO_LAT_FACTOR * math::cos(2.0 * pos[0])
             - TROP_HYDRO_HEIGHT_FACTOR * hgt / METERS_PER_KM)
-        / z.cos();
-    let trpw = TROP_WET_FACTOR * (TROP_WET_TEMP_COEF / temp + TROP_WET_OFFSET) * e / z.cos();
+        / math::cos(z);
+    let trpw = TROP_WET_FACTOR * (TROP_WET_TEMP_COEF / temp + TROP_WET_OFFSET) * e / math::cos(z);
     trph + trpw
 }
 
@@ -284,7 +286,7 @@ pub fn saastamoinen_delay(pos: &[f64; 3], elevation: f64, humidity: f64) -> f64 
 mod tests {
     use super::*;
     use crate::consts::CLIGHT;
-    use std::f64::consts::PI;
+    use core::f64::consts::PI;
 
     /// C: `D2R`, `src/rtklib.h:87`.
     const D2R: f64 = PI / 180.0;

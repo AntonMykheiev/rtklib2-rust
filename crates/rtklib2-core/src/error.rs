@@ -1,4 +1,4 @@
-use std::fmt;
+use core::fmt;
 
 /// Error of the crate `rtklib2-core`.
 #[non_exhaustive]
@@ -49,4 +49,4 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl core::error::Error for Error {}
