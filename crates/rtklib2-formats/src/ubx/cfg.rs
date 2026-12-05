@@ -17,8 +17,8 @@
 //!
 //! Layers (6.3): RAM acts at once and is lost at power off; BBR and Flash are loaded
 //! into RAM after a restart; BBR is kept over a power cycle only while a battery
-//! backup supply is present during the off period; Default is read only. The receiver builds the RAM layer
-//! from the lower layers only when the processor leaves reset (6.7).
+//! backup supply is present during the off period; Default is read only. The receiver
+//! builds the RAM layer from the lower layers only when the processor leaves reset (6.7).
 //!
 //! ```
 //! use rtklib2_formats::ubx::cfg::{Layers, keys, valset};
@@ -425,7 +425,9 @@ impl KeyInfo {
     /// distance to the nearest integer is at most the larger of a millionth of a raw
     /// unit and 4 times `f64::EPSILON` of the size of the scaled number (a start value,
     /// `untested`), so that the error of `value / scale` of an 8-byte type does not
-    /// refuse a good value. The rounding is exact (a tie goes away from zero). Every
+    /// refuse a good value. The second part applies only when `scale` is `Some`; without
+    /// a scale the tolerance is a millionth of a raw unit. With a scale, a scaled value of
+    /// size 2^49 or more is rounded to the nearest integer. The rounding is exact (a tie goes away from zero). Every
     /// integer up to 2^53 is exact in an `f64`; above it only multiples of 2, 4, ...
     /// can be given.
     pub fn raw_from_number(&self, value: f64) -> Result<RawValue, Error> {
@@ -454,8 +456,13 @@ impl KeyInfo {
                 let cut = scaled as i128;
                 let frac = scaled - cut as f64;
                 let nearest = cut + i128::from(frac >= 0.5) - i128::from(frac <= -0.5);
-                let tolerance =
-                    RAW_ROUND_TOLERANCE.max(scaled.abs() * RAW_ROUND_RELATIVE * f64::EPSILON);
+                // The relative part is only for a scaled value, where `value / scale`
+                // rounds. Without a scale the number is the raw value and is exact.
+                let tolerance = if self.scale.is_some() {
+                    RAW_ROUND_TOLERANCE.max(scaled.abs() * RAW_ROUND_RELATIVE * f64::EPSILON)
+                } else {
+                    RAW_ROUND_TOLERANCE
+                };
                 if (nearest as f64 - scaled).abs() > tolerance {
                     return Err(error(
                         ID_VALSET,
@@ -528,39 +535,45 @@ impl Layers {
     }
 }
 
-/// The layer that UBX-CFG-VALGET reads from (3.10.25.1, 6.3).
+/// The layer that UBX-CFG-VALGET reads from (3.10.25.1, 6.3). It is the field `layer`, U1,
+/// of CFG-VALGET (3.10.25).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layer {
-    /// RAM: the configuration that the receiver uses now.
+    /// RAM: the configuration that the receiver uses now. Value 0 (3.10.25).
     Ram,
-    /// BBR.
+    /// BBR. Value 1 (3.10.25).
     Bbr,
-    /// Flash.
+    /// Flash. Value 2 (3.10.25).
     Flash,
-    /// Default: the values of the firmware, read only.
+    /// Default: the values of the firmware, read only. Value 7 (3.10.25).
     Default,
+    /// A value of `layer` that 3.10.25 does not list. The raw value is kept. Only a VALGET
+    /// answer gives it. `valget` sends the raw value unchanged; the receiver answers a
+    /// poll with an invalid layer with UBX-ACK-NAK (3.10.25).
+    Other(u8),
 }
 
 impl Layer {
-    /// The value of `layer` in the message (0, 1, 2 or 7).
+    /// The value of `layer` in the message: 0, 1, 2, 7, or the raw value of `Other`.
     pub fn value(self) -> u8 {
         match self {
             Layer::Ram => GET_LAYER_RAM,
             Layer::Bbr => GET_LAYER_BBR,
             Layer::Flash => GET_LAYER_FLASH,
             Layer::Default => GET_LAYER_DEFAULT,
+            Layer::Other(value) => value,
         }
     }
 
-    /// The layer of a value of `layer`, or `None` for a value that 3.10.25 does not
-    /// define.
-    pub fn from_value(value: u8) -> Option<Layer> {
+    /// The layer of a value of `layer`. It is total: 0, 1, 2 and 7 give the listed
+    /// variants, every other value gives `Other(value)`.
+    pub fn from_value(value: u8) -> Layer {
         match value {
-            GET_LAYER_RAM => Some(Layer::Ram),
-            GET_LAYER_BBR => Some(Layer::Bbr),
-            GET_LAYER_FLASH => Some(Layer::Flash),
-            GET_LAYER_DEFAULT => Some(Layer::Default),
-            _ => None,
+            GET_LAYER_RAM => Layer::Ram,
+            GET_LAYER_BBR => Layer::Bbr,
+            GET_LAYER_FLASH => Layer::Flash,
+            GET_LAYER_DEFAULT => Layer::Default,
+            other => Layer::Other(other),
         }
     }
 }
@@ -730,8 +743,7 @@ impl Message for ValGet {
         if fields.u1(VERSION_AT)? != VERSION_ANSWER {
             return Err(fields.error("not an answer of version 1"));
         }
-        let layer =
-            Layer::from_value(fields.u1(LAYER_AT)?).ok_or_else(|| fields.error("unknown layer"))?;
+        let layer = Layer::from_value(fields.u1(LAYER_AT)?);
         let position = fields.u2(POSITION_AT)?;
         let data = fields.bytes(DATA_AT, fields.len() - DATA_AT)?;
         let items = CfgData::new(ID_VALGET, data).collect::<Result<Vec<_>, _>>()?;
@@ -872,8 +884,8 @@ impl AckWaiter {
     /// Tells the waiter that `frame` was sent at time `now`.
     ///
     /// Returns [`Error::Ubx`] when an earlier message still waits for its answer; the
-    /// frame is then not waited for. A CFG-RST frame and a frame of another class than
-    /// CFG return `Ok` and start no wait.
+    /// frame is then not waited for. When no message waits, a CFG-RST frame and a frame of
+    /// another class than CFG return `Ok` and start no wait.
     pub fn sent(&mut self, frame: &Frame, now: Duration) -> Result<(), Error> {
         if self.pending.is_some() {
             return Err(Error::Ubx {
@@ -1239,11 +1251,10 @@ mod tests {
     #[test]
     fn valget_answer_errors() {
         let head = [0x01, 0x00, 0x00, 0x00];
-        let cases: [(&str, Vec<u8>); 8] = [
+        let cases: [(&str, Vec<u8>); 7] = [
             ("empty payload", vec![]),
             ("short header", vec![0x01, 0x00, 0x00]),
             ("version 0 (the poll)", vec![0x00, 0x00, 0x00, 0x00]),
-            ("layer 3", vec![0x01, 0x03, 0x00, 0x00]),
             (
                 "ends inside a key",
                 [&head[..], &[0x21, 0x00, 0x11]].concat(),
@@ -1270,6 +1281,81 @@ mod tests {
             let payload = [&head[..], &[0x21, 0x00, 0x11, 0x20, 0x04], &key[..], &[0]].concat();
             assert!(is_ubx_error(ValGet::from_payload(&payload), 0x8b));
         }
+    }
+
+    // Source: 3.10.25 (field `layer`, U1: 0 RAM, 1 BBR, 2 Flash, 7 Default; other values
+    // are not listed). The values 3 and 255 are kept, the items are read as usual.
+    #[test]
+    fn valget_answer_layers() {
+        for (byte, layer) in [
+            (0u8, Layer::Ram),
+            (1, Layer::Bbr),
+            (2, Layer::Flash),
+            (7, Layer::Default),
+            (3, Layer::Other(3)),
+            (255, Layer::Other(255)),
+        ] {
+            let payload = [0x01, byte, 0x00, 0x00, 0x01, 0x00, 0x21, 0x30, 0xe8, 0x03];
+            let answer = ValGet::from_payload(&payload).unwrap();
+            assert_eq!(answer.layer, layer, "{byte}");
+            assert_eq!(
+                answer.items,
+                [(KeyId::new(0x3021_0001), raw(ValueSize::Two, 0x03e8))],
+                "{byte}"
+            );
+        }
+    }
+
+    // Source: 3.10.25 (field `layer` is a U1; the listed values are 0, 1, 2 and 7).
+    #[test]
+    fn layer_value_round_trip() {
+        for v in 0..=255u8 {
+            assert_eq!(Layer::from_value(v).value(), v);
+            if let Layer::Other(raw) = Layer::from_value(v) {
+                assert!(![0, 1, 2, 7].contains(&raw), "{v}");
+            }
+        }
+        assert_eq!(Layer::Ram.value(), 0);
+        assert_eq!(Layer::Bbr.value(), 1);
+        assert_eq!(Layer::Flash.value(), 2);
+        assert_eq!(Layer::Default.value(), 7);
+    }
+
+    // Source: 3.10.25 (the layer byte is at payload offset 1; the receiver judges the
+    // value, so the poll sends it unchanged).
+    #[test]
+    fn valget_sends_an_unlisted_layer_unchanged() {
+        let frame = valget(Layer::Other(3), 0, &[keys::RATE_MEAS.id]).unwrap();
+        assert_eq!(frame.payload()[1], 3);
+    }
+
+    // Source: 6.2 (a number without a scale is the raw value): a scale-free key keeps
+    // the tolerance of a millionth of a raw unit at any size. 2^49 + 0.5 and
+    // -(2^49) - 0.5 are exact in an `f64` (hand-written).
+    #[test]
+    fn raw_from_number_without_scale_has_no_relative_tolerance() {
+        let info = |kind| KeyInfo {
+            name: "TEST",
+            id: KeyId::new(0x5000_0001),
+            kind,
+            scale: None,
+            unit: None,
+        };
+        let base = (1u64 << 49) as f64;
+        let u8 = info(ValueKind::U8);
+        assert!(matches!(
+            u8.raw_from_number(base + 0.5),
+            Err(Error::Ubx { .. })
+        ));
+        assert_eq!(
+            u8.raw_from_number(base + 1.0).unwrap().bits(),
+            (1 << 49) + 1
+        );
+        let i8 = info(ValueKind::I8);
+        assert!(matches!(
+            i8.raw_from_number(-base - 0.5),
+            Err(Error::Ubx { .. })
+        ));
     }
 
     // Source: 3.10.26.1 (64 pairs at most), 3.10.25.1 (64 keys), 3.10.24.1 (64 keys).
@@ -1485,8 +1571,9 @@ mod tests {
     }
 
     // Source: 6.2 (I2: signed little-endian 16-bit, two's complement): raw 0x8000 is
-    // -32768 and 0x7fff is 32767 (hand-written). A tie x.5 rounds away from zero in
-    // both signs. 2^52 + 1 is exact in an `f64` (hand-written) and must not change.
+    // -32768 and 0x7fff is 32767 (hand-written). A tie x.5 is refused in both signs (it
+    // is not a multiple of the scale). 2^52 + 1 is exact in an `f64` (hand-written) and
+    // must not change.
     #[test]
     fn i2_sign_extension_ties_and_wide_values() {
         let info = |kind| KeyInfo {
