@@ -128,8 +128,9 @@ pub fn value_name(id: KeyId, bits: u64) -> Option<&'static str> {
         .map(|(_, name)| *name)
 }
 
-/// Each signal key and the constellation key that governs it: "The signal enable items
-/// are governed by their corresponding constellation enable item" (6.9.23, Table 45).
+/// Each signal key and the constellation key that governs it. 6.9.23 (page 265) says:
+/// "The enable items for individual signals are governed by their corresponding
+/// constellation enable item". The Key IDs are those of Table 45 (page 265).
 const CONSTELLATION_OF_SIGNAL: &[(KeyInfo, KeyInfo)] = &[
     (SIGNAL_GPS_L1CA_ENA, SIGNAL_GPS_ENA),
     (SIGNAL_GPS_L2C_ENA, SIGNAL_GPS_ENA),

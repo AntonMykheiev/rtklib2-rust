@@ -966,9 +966,10 @@ pub struct ValGetResult {
 /// [`Duration`] since any fixed start, like for [`AckWaiter`]. The caller:
 ///
 /// 1. sends the poll made by [`valget`], calls [`AckWaiter::sent`] and makes the poll
-///    with [`ValGetPoll::new`] at the same time;
-/// 2. gives every received frame to [`ValGetPoll::on_frame`] and to the waiter, and
-///    gives each outcome of the waiter to [`ValGetPoll::on_outcome`];
+///    with [`ValGetPoll::new`] at the same time, with the timeout of the waiter;
+/// 2. gives every received frame to [`ValGetPoll::on_frame`] and to the waiter, calls
+///    [`AckWaiter::poll`] from time to time, and gives each outcome of the waiter to
+///    [`ValGetPoll::on_outcome`];
 /// 3. sends no next frame until [`ValGetPoll::result`] gives `Some`, also after the
 ///    UBX-ACK-ACK: the receiver may send the answer after its ACK, and 3.10.25 does
 ///    not fix the order of the two.
@@ -982,7 +983,10 @@ pub struct ValGetResult {
 /// An answer is taken when its layer and position are those of the poll. A late answer
 /// of an earlier poll with the same layer and position is taken too, so a caller marks
 /// the result as not certain when an earlier poll of the session ended without its
-/// answer.
+/// answer, and its `outcome` is not certain when an earlier UBX-CFG-VALGET ended with
+/// [`AckOutcome::NoAnswer`]: its late ACK has the same class and id (3.9). Without an
+/// outcome the result stays `None`; a caller that never calls [`AckWaiter::poll`] never
+/// sees the end of a poll with no ACK.
 #[derive(Clone, Debug)]
 pub struct ValGetPoll {
     layer: Layer,
@@ -993,8 +997,9 @@ pub struct ValGetPoll {
 }
 
 impl ValGetPoll {
-    /// A poll of `layer` with `position`, sent at `now`. It ends at the latest at
-    /// `now + timeout`.
+    /// A poll of `layer` with `position`, sent at `now`. Give it the timeout of the
+    /// waiter; the poll then ends at the latest at `now + timeout`, when the caller
+    /// calls [`AckWaiter::poll`] and gives the poll its outcome.
     pub fn new(layer: Layer, position: u16, now: Duration, timeout: Duration) -> ValGetPoll {
         ValGetPoll {
             layer,
@@ -1999,8 +2004,10 @@ mod tests {
     }
 
     // Source of the value names: the Constant and Value columns of Table 23 (DGNSSMODE,
-    // 6.9.13), Table 25 (FIXMODE, 6.9.14), Table 27 (DYNMODEL, 6.9.14) and Table 52
-    // (TMODE-MODE, 6.9.28), written by hand.
+    // 6.9.13, page 256), Table 25 (FIXMODE, 6.9.14, page 258), Table 27 (DYNMODEL,
+    // 6.9.14, page 258) and Table 52 (TMODE-MODE, 6.9.28, page 268), written by hand.
+    // The page is the number in the footer "Page N of 305", which is also the number of
+    // the page in the PDF file.
     type ValueName = (u64, &'static str);
 
     #[test]
@@ -2057,8 +2064,8 @@ mod tests {
         assert_eq!(keys::value_name(keys::SIGNAL_GPS_ENA.id, 1), None);
     }
 
-    // Source: 6.9.23, Table 45 (the signal keys and the constellation keys), written by
-    // hand as Key IDs.
+    // Source: 6.9.23 (page 265: the signal enable items are governed by their
+    // constellation enable item) and Table 45 (page 265: the Key IDs), written by hand.
     #[test]
     fn constellation_of_each_signal_key() {
         let pairs: [(u32, u32); 12] = [
@@ -2095,8 +2102,9 @@ mod tests {
         assert_eq!(keys::constellation_enable(keys::RATE_MEAS.id), None);
     }
 
-    // Source of the poll tests: 3.10.25.2 (answer payload: version 1, layer U1, position
-    // U2, then cfgData, 6.5), 3.9 (ACK) and the rule of the poll type. The answer holds
+    // Source of the poll tests: 3.10.25.2 (page 96; answer payload: version 1, layer U1,
+    // position U2, then cfgData, 6.5), 3.9.1 (page 62, ACK-ACK) and 3.9.2 (page 63,
+    // ACK-NAK) and the rule of the poll type. The answer holds
     // CFG-TMODE-MODE (0x20030001, E1) = `mode`; the polls ask for RAM at position 0
     // unless a test says otherwise, so that layer (byte) and position differ per case.
     fn answer(layer: u8, position: u16, mode: u8) -> Frame {

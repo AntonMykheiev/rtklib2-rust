@@ -200,8 +200,12 @@ mod recorder {
     /// The value that switches an output on: one message per navigation epoch (6.9.11).
     const OUTPUT_ON: u64 = 1;
 
-    /// Part of the text of every error and of every failed check of the result after
-    /// which the outputs may stay on (the restore did not end with an ACK-ACK).
+    /// Part of the text of every `Err` of `record` after which the outputs may stay on,
+    /// and of the failed restore check `check_restore_acked`, which
+    /// `receiver_record_raw_log` runs first after `record` returns `Ok` (the restore has
+    /// no certain ACK-ACK). It is not in the errors before the enable was sent, in the
+    /// rejected enable (3.10.26: a rejected VALSET applies nothing), and in a log-file
+    /// error whose restore has an ACK-ACK that is certain.
     pub(super) const RAM_NOTE: &str = "the outputs of UBX-RXM-RAWX and UBX-RXM-SFRBX may be on \
          in the RAM layer of the receiver; a power cycle of the receiver clears them \
          (UBX-22008968 R01, 6.7: the RAM layer is built again from the lower layers at start)";
@@ -402,19 +406,26 @@ mod recorder {
         /// Reads until the VALGET poll is complete (3.10.25): the answer and the ACK
         /// came in either order, or the ACK-NAK came, or the timeout came. Every frame
         /// goes to the poll and to the waiter. The order of ACK and answer is not fixed
-        /// by the document (3.5.1, 3.9, 3.10.25), so both orders must work.
-        fn await_poll(&mut self, poll: &mut ValGetPoll) -> Result<ValGetResult, String> {
+        /// by the document (3.5.1, 3.9, 3.10.25), so both orders must work. A read error
+        /// gives the error text and the outcome that was seen before it, if any.
+        fn await_poll(
+            &mut self,
+            poll: &mut ValGetPoll,
+        ) -> Result<ValGetResult, (Option<AckOutcome>, String)> {
             let mut buffer = [0u8; CHUNK_SIZE];
+            let mut seen = None;
             loop {
-                let count = self.link.read(&mut buffer)?;
+                let count = self.link.read(&mut buffer).map_err(|error| (seen, error))?;
                 self.reader.push(&buffer[..count]);
                 while let Some(frame) = self.reader.next_frame() {
                     poll.on_frame(&frame);
                     if let Some(outcome) = self.waiter.on_frame(&frame, self.start.elapsed()) {
+                        seen = Some(outcome);
                         poll.on_outcome(outcome);
                     }
                 }
                 if let Some(outcome) = self.waiter.poll(self.start.elapsed()) {
+                    seen = Some(outcome);
                     poll.on_outcome(outcome);
                 }
                 if let Some(result) = poll.result(self.start.elapsed()) {
@@ -427,25 +438,32 @@ mod recorder {
         /// text names the outcome of the poll (`valget_ack=`) and says that no setting
         /// was written (only the VALGET poll).
         fn keep_values(&mut self) -> Result<(AckOutcome, [RawValue; 2]), String> {
-            let before =
-                |error: String| format!("valget_ack=unknown: {error}; {NO_SETTING_WRITTEN}");
-            self.send(&poll_frame()).map_err(before)?;
+            let before = |seen: Option<AckOutcome>, error: String| {
+                let outcome = seen.map_or("unknown".to_string(), |outcome| format!("{outcome:?}"));
+                format!("valget_ack={outcome}: {error}; {NO_SETTING_WRITTEN}")
+            };
+            self.send(&poll_frame())
+                .map_err(|error| before(None, error))?;
             let mut poll = ValGetPoll::new(
                 RECORDER_GET_LAYER,
                 VALGET_POSITION,
                 self.start.elapsed(),
                 self.ack_timeout,
             );
-            let result = self.await_poll(&mut poll).map_err(before)?;
+            let result = self
+                .await_poll(&mut poll)
+                .map_err(|(seen, error)| before(seen, error))?;
             let outcome = result.outcome;
             let fail =
                 |reason: String| format!("valget_ack={outcome:?}: {reason}; {NO_SETTING_WRITTEN}");
             if outcome == AckOutcome::Rejected {
                 return Err(fail("the receiver rejected the poll (ACK-NAK)".into()));
             }
-            let answer = result
-                .answer
-                .ok_or_else(|| fail("no VALGET answer of the RAM layer at position 0".into()))?;
+            let answer = result.answer.ok_or_else(|| {
+                fail(format!(
+                    "no VALGET answer of layer {RECORDER_GET_LAYER:?} at position {VALGET_POSITION}"
+                ))
+            })?;
             let find = |key: KeyId| {
                 answer
                     .items
@@ -683,9 +701,17 @@ fn folder_is_outside_repository(folder: &Path) -> bool {
 
 /// Refuses a log path that Git would track. It runs `git -C <folder> check-ignore -q
 /// <file name>`: the name is relative to `folder`, so a relative `folder` cannot make
-/// Git read the path a second time. `file` must lie in `folder`. When `git` cannot be
-/// started the file is refused too.
+/// Git read the path a second time. `file` must lie directly in `folder`; any other
+/// file is refused, because Git would check another file. When `git` cannot be started
+/// the file is refused too.
 fn check_log_path_ignored(folder: &Path, file: &Path) -> Result<(), String> {
+    if file.parent() != Some(folder) {
+        return Err(format!(
+            "the log path {} is not in the folder {}",
+            file.display(),
+            folder.display()
+        ));
+    }
     let name = file
         .file_name()
         .ok_or_else(|| format!("the log path {} has no file name", file.display()))?;
@@ -745,6 +771,8 @@ fn receiver_record_raw_log() {
         ack_timeout: DEFAULT_ACK_TIMEOUT,
     };
     let report = record(&mut link, &mut out, &config).expect("record the log");
+    // First check after `record`: no panic before it may hide the state of the outputs.
+    check_restore_acked(report.restore_ack).unwrap_or_else(|error| panic!("{error}"));
     out.flush().expect("flush the log file");
     drop(out);
 
@@ -772,7 +800,6 @@ fn receiver_record_raw_log() {
 
     assert_eq!(report.bytes, data.len() as u64);
     assert_eq!(report.enable_ack, AckOutcome::Acked);
-    check_restore_acked(report.restore_ack).unwrap_or_else(|error| panic!("{error}"));
     assert!(
         count_of(RXM_RAWX) * 100 >= seconds * MIN_RAWX_PERCENT,
         "RXM-RAWX count {} is below {MIN_RAWX_PERCENT} % of {seconds} s",
@@ -971,6 +998,8 @@ enum GetMode {
     MissingKey,
     /// No answer and no ACK.
     Silent,
+    /// ACK-ACK only; the next read finds the port gone.
+    AckThenBreak,
 }
 
 /// A receiver in memory: it answers CFG frames like the receiver (ACK-ACK, or VALGET
@@ -991,6 +1020,8 @@ struct FakeReceiver {
     /// as the second VALSET is written (a late ACK has the same class and id, 3.9). The
     /// second VALSET gets no ACK of its own.
     late_enable_ack: bool,
+    /// Like `late_enable_ack`, but the late answer is an ACK-NAK.
+    late_enable_nak: bool,
     /// The second VALSET is applied and gets no ACK.
     silent_restore: bool,
     /// The second VALSET is applied and gets an ACK-NAK.
@@ -1000,6 +1031,8 @@ struct FakeReceiver {
     /// The port breaks at the first read while both outputs stream.
     break_while_streaming: bool,
     broken: bool,
+    /// The port breaks at the first read that finds no byte waiting.
+    break_when_empty: bool,
     valsets_seen: usize,
     streamed_bytes: usize,
 }
@@ -1016,11 +1049,13 @@ impl FakeReceiver {
             reject_valset: false,
             silent_enable: false,
             late_enable_ack: false,
+            late_enable_nak: false,
             silent_restore: false,
             reject_restore: false,
             break_on_enable: false,
             break_while_streaming: false,
             broken: false,
+            break_when_empty: false,
             valsets_seen: 0,
             streamed_bytes: 0,
         }
@@ -1055,6 +1090,10 @@ impl FakeReceiver {
 impl Link for FakeReceiver {
     fn read(&mut self, buffer: &mut [u8]) -> Result<usize, String> {
         if self.broken {
+            return Err("device removed".into());
+        }
+        if self.break_when_empty && self.inbox.is_empty() {
+            self.broken = true;
             return Err("device removed".into());
         }
         if self.streaming() && self.break_while_streaming && self.streamed_bytes > 0 {
@@ -1116,6 +1155,10 @@ impl Link for FakeReceiver {
                             self.inbox.extend(ack);
                         }
                         GetMode::Silent => {}
+                        GetMode::AckThenBreak => {
+                            self.inbox.extend(ack);
+                            self.break_when_empty = true;
+                        }
                     }
                 }
                 VALSET_ID => {
@@ -1136,14 +1179,14 @@ impl Link for FakeReceiver {
                         self.inbox.extend(nak);
                     } else if self.silent_enable && self.valsets_seen == 1 {
                         // Applied, no answer.
-                    } else if self.late_enable_ack && self.valsets_seen == 1 {
+                    } else if (self.late_enable_ack || self.late_enable_nak)
+                        && self.valsets_seen == 1
+                    {
                         // Applied, the ACK comes after the second VALSET.
                     } else if self.late_enable_ack && self.valsets_seen == 2 {
-                        self.inbox.extend(Self::frame_bytes(
-                            0x05,
-                            0x01,
-                            vec![CFG_CLASS, VALSET_ID],
-                        ));
+                        self.inbox.extend(ack);
+                    } else if self.late_enable_nak && self.valsets_seen == 2 {
+                        self.inbox.extend(nak);
                     } else if self.silent_restore && self.valsets_seen == 2 {
                         // Applied, no answer.
                     } else if self.reject_restore && self.valsets_seen == 2 {
@@ -1359,6 +1402,50 @@ fn recorder_does_not_call_a_late_enable_ack_the_restore_ack() {
     assert!(error.contains(RAM_NOTE), "{error}");
 }
 
+// M1 of the review of RR-59: a late ACK-NAK of the enable is not the NAK of the restore
+// either (same class and id, 3.9).
+#[test]
+fn recorder_does_not_call_a_late_enable_nak_the_restore_nak() {
+    let mut receiver = FakeReceiver::new([4, 9]);
+    receiver.late_enable_nak = true;
+    let error = record(&mut receiver, &mut Vec::new(), &test_config()).unwrap_err();
+    assert!(
+        error.contains("restore sent; its ACK cannot be told from a late ACK of the enable (3.9)"),
+        "{error}"
+    );
+    assert!(!error.contains("restore_ack=Rejected"), "{error}");
+    assert!(error.contains(RAM_NOTE), "{error}");
+}
+
+// M2 of the review of RR-59 (R2-3): a write error of the poll. Nothing reaches the
+// link, and the text names the unknown outcome and says that no setting was written.
+#[test]
+fn recorder_poll_write_error_says_no_setting_was_written() {
+    let mut receiver = FakeReceiver::new([0, 0]);
+    receiver.broken = true;
+    let error = record(&mut receiver, &mut Vec::new(), &test_config()).unwrap_err();
+    assert!(error.contains("valget_ack=unknown"), "{error}");
+    assert!(error.contains("device removed"), "{error}");
+    assert!(
+        error.contains("no setting was written (only the VALGET poll)"),
+        "{error}"
+    );
+    assert!(receiver.written.is_empty());
+}
+
+// N5 of the review of RR-59: the port is gone after the ACK of the poll; the text keeps
+// the outcome that was seen.
+#[test]
+fn recorder_read_error_after_the_poll_ack_names_the_outcome() {
+    let mut receiver = FakeReceiver::new([0, 0]);
+    receiver.get_mode = GetMode::AckThenBreak;
+    let error = record(&mut receiver, &mut Vec::new(), &test_config()).unwrap_err();
+    assert!(error.contains("valget_ack=Acked"), "{error}");
+    assert!(error.contains("device removed"), "{error}");
+    assert!(error.contains("no setting was written"), "{error}");
+    assert_eq!(receiver.written, [expected_poll()]);
+}
+
 // R2-2 of RR-44: the text of the log-file error names the RAM state unless the restore
 // has its ACK-ACK.
 #[test]
@@ -1525,6 +1612,11 @@ fn log_path_check_allows_a_folder_outside_every_repository() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     assert!(!folder_is_outside_repository(&root));
     assert!(check_log_path_ignored(&root, Path::new("..")).is_err());
+    // N4 of the review of RR-59: a file in another folder is refused, also when the
+    // name alone would be ignored (`notes.md` in the root).
+    let other = root.join("crates").join("notes.md");
+    let error = check_log_path_ignored(&root, &other).unwrap_err();
+    assert!(error.contains("is not in the folder"), "{error}");
 }
 
 #[test]
