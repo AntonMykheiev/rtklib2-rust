@@ -12,7 +12,7 @@
 mod common;
 
 use common::{MultiTraceExtract, read_multi_trace_extract, satellite_of_c_number, testdata};
-use rtklib2_core::obs::SatObs;
+use rtklib2_core::obs::{CodeSelection, ObsEpoch};
 use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::signal::Code;
 use rtklib2_core::time::Time;
@@ -27,10 +27,6 @@ const PSEUDORANGE_BOUND: f64 = 0.0005 + 1e-9;
 
 /// Bound of the time difference (s), R16 of the task RR-50: `TIME_BOUND` of S2.
 const TIME_BOUND: f64 = 0.0005 + 1e-6;
-
-/// The number of frequency indexes of the reference build (`-DNFREQ=4`,
-/// `testdata/reference/commands.txt`, build command).
-const NFREQ: usize = 4;
 
 /// The systems that the STR1 file has, in the order of the C satellite numbers.
 const STR1_SYSTEMS: [System; 6] = [
@@ -177,12 +173,9 @@ fn parse_teph(text: &str) -> Time {
 // Source: the lines `4 satposs:` of the stored trace. `pr=` is the first non-zero
 // pseudorange over the slots 0 to 3 (`src/ephemeris.c:797`); the trace prints 3
 // decimals. The satellite of a line comes from its C number (R17).
-//
-// STOP of the task RR-52: 361 of the 5971 lines differ (QZSS J04, J08, J09: 120 each;
-// GPS G24 in epoch 10: 1). The cause is D1 (see the test below the next one). The test is
-// ignored until the coordinator decides; run it with `--include-ignored --nocapture`.
+// The value is `transmission_pseudorange` with the code selection of the epoch, which is
+// the first non-zero slot value of C `satposs`.
 #[test]
-#[ignore = "RR-52 stop condition: 361 lines differ because of D1"]
 fn str1_first_pseudorange_matches_the_satposs_lines() {
     let obs = stored_obs();
     let trace = stored_trace();
@@ -198,7 +191,7 @@ fn str1_first_pseudorange_matches_the_satposs_lines() {
                 .find(|sat| sat.satellite == satellite)
                 .unwrap_or_else(|| panic!("epoch {index}: no {satellite}"));
             let got = sat
-                .first_pseudorange()
+                .transmission_pseudorange(epoch.code_selection.as_ref())
                 .unwrap_or_else(|| panic!("epoch {index}: {satellite} has no pseudorange"));
             let difference = (got - line.pr).abs();
             largest = largest.max(difference);
@@ -214,200 +207,180 @@ fn str1_first_pseudorange_matches_the_satposs_lines() {
     assert_eq!(checked, 5971);
 }
 
-/// The codes of the types `C..` of each `SYS / # / OBS TYPES` line of the header, counted
-/// as text (the lines of a system are the first line and its continuation lines).
-fn header_pseudorange_codes(text: &str) -> Vec<(char, Vec<Code>)> {
-    let mut systems: Vec<(char, Vec<Code>)> = Vec::new();
-    for line in text.lines() {
-        if line
-            .get(60..)
-            .is_none_or(|label| !label.starts_with("SYS / # / OBS TYPES"))
-        {
-            continue;
-        }
-        let letter = line.chars().next().expect("first character");
-        if letter != ' ' {
-            systems.push((letter, Vec::new()));
-        }
-        let codes = &mut systems.last_mut().expect("a system line first").1;
-        for name in line[7..60].split_whitespace() {
-            if let Some(code) = name.strip_prefix('C') {
-                codes.push(Code::from_rinex(code).expect("known code"));
+/// The selection of the epoch (all epochs of the stored file have the same one).
+fn selection_of(epoch: &ObsEpoch) -> &CodeSelection {
+    epoch.code_selection.as_ref().expect("a code selection")
+}
+
+/// The selected codes of the stored file for the indexes 0 to 3 (planner hand check of the
+/// header lines 12 to 22 of the file with the rule of `set_index`, `src/rinex.c:1026-1032`
+/// and the strings of `src/rtkcmn.c:271-277`; `testdata/reference/commands.txt`).
+const STR1_SELECTION: [(System, [Option<Code>; 4]); 6] = [
+    (
+        System::Gps,
+        [Some(Code::L1C), Some(Code::L2W), Some(Code::L5Q), None],
+    ),
+    (
+        System::Glonass,
+        [Some(Code::L1C), Some(Code::L2C), Some(Code::L3Q), None],
+    ),
+    (
+        System::Galileo,
+        [
+            Some(Code::L1C),
+            Some(Code::L7Q),
+            Some(Code::L5Q),
+            Some(Code::L6X),
+        ],
+    ),
+    (
+        System::Qzss,
+        [Some(Code::L1C), Some(Code::L2L), Some(Code::L5Q), None],
+    ),
+    (
+        System::BeiDou,
+        [
+            Some(Code::L2I),
+            Some(Code::L7I),
+            Some(Code::L5P),
+            Some(Code::L6I),
+        ],
+    ),
+    (System::Navic, [Some(Code::L5A), None, None, None]),
+];
+
+// Rule 4: every epoch has the same selection, equal to the table; the index 4 has none.
+// The table is checked here against the lines of the header of the stored file too: the
+// codes of its `C` types are all listed, so the codes of the table must be among them.
+#[test]
+fn str1_every_epoch_has_the_selection_of_the_c_rule() {
+    let obs = stored_obs();
+    assert_eq!(obs.epochs.len(), 120);
+    let first = selection_of(&obs.epochs[0]);
+    for (index, epoch) in obs.epochs.iter().enumerate() {
+        assert_eq!(selection_of(epoch), first, "epoch {index}");
+    }
+    let header_text = stored_text();
+    for (system, codes) in STR1_SELECTION {
+        for (index, expected) in codes.iter().enumerate() {
+            assert_eq!(first.code(system, index), *expected, "{system:?} {index}");
+            if let Some(code) = expected {
+                // The code is a `C` type of the header line of the system.
+                let type_name = format!("C{}", code.rinex());
+                let line = header_text
+                    .lines()
+                    .find(|l| l.starts_with(system.letter()) && l.contains("SYS / # / OBS TYPES"))
+                    .expect("type line");
+                let all_lines: String = header_text
+                    .lines()
+                    .skip_while(|l| *l != line)
+                    .take_while(|l| l.contains("SYS / # / OBS TYPES"))
+                    .collect();
+                assert!(all_lines.contains(&type_name), "{system:?} {type_name}");
             }
         }
+        assert_eq!(first.code(system, 4), None, "{system:?}");
     }
-    systems
+    assert_eq!(first.code(System::Sbas, 0), None);
 }
 
+// Rule 4, counts. A record counts when the selected code of its system and the index has
+// no pseudorange while another code of the same index has one. Expected at index 0:
+// QZSS 360 (J04, J08, J09: 120 each; no C1C in the file) and GLONASS 1 (R02 at 00:03:30,
+// only C1P): `testdata/reference/commands.txt` and the measurement of the planner. The
+// selection gives no value for them, the per-satellite rule gives one. The stored trace
+// has no `4 satposs` line for R02 (C number 34) at 00:03:30: C has no slot value there.
+// The counts of the indexes 1 to 3 are printed (S4 needs them), with the counts of the
+// records where `best_pseudorange` gives a code without a priority (0 at index 0, by the
+// amendment of the comment "Start").
 #[test]
-fn str1_pseudorange_codes_are_the_header_types_in_order() {
-    let obs = stored_obs();
-    let from_text = header_pseudorange_codes(stored_text());
-    assert_eq!(from_text.len(), 6);
-    for (letter, codes) in from_text {
-        let system = System::from_letter(letter).expect("system letter");
-        assert_eq!(
-            obs.pseudorange_codes(system),
-            codes.as_slice(),
-            "{system:?}"
-        );
-    }
-    // A system without types in the header has no codes.
-    assert!(obs.pseudorange_codes(System::Sbas).is_empty());
-    // Spot check from the header lines 12-13 of the stored file: GPS C1C C1W C2W C2L C5Q
-    // C1L.
-    assert_eq!(
-        obs.pseudorange_codes(System::Gps),
-        [
-            Code::L1C,
-            Code::L1W,
-            Code::L2W,
-            Code::L2L,
-            Code::L5Q,
-            Code::L1L
-        ]
-    );
-}
-
-/// The C rule of `set_index` for one system and frequency index: the pseudorange code
-/// of the header with the highest priority (`src/rinex.c:1026-1030`: `>` keeps the
-/// first of two codes of one priority; a code without priority is never chosen).
-fn selected_code(obs: &RinexObs, system: System, index: usize) -> Option<Code> {
-    let mut best: Option<(u8, Code)> = None;
-    for &code in obs.pseudorange_codes(system) {
-        if code.frequency_index(system) != Some(index) {
-            continue;
-        }
-        let Some(priority) = code.priority(system) else {
-            continue;
-        };
-        if best.is_none_or(|(best_priority, _)| priority > best_priority) {
-            best = Some((priority, code));
-        }
-    }
-    best.map(|(_, code)| code)
-}
-
-fn has_pseudorange(sat: &SatObs, code: Code) -> bool {
-    sat.signals
-        .iter()
-        .any(|signal| signal.code == code && signal.pseudorange.is_some())
-}
-
-// Rule 4 (D1) and its extension (coordinator comment "Start"). Source of the rule:
-// `set_index`, `src/rinex.c:1025-1037` (one code for each system and frequency index,
-// the highest priority one) and `decode_obsdata`, `src/rinex.c:850` and `:914` (the slot
-// of a type; a type without a slot is dropped). The test counts, on the stored file,
-// the records where the header-selected code has no pseudorange and another code of the
-// index has one (C has no value there, the reader has one), and the records where
-// `best_pseudorange` gives a code that has no priority. Both counts must be 0 for index
-// 0; the counts of the indexes 1 to 3 are printed.
-//
-// STOP of the task RR-52: the count is not 0 at index 0 (GLONASS R02 in the epoch 7 and
-// QZSS J04, J08 and J09 in all 120 epochs). The test is ignored until the coordinator
-// decides; run it with `--include-ignored --nocapture` for the numbers.
-#[test]
-#[ignore = "RR-52 stop condition: D1 cases at index 0 in the stored file"]
 fn str1_d1_and_no_priority_counts() {
     let obs = stored_obs();
-    println!("system index: records, d1 (selected code blank, another code has a value),");
-    println!("no priority (best_pseudorange gives a code without priority)");
-    let mut failures = Vec::new();
+    let trace = stored_trace();
+    println!("system index: selected code, records, selection has no value but another code has,");
+    println!("best_pseudorange gives a code without priority");
     for system in STR1_SYSTEMS {
-        for index in 0..NFREQ {
-            let selected = selected_code(obs, system, index);
+        for index in 0..CodeSelection::FREQUENCY_INDEXES {
             let mut records = 0;
-            let mut d1 = 0;
+            let mut blank = 0;
             let mut without_priority = 0;
             let mut cases: std::collections::BTreeMap<String, usize> = Default::default();
-            for sat in obs
-                .epochs
-                .iter()
-                .flat_map(|epoch| &epoch.satellites)
-                .filter(|sat| sat.satellite.system() == system)
-            {
-                records += 1;
-                let others = sat.signals.iter().any(|signal| {
-                    signal.pseudorange.is_some()
-                        && signal.code.frequency_index(system) == Some(index)
-                        && Some(signal.code) != selected
-                });
-                if let Some(code) = selected
-                    && others
-                    && !has_pseudorange(sat, code)
+            for epoch in &obs.epochs {
+                let selection = Some(selection_of(epoch));
+                for sat in epoch
+                    .satellites
+                    .iter()
+                    .filter(|sat| sat.satellite.system() == system)
                 {
-                    d1 += 1;
-                    *cases.entry(sat.satellite.to_string()).or_default() += 1;
-                }
-                if sat
-                    .best_pseudorange(index)
-                    .is_some_and(|(code, _)| code.priority(system).is_none())
-                {
-                    without_priority += 1;
+                    records += 1;
+                    let by_selection = sat.pseudorange(index, selection);
+                    let by_satellite = sat.pseudorange(index, None);
+                    if by_selection.is_none() && by_satellite.is_some() {
+                        blank += 1;
+                        *cases.entry(sat.satellite.to_string()).or_default() += 1;
+                    }
+                    if by_satellite.is_some_and(|(code, _)| code.priority(system).is_none()) {
+                        without_priority += 1;
+                    }
+                    if let (Some((code, _)), Some(selected)) =
+                        (by_selection, selection.and_then(|s| s.code(system, index)))
+                    {
+                        assert_eq!(code, selected);
+                    }
                 }
             }
             println!(
-                "{system:?} index {index}: selected {selected:?}, records {records}, \
-                 d1 {d1} {cases:?}, no priority {without_priority}"
+                "{system:?} index {index}: {:?}, records {records}, blank {blank} {cases:?}, \
+                 no priority {without_priority}",
+                selection_of(&obs.epochs[0]).code(system, index)
             );
-            if index == 0 && (d1 != 0 || without_priority != 0) {
-                failures.push(format!(
-                    "{system:?}: d1 {d1}, no priority {without_priority}"
-                ));
+            if index == 0 {
+                let expected: &[(&str, usize)] = match system {
+                    System::Qzss => &[("J04", 120), ("J08", 120), ("J09", 120)],
+                    System::Glonass => &[("R02", 1)],
+                    _ => &[],
+                };
+                let expected: std::collections::BTreeMap<String, usize> = expected
+                    .iter()
+                    .map(|(id, count)| ((*id).to_string(), *count))
+                    .collect();
+                assert_eq!(cases, expected, "{system:?}");
+                assert_eq!(without_priority, 0, "{system:?}");
             }
         }
     }
-    assert!(failures.is_empty(), "index 0: {failures:?}");
-}
-
-// Not a rule of the task: the cause of the failure of rule 3. The C rule of `set_index`
-// (the selected code of each index, `src/rinex.c:1025-1037`) applied to the values of the
-// reader and `satposs` (the first non-zero value over the slots 0 to 3,
-// `src/ephemeris.c:797`) give the `pr=` of every line of the stored trace.
-#[test]
-fn str1_the_c_slot_rule_gives_the_pr_of_every_satposs_line() {
-    let obs = stored_obs();
-    let trace = stored_trace();
-    let mut checked = 0;
-    for (index, (epoch, expected)) in obs.epochs.iter().zip(&trace.extract.epochs).enumerate() {
-        for line in &expected.satellites {
-            let satellite = satellite_of_c_number(line.sat).expect("satellite");
-            let sat = epoch
-                .satellites
-                .iter()
-                .find(|sat| sat.satellite == satellite)
-                .expect("record");
-            let system = satellite.system();
-            let got = (0..NFREQ).find_map(|slot| {
-                let code = selected_code(obs, system, slot)?;
-                sat.signals
-                    .iter()
-                    .find(|signal| signal.code == code)
-                    .and_then(|signal| signal.pseudorange)
-            });
-            let got = got.unwrap_or_else(|| panic!("epoch {index}: {satellite}: no value"));
-            assert!(
-                (got - line.pr).abs() <= PSEUDORANGE_BOUND,
-                "epoch {index}: {satellite}: {got} and {}",
-                line.pr
-            );
-            checked += 1;
-        }
-    }
-    assert_eq!(checked, 5971);
-}
-
-// The C rule needs a value in the selected code. In the stored file, GPS index 0 has the
-// codes C1C, C1W and C1L: the first selected code is 1C (priority 14), as the printed
-// counts of the test above assume.
-#[test]
-fn str1_selected_codes_follow_the_c_priority_rule() {
-    let obs = stored_obs();
-    // `Code::priority`, `src/rtkcmn.c:269-278`: GPS band 1 "CPYWMNSLX": C 14, W 11, L 7.
-    assert_eq!(selected_code(obs, System::Gps, 0), Some(Code::L1C));
-    assert_eq!(selected_code(obs, System::Gps, 1), Some(Code::L2W));
-    assert_eq!(selected_code(obs, System::Gps, 2), Some(Code::L5Q));
-    assert_eq!(selected_code(obs, System::Gps, 3), None);
+    // R02 at 00:03:30 (epoch 7): a value for the per-satellite rule only, and no line in
+    // the trace.
+    let epoch = &obs.epochs[7];
+    assert_eq!(epoch.time.format(3), "2026/10/27 00:03:30.000");
+    let r02 = Satellite::new(System::Glonass, 2).unwrap();
+    assert_eq!(satellite_of_c_number(34), Some(r02));
+    let sat = epoch
+        .satellites
+        .iter()
+        .find(|s| s.satellite == r02)
+        .unwrap();
+    assert_eq!(sat.pseudorange(0, Some(selection_of(epoch))), None);
+    assert_eq!(
+        sat.pseudorange(0, None).map(|(code, _)| code),
+        Some(Code::L1P)
+    );
+    assert!(
+        trace.extract.epochs[7]
+            .satellites
+            .iter()
+            .all(|l| l.sat != 34)
+    );
+    // The J satellites: the per-satellite rule has C1L, the selection has nothing.
+    let j04 = Satellite::new(System::Qzss, 196).unwrap();
+    assert_eq!(satellite_of_c_number(99), Some(j04));
+    let sat = epoch
+        .satellites
+        .iter()
+        .find(|s| s.satellite == j04)
+        .unwrap();
+    assert_eq!(sat.pseudorange(0, Some(selection_of(epoch))), None);
+    assert!(sat.pseudorange(0, None).is_some());
 }
 
 // ---------------------------------------------------------------------------------
@@ -634,13 +607,14 @@ fn beidou_band_1_is_band_2_only_in_version_3_02() {
         ("3.04", Code::L1I),
     ] {
         let obs = parse(&file(version, 'M', "GPS", &types, &body)).unwrap();
-        assert_eq!(
-            obs.pseudorange_codes(System::BeiDou),
-            [first_code, Code::L7I],
-            "{version}"
-        );
+        // The selection comes from the list after the change of the band: band 2 is
+        // index 0 of BeiDou, band 1 is index 4 (not covered by the selection).
+        let selection = obs.epochs[0].code_selection.expect("selection");
+        let index_0 = (version == "3.02").then_some(Code::L2I);
+        assert_eq!(selection.code(System::BeiDou, 0), index_0, "{version}");
+        assert_eq!(selection.code(System::BeiDou, 1), Some(Code::L7I));
         // GPS is not changed.
-        assert_eq!(obs.pseudorange_codes(System::Gps), [Code::L1C]);
+        assert_eq!(selection.code(System::Gps, 0), Some(Code::L1C));
         let beidou = obs.epochs[0]
             .satellites
             .iter()
@@ -676,6 +650,8 @@ fn unknown_satellites_are_skipped_counted_and_the_next_record_is_read() {
         ("G02", "21000002.000"),
         ("C57", "22000001.000"),
         ("R28", "22000002.000"),
+        // An unknown system letter: C `satid2no` gives 0 (`src/rtkcmn.c:498`).
+        ("X05", "22000004.000"),
         ("C50", "21000050.000"),
         ("C51", "22000003.000"),
         ("R27", "21000027.000"),
@@ -686,7 +662,7 @@ fn unknown_satellites_are_skipped_counted_and_the_next_record_is_read() {
         body.push_str(&record(id, &plain(&[value])));
     }
     let obs = parse(&file("3.04", 'M', "GPS", &types, &body)).unwrap();
-    assert_eq!(obs.skipped_records, 4);
+    assert_eq!(obs.skipped_records, 5);
     let read: Vec<(Satellite, Option<f64>)> = obs.epochs[0]
         .satellites
         .iter()
@@ -752,11 +728,13 @@ fn a_system_types_line_with_a_continuation_line() {
     // The header has a continuation line: the types of G are on lines 2 and 3.
     assert_eq!(text.lines().nth(2).unwrap().get(..7), Some("       "));
     let obs = parse(&text).unwrap();
-    assert_eq!(
-        obs.pseudorange_codes(System::Gps),
-        [Code::L1C, Code::L2W, Code::L2X, Code::L5Q]
-    );
-    assert_eq!(obs.pseudorange_codes(System::Galileo), [Code::L1X]);
+    // The selection sees the types after the continuation line (C5Q is the 13th type
+    // and L5Q the 14th): GPS 1C, 2W (priority 11 of "CPYWMNDLSX" against 2X with 9), 5Q.
+    let selection = obs.epochs[0].code_selection.expect("selection");
+    assert_eq!(selection.code(System::Gps, 0), Some(Code::L1C));
+    assert_eq!(selection.code(System::Gps, 1), Some(Code::L2W));
+    assert_eq!(selection.code(System::Gps, 2), Some(Code::L5Q));
+    assert_eq!(selection.code(System::Galileo, 0), Some(Code::L1X));
     let g05 = &obs.epochs[0].satellites[0];
     assert_eq!(g05.satellite, sat(System::Gps, 5));
     let signal = |code: Code| g05.signals.iter().find(|s| s.code == code).unwrap();
@@ -925,8 +903,6 @@ fn a_flag_4_record_changes_the_types_of_one_system() {
         signals(1, System::Galileo),
         [(Code::L1X, Some(3002.0), Some(4002.0))]
     );
-    // The list of the header stays the list at `END OF HEADER`.
-    assert_eq!(obs.pseudorange_codes(System::Gps), [Code::L1C]);
 }
 
 // Known difference K8 (point 5), for RINEX 3: the continuation lines of a special record
@@ -1141,37 +1117,133 @@ fn d7_a_rinex_2_types_record_changes_every_system() {
     assert_eq!(glonass.signals[0].phase, Some(4002.0));
 }
 
-// RINEX 2 headers: `pseudorange_codes` is the list of `convcode` (`src/rinex.c:270-276`
-// and `:278-281`): the types L1 C1 L2 P2 give GPS 1C and 2W, GLONASS 1C and 2P.
-#[test]
-fn pseudorange_codes_of_a_rinex_2_header_are_the_converted_types() {
-    let text = [
+/// A RINEX 2 file of a version with the types `C1 P1` (2.11) or `CA P1` (2.12) of GPS and
+/// two satellites: G01 with both values and G02 with `P1` only.
+fn rinex_2_file(version: &str, first_type: &str) -> String {
+    let types = header(
+        &format!("     2    {first_type}    P1"),
+        "# / TYPES OF OBSERV",
+    );
+    [
         header(
-            "     2.10           OBSERVATION DATA    M (MIXED)",
+            &format!("{version:>9}           OBSERVATION DATA    G (GPS)"),
             "RINEX VERSION / TYPE",
         ),
-        header("     4    L1    C1    L2    P2", "# / TYPES OF OBSERV"),
+        types,
         header("", "END OF HEADER"),
+        " 05  4  2  0  0  0.0000000  0  2G 1G 2\n".to_string(),
+        format!("{}\n", plain(&["21000000.250", "21000001.500"]).concat()),
+        format!("{}\n", plain(&["", "22000000.750"]).concat()),
     ]
-    .concat();
-    let obs = parse(&text).unwrap();
-    assert_eq!(obs.pseudorange_codes(System::Gps), [Code::L1C, Code::L2W]);
-    assert_eq!(
-        obs.pseudorange_codes(System::Glonass),
-        [Code::L1C, Code::L2P]
-    );
-    // C1 of version 2.10 is 1X for Galileo (`src/rinex.c:282`); P2 has no Galileo code.
-    assert_eq!(obs.pseudorange_codes(System::Galileo), [Code::L1X]);
-    assert!(obs.pseudorange_codes(System::Navic).is_empty());
-    assert_eq!(obs.skipped_records, 0);
+    .concat()
 }
 
-// Known difference D1: the reader keeps every code. The header lists C1C and C1W; C
-// chooses the code 1C for the file (`src/rinex.c:1025-1037`), so for G02 (blank C1C, a
-// value in C1W) C has no value in the slot 0. The reader keeps the 1W value, and the
-// user chooses (`best_pseudorange`).
+// Rule 5 (c). Source: `convcode`, `src/rinex.c:278-281` (C1 is 1C up to 2.11),
+// `:270-273` (P1 is 1W for GPS) and `:295-297` (CA is 1C from 2.12); C 850 and 858-910:
+// up to 2.11 the slot is the frequency index and the better of two codes of one index
+// fills it, which is `best_pseudorange` (no selection); from 2.12 the slot of `set_index`.
 #[test]
-fn d1_codes_of_one_band_are_all_kept() {
+fn the_selection_of_a_rinex_2_file_depends_on_the_version() {
+    // 2.11: no selection; G02 has only P1 and gets a pseudorange by the per-satellite rule.
+    let obs = parse(&rinex_2_file("2.11", "C1")).unwrap();
+    assert_eq!(obs.epochs[0].code_selection, None);
+    let g02 = &obs.epochs[0].satellites[1];
+    assert_eq!(g02.satellite, sat(System::Gps, 2));
+    let selection = obs.epochs[0].code_selection.as_ref();
+    assert_eq!(
+        g02.pseudorange(0, selection),
+        Some((Code::L1W, 22000000.75))
+    );
+    assert_eq!(g02.transmission_pseudorange(selection), Some(22000000.75));
+    // 2.12: CA is 1C, P1 is 1W; the selected code of index 0 is 1C, so G02 has no value
+    // at index 0 and no transmission pseudorange, while G01 has its 1C value.
+    let obs = parse(&rinex_2_file("2.12", "CA")).unwrap();
+    let selection = obs.epochs[0].code_selection.expect("selection");
+    assert_eq!(selection.code(System::Gps, 0), Some(Code::L1C));
+    let g01 = &obs.epochs[0].satellites[0];
+    let g02 = &obs.epochs[0].satellites[1];
+    assert_eq!(
+        g01.pseudorange(0, Some(&selection)),
+        Some((Code::L1C, 21000000.25))
+    );
+    assert_eq!(g02.pseudorange(0, Some(&selection)), None);
+    assert_eq!(g02.transmission_pseudorange(Some(&selection)), None);
+    assert_eq!(g02.pseudorange(0, None), Some((Code::L1W, 22000000.75)));
+    // The other systems have the list of `convcode` too: P1 is 1P for GLONASS (270-273).
+    assert_eq!(selection.code(System::Glonass, 0), Some(Code::L1C));
+    assert_eq!(selection.code(System::Navic, 0), None);
+    // Versions 2.10 and 2.99 are on the two sides of 2.12.
+    for (version, has) in [
+        ("2.10", false),
+        ("2.115", false),
+        ("2.12", true),
+        ("2.99", true),
+    ] {
+        let text = rinex_2_file(version, "CA");
+        let obs = parse(&text).unwrap();
+        assert_eq!(obs.epochs[0].code_selection.is_some(), has, "{version}");
+    }
+}
+
+// Rule 5 (c): a version 3 file has a selection, in every epoch.
+#[test]
+fn a_rinex_3_file_has_a_selection_in_every_epoch() {
+    let types = [('G', &["C1C", "L1C"][..])];
+    let body = [
+        epoch3(T0, '0', 1),
+        record("G01", &plain(&["1.000", "2.000"])),
+        epoch3("2026 10 27 00 00 30.0000000", '0', 1),
+        record("G01", &plain(&["1.000", "2.000"])),
+    ]
+    .concat();
+    let obs = parse(&file("3.04", 'M', "GPS", &types, &body)).unwrap();
+    assert_eq!(obs.epochs.len(), 2);
+    for epoch in &obs.epochs {
+        let selection = epoch.code_selection.expect("selection");
+        assert_eq!(selection.code(System::Gps, 0), Some(Code::L1C));
+        assert_eq!(selection.code(System::Galileo, 0), None);
+    }
+}
+
+// Rule 5 (d). Source: `readrnxobsb`, `src/rinex.c:1077-1098` (`set_index` at each call)
+// and `:1120-1124` (a flag 3 or 4 record is decoded in that call, so it counts from the
+// next call). The flag 4 record changes the GPS list from C1C to C2W; Galileo stays.
+#[test]
+fn a_flag_4_record_changes_the_selection_of_the_later_epochs_for_one_system() {
+    let types = [('G', &["C1C", "L1C"][..]), ('E', &["C1X", "L1X"][..])];
+    let body = [
+        epoch3(T0, '0', 1),
+        record("G01", &plain(&["1.000", "2.000"])),
+        epoch3(T0, '4', 1),
+        system_types('G', &["C2W"]),
+        epoch3("2026 10 27 00 00 30.0000000", '0', 1),
+        record("G01", &plain(&["1.000"])),
+    ]
+    .concat();
+    let obs = parse(&file("3.04", 'M', "GPS", &types, &body)).unwrap();
+    assert_eq!(obs.epochs.len(), 2);
+    let first = obs.epochs[0].code_selection.expect("selection");
+    let second = obs.epochs[1].code_selection.expect("selection");
+    assert_eq!(first.code(System::Gps, 0), Some(Code::L1C));
+    assert_eq!(first.code(System::Gps, 1), None);
+    assert_eq!(second.code(System::Gps, 0), None);
+    assert_eq!(second.code(System::Gps, 1), Some(Code::L2W));
+    for index in 0..CodeSelection::FREQUENCY_INDEXES {
+        assert_eq!(
+            first.code(System::Galileo, index),
+            second.code(System::Galileo, index)
+        );
+    }
+    assert_eq!(second.code(System::Galileo, 0), Some(Code::L1X));
+}
+
+// The reader keeps every code of a record; the selection of the epoch decides which one
+// positioning uses. The header lists C1C and C1W; the selection takes 1C (priority 14 of
+// "CPYWMNSLX" against 11), so for G02 (blank C1C, a value in C1W) C has no value in the
+// slot 0 (`src/rinex.c:1025-1037`), `pseudorange` with the selection gives none, and
+// the per-satellite rule gives the 1W value.
+#[test]
+fn the_reader_keeps_all_codes_and_the_selection_decides() {
     let types = [('G', &["C1C", "C1W"][..])];
     let body = [
         epoch3(T0, '0', 2),
@@ -1180,13 +1252,14 @@ fn d1_codes_of_one_band_are_all_kept() {
     ]
     .concat();
     let obs = parse(&file("3.04", 'M', "GPS", &types, &body)).unwrap();
+    let selection = obs.epochs[0].code_selection.as_ref();
     let g01 = &obs.epochs[0].satellites[0];
     let g02 = &obs.epochs[0].satellites[1];
     assert_eq!(g01.signals.len(), 2);
-    assert_eq!(g01.best_pseudorange(0), Some((Code::L1C, 1001.0)));
+    assert_eq!(g01.pseudorange(0, selection), Some((Code::L1C, 1001.0)));
     assert_eq!(g02.signals.len(), 1);
-    assert_eq!(g02.best_pseudorange(0), Some((Code::L1W, 2002.0)));
-    assert_eq!(obs.pseudorange_codes(System::Gps), [Code::L1C, Code::L1W]);
+    assert_eq!(g02.pseudorange(0, selection), None);
+    assert_eq!(g02.pseudorange(0, None), Some((Code::L1W, 2002.0)));
 }
 
 // Source: `decode_obsdata`, `src/rinex.c:833-837` and `:918-925`: value, LLI and the
@@ -1228,7 +1301,10 @@ fn a_type_with_an_unknown_code_keeps_the_columns_of_the_later_types() {
     let signals = &obs.epochs[0].satellites[0].signals;
     let read: Vec<(Code, Option<f64>)> = signals.iter().map(|s| (s.code, s.pseudorange)).collect();
     assert_eq!(read, [(Code::L1C, Some(2.0)), (Code::L2W, Some(4.0))]);
-    assert_eq!(obs.pseudorange_codes(System::Gps), [Code::L1C, Code::L2W]);
+    // The type with the unknown code is not in the selection; the others are.
+    let selection = obs.epochs[0].code_selection.expect("selection");
+    assert_eq!(selection.code(System::Gps, 0), Some(Code::L1C));
+    assert_eq!(selection.code(System::Gps, 1), Some(Code::L2W));
 }
 
 // Known difference K7 for RINEX 3: an epoch line that does not parse gives a record
@@ -1284,7 +1360,8 @@ fn system_types_lines_that_are_not_usual() {
     let obs = parse(&text).unwrap();
     assert_eq!(obs.epochs[0].satellites.len(), 1);
     assert!(obs.epochs[0].satellites[0].signals.is_empty());
-    assert!(obs.pseudorange_codes(System::Gps).is_empty());
+    let selection = obs.epochs[0].code_selection.expect("selection");
+    assert_eq!(selection.code(System::Gps, 0), None);
     // An unknown system letter: the line is ignored, so no type list is there.
     let text = [
         version.clone(),
@@ -1401,4 +1478,103 @@ fn the_stored_file_is_read_by_a_reader_and_a_path_alike() {
     // CR LF gives the same result as LF.
     let crlf = String::from_utf8(bytes).unwrap().replace('\n', "\r\n");
     assert_eq!(&read_obs(crlf.as_bytes()).unwrap(), stored_obs());
+}
+
+// Rule 5: GAL and QZS times are not changed in a RINEX 2 file either (C converts only
+// UTC, `src/rinex.c:1170`); GLO is.
+#[test]
+fn galileo_and_qzss_time_are_not_changed_in_a_rinex_2_file() {
+    let text = |time_system: &str| {
+        [
+            header(
+                "     2.10           OBSERVATION DATA    M (MIXED)",
+                "RINEX VERSION / TYPE",
+            ),
+            header("     1    C1", "# / TYPES OF OBSERV"),
+            header(
+                &format!("  2005     4     2     0     0    0.0000000     {time_system}"),
+                "TIME OF FIRST OBS",
+            ),
+            header("", "END OF HEADER"),
+            " 05  4  2  0  0  0.0000000  0  1G 3\n".to_string(),
+            format!("{}\n", field16("20000000.000", ' ', ' ')),
+        ]
+        .concat()
+    };
+    for (time_system, expected) in [
+        ("GPS", "2005/04/02 00:00:00.000"),
+        ("GAL", "2005/04/02 00:00:00.000"),
+        ("QZS", "2005/04/02 00:00:00.000"),
+        ("GLO", "2005/04/02 00:00:13.000"),
+    ] {
+        let obs = parse(&text(time_system)).unwrap();
+        assert_eq!(obs.epochs[0].time.format(3), expected, "{time_system}");
+    }
+}
+
+// Rule 5, LLI. A pseudorange field has no LLI in C results (`decode_obsdata`,
+// `src/rinex.c:916-917`: C stores 0.0 for a blank pseudorange with LLI bits, and every
+// C user reads 0.0 as no value, `src/ephemeris.c:797`, `src/pntpos.c:123`). So a blank
+// pseudorange with the digit 1 gives no pseudorange and no signal; a blank phase with the
+// digit 1 gives a signal with the LLI (see `lli_low_two_bits_decide_...`).
+#[test]
+fn a_blank_pseudorange_with_lli_1_gives_no_pseudorange() {
+    let types = [('G', &["C1C", "C2W", "L2W"][..])];
+    let body = [
+        epoch3(T0, '0', 1),
+        record(
+            "G01",
+            &[
+                field16("", '1', ' '),
+                field16("", '1', ' '),
+                field16("", '1', ' '),
+            ],
+        ),
+    ]
+    .concat();
+    let obs = parse(&file("3.04", 'M', "GPS", &types, &body)).unwrap();
+    let signals = &obs.epochs[0].satellites[0].signals;
+    // Only the phase type L2W has the LLI; the pseudoranges have no value.
+    assert_eq!(signals.len(), 1);
+    assert_eq!(signals[0].code, Code::L2W);
+    assert_eq!(signals[0].pseudorange, None);
+    assert_eq!(signals[0].lli, 1);
+    assert_eq!(obs.epochs[0].satellites[0].best_pseudorange(0), None);
+    assert_eq!(obs.epochs[0].satellites[0].best_pseudorange(1), None);
+}
+
+// Known difference K8, point 11: a type list label of the other main version is read
+// over. The extra line has other types than the real list, so a reader that used it
+// would give other codes.
+#[test]
+fn k8_a_type_list_label_of_the_other_version_is_read_over() {
+    let extra = header("     2    C2    L2", "# / TYPES OF OBSERV");
+    let types = [('G', &["C1C", "L1C"][..])];
+    let body = [
+        epoch3(T0, '0', 1),
+        record("G01", &plain(&["1001.000", "2001.000"])),
+    ]
+    .concat();
+    let plain_text = file("3.04", 'M', "GPS", &types, &body);
+    let with_extra = plain_text.replacen(
+        &first_obs("GPS"),
+        &format!("{extra}{}", first_obs("GPS")),
+        1,
+    );
+    assert_ne!(plain_text, with_extra);
+    let obs = parse(&with_extra).unwrap();
+    assert_eq!(obs, parse(&plain_text).unwrap());
+    assert_eq!(obs.epochs[0].satellites[0].signals[0].code, Code::L1C);
+    // A RINEX 2 file with a `SYS / # / OBS TYPES` line.
+    let v2 = rinex_2_file("2.10", "C1");
+    let extra = system_types('G', &["C5Q", "L5Q"]);
+    let with_extra = v2.replacen(
+        &header("", "END OF HEADER"),
+        &format!("{extra}{}", header("", "END OF HEADER")),
+        1,
+    );
+    assert_ne!(v2, with_extra);
+    let obs = parse(&with_extra).unwrap();
+    assert_eq!(obs, parse(&v2).unwrap());
+    assert_eq!(obs.epochs[0].satellites[0].signals[0].code, Code::L1C);
 }
