@@ -215,9 +215,9 @@ Attribution and license:
     with specific copyright or other statements [;] content the copyright in which
     belongs to third parties." (the marks [;] are added here: the page text has no
     separator between the items of the list) and "If copying the licensed
-    material, you must give attribution to: © Commonwealth of Australia (Geoscience Australia) 2026 observing and
-    retaining any copyright or related notices that may accompany this material as
-    part of the attribution."
+    material, you must give attribution to: © Commonwealth of Australia
+    (Geoscience Australia) 2026 observing and retaining any copyright or related
+    notices that may accompany this material as part of the attribution."
   - https://www.ga.gov.au/scientific-topics/positioning-navigation/positioning-australia/geodesy/gnss-networks/data-and-site-logs:
     "All data in the Geoscience Australia GNSS data archive is available to the
     public under the Creative Commons Attribution 3.0 Australia Licence."
