@@ -318,8 +318,8 @@ fn is_excluded(state: &SatState) -> bool {
 /// C: `prange` takes `tgd[0]` for GPS, `src/pntpos.c:164-167`. The other systems are not
 /// part of this engine yet, so any other kind of delay gives 0.0.
 fn gps_group_delay(group_delay: GroupDelay) -> f64 {
-    if let GroupDelay::Tgd(tgd) = group_delay {
-        tgd
+    if let GroupDelay::Tgd(delay) = group_delay {
+        delay
     } else {
         0.0
     }
@@ -581,7 +581,9 @@ mod tests {
         SatState {
             transmit_time: epoch_time(),
             position,
+            velocity: [0.0; 3],
             clock_bias: 0.0,
+            clock_drift: 0.0,
             variance: 5.76,
             health: 0,
             group_delay: GroupDelay::Tgd(0.0),
@@ -788,9 +790,9 @@ mod tests {
     fn group_delay_reduces_the_pseudorange() {
         let rr = receiver();
         let rs = satellite_above(37.0, 140.0);
-        let row = |tgd: f64| {
+        let row = |delay: f64| {
             let mut s = healthy_state(rs);
-            s.group_delay = GroupDelay::Tgd(tgd);
+            s.group_delay = GroupDelay::Tgd(delay);
             one_row(0, sat_data(3, Some(s), Some(2.1e7)), rr, 0.0, epoch_time())[0].v
         };
         let diff = row(1e-8) - row(0.0);
