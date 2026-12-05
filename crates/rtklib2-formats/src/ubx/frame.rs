@@ -294,9 +294,8 @@ pub(crate) struct Fields<'a> {
 }
 
 // Some methods are used only by the tasks of the later UBX messages (see `ubx/mod.rs`).
-// `allow`, not `expect`, to match the `allow` on the struct `PayloadWriter` (for that
-// struct the lint differs between Rust 1.89 and stable, CI run 47534946401), and an
-// unfulfilled `expect` is an error with `-D warnings`. The attribute is under
+// `allow`, not `expect`: an unfulfilled `expect` is an error with `-D warnings`, and the
+// set of unused methods changes with each of these tasks. The attribute is under
 // `cfg_attr(not(test), ...)`: the test build has no `allow`, so a test must use every
 // helper.
 #[cfg_attr(
@@ -417,19 +416,14 @@ impl<'a> Fields<'a> {
 }
 
 /// Writer of a payload: little-endian fields one after the other (3.3).
-// `allow`, not `expect`: this lint fires on stable 1.100 but not on Rust 1.89 (CI run
-// 47534946401), and an unfulfilled `expect` is an error with `-D warnings`.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "used by the later UBX message tasks")
-)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PayloadWriter {
     data: Vec<u8>,
 }
 
-// `allow`, not `expect`, to match the `allow` on the struct `PayloadWriter` above, and an
-// unfulfilled `expect` is an error with `-D warnings`. The attribute is under
+// Some methods are used only by tests and by the tasks of the later UBX messages.
+// `allow`, not `expect`: an unfulfilled `expect` is an error with `-D warnings`, and the
+// set of unused methods changes with each of these tasks. The attribute is under
 // `cfg_attr(not(test), ...)`: the test build has no `allow`, so a test must use every
 // helper.
 #[cfg_attr(
