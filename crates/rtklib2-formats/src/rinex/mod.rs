@@ -41,7 +41,7 @@ pub(crate) const FIRST_VERSION_3: f64 = 3.0;
 /// Column of the file type letter. C: `*type=buff[20]`, `src/rinex.c:693`.
 const FILE_TYPE_COLUMN: usize = 20;
 
-/// Column of the satellite system letter. C: `sc=buff[40]`, `src/rinex.c:694`.
+/// Column of the satellite system letter. C: `sc = buff[40];`, `src/rinex.c:694`.
 const SYSTEM_COLUMN: usize = 40;
 
 /// Column of the header label. C: `label=buff+60`, `src/rinex.c:660` and `:358`.
