@@ -11,7 +11,10 @@
 
 mod common;
 
-use common::{MultiTraceExtract, read_multi_trace_extract, satellite_of_c_number, testdata};
+use common::{
+    MultiTraceExtract, SATPOSS_PSEUDORANGE_BOUND, TIME_BOUND, read_multi_trace_extract,
+    satellite_of_c_number, testdata,
+};
 use rtklib2_core::obs::{CodeSelection, ObsEpoch};
 use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::signal::Code;
@@ -19,14 +22,6 @@ use rtklib2_core::time::Time;
 use rtklib2_formats::Error;
 use rtklib2_formats::rinex::{RinexObs, read_obs, read_obs_file};
 use std::sync::OnceLock;
-
-/// Bound of the pseudorange difference (m): the trace prints 3 decimals, so the rounding
-/// error is at most 0.0005; 1e-9 is a float margin (rule 3 of the task). `untested`: the
-/// measured difference is printed by the test.
-const PSEUDORANGE_BOUND: f64 = 0.0005 + 1e-9;
-
-/// Bound of the time difference (s), R16 of the task RR-50: `TIME_BOUND` of S2.
-const TIME_BOUND: f64 = 0.0005 + 1e-6;
 
 /// The systems that the STR1 file has, in the order of the C satellite numbers.
 const STR1_SYSTEMS: [System; 6] = [
@@ -196,7 +191,7 @@ fn str1_transmission_pseudorange_matches_the_satposs_lines() {
             let difference = (got - line.pr).abs();
             largest = largest.max(difference);
             assert!(
-                difference <= PSEUDORANGE_BOUND,
+                difference <= SATPOSS_PSEUDORANGE_BOUND,
                 "epoch {index}: {satellite}: {got} and {}",
                 line.pr
             );

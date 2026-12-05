@@ -13,8 +13,9 @@
 mod common;
 
 use common::{
-    MultiTraceExtract, read_multi_trace_extract, read_uniqgeph_count, satellite_of_c_number,
-    testdata,
+    MultiTraceExtract, NANO, SATPOSS_CLOCK_BOUND, SATPOSS_DT_BOUND, SATPOSS_POSITION_BOUND,
+    SATPOSS_PSEUDORANGE_BOUND, SATPOSS_TIME_BOUND, SATPOSS_VARIANCE_BOUND,
+    read_multi_trace_extract, read_uniqgeph_count, satellite_of_c_number, testdata,
 };
 use rtklib2_core::consts::CLIGHT;
 use rtklib2_core::ephemeris::{Ephemeris, GlonassEphemeris, GroupDelay, Navigation};
@@ -24,21 +25,6 @@ use rtklib2_formats::Error;
 use rtklib2_formats::rinex::{RinexObs, read_nav, read_nav_file, read_obs_file};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
-
-/// Bounds of the comparison with the trace: the values of the S2 test
-/// `tests/rinex_nav_reference.rs` (the trace prints 9 decimals for `time` and `dt`, 3 for
-/// the others; the margins are float margins).
-const TIME_BOUND: f64 = 5e-10 + 1e-12;
-const POSITION_BOUND: f64 = 0.0005 + 1e-6;
-const CLOCK_BOUND: f64 = 0.0005 + 1e-6;
-const VARIANCE_BOUND: f64 = 0.0005 + 1e-9;
-const DT_BOUND: f64 = 5e-10 + 1e-15;
-
-/// Bound of the pseudorange difference (m): 3 decimals (rule of the RR-52 test).
-const PSEUDORANGE_BOUND: f64 = 0.0005 + 1e-9;
-
-/// Seconds to nanoseconds (the trace prints `dts` in ns).
-const NANO: f64 = 1e9;
 
 /// The systems of the lines `4 satposs` of the stored trace, in the order of C numbers.
 const TRACE_SYSTEMS: [System; 5] = [
@@ -379,7 +365,10 @@ fn str1_satellite_states_match_the_c_trace() {
                 .transmission_pseudorange(epoch.code_selection.as_ref())
                 .unwrap_or_else(|| panic!("{context}: no pseudorange"));
             let pr_diff = (pr - line.pr).abs();
-            assert!(pr_diff <= PSEUDORANGE_BOUND, "{context}: pr {pr_diff}");
+            assert!(
+                pr_diff <= SATPOSS_PSEUDORANGE_BOUND,
+                "{context}: pr {pr_diff}"
+            );
 
             let state = nav
                 .satellite_state(satellite, epoch.time, line.pr)
@@ -388,18 +377,27 @@ fn str1_satellite_states_match_the_c_trace() {
             entry.lines += 1;
             entry.pr = entry.pr.max(pr_diff);
             let time_diff = (state.transmit_time.frac() - line.time).abs();
-            assert!(time_diff <= TIME_BOUND, "{context}: time {time_diff}");
+            assert!(
+                time_diff <= SATPOSS_TIME_BOUND,
+                "{context}: time {time_diff}"
+            );
             entry.time = entry.time.max(time_diff);
             for (axis, (got, want)) in state.position.iter().zip(&line.rs).enumerate() {
                 let diff = (got - want).abs();
-                assert!(diff <= POSITION_BOUND, "{context}: rs[{axis}] {diff}");
+                assert!(
+                    diff <= SATPOSS_POSITION_BOUND,
+                    "{context}: rs[{axis}] {diff}"
+                );
                 entry.rs = entry.rs.max(diff);
             }
             let dts_diff = (state.clock_bias * NANO - line.dts).abs();
-            assert!(dts_diff <= CLOCK_BOUND, "{context}: dts {dts_diff}");
+            assert!(dts_diff <= SATPOSS_CLOCK_BOUND, "{context}: dts {dts_diff}");
             entry.dts = entry.dts.max(dts_diff);
             let var_diff = (state.variance - line.var).abs();
-            assert!(var_diff <= VARIANCE_BOUND, "{context}: var {var_diff}");
+            assert!(
+                var_diff <= SATPOSS_VARIANCE_BOUND,
+                "{context}: var {var_diff}"
+            );
             entry.var = entry.var.max(var_diff);
 
             // `dt` of the trace is the clock of the selected record at the transmission time
@@ -414,7 +412,7 @@ fn str1_satellite_states_match_the_c_trace() {
             }
             .unwrap_or_else(|| panic!("{context}: no record"));
             let dt_diff = (dt - line.dt).abs();
-            assert!(dt_diff <= DT_BOUND, "{context}: dt {dt_diff}");
+            assert!(dt_diff <= SATPOSS_DT_BOUND, "{context}: dt {dt_diff}");
             entry.dt = entry.dt.max(dt_diff);
         }
     }
@@ -428,7 +426,7 @@ fn str1_satellite_states_match_the_c_trace() {
         );
     }
     println!(
-        "bounds: time={TIME_BOUND:e} dt={DT_BOUND:e} pr={PSEUDORANGE_BOUND:e} rs={POSITION_BOUND:e} dts={CLOCK_BOUND:e} var={VARIANCE_BOUND:e}"
+        "bounds: time={SATPOSS_TIME_BOUND:e} dt={SATPOSS_DT_BOUND:e} pr={SATPOSS_PSEUDORANGE_BOUND:e} rs={SATPOSS_POSITION_BOUND:e} dts={SATPOSS_CLOCK_BOUND:e} var={SATPOSS_VARIANCE_BOUND:e}"
     );
     println!("satposs lines in all={total}");
     let counts: Vec<usize> = TRACE_SYSTEMS.iter().map(|s| largest[s].lines).collect();
