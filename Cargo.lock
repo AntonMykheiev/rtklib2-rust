@@ -2801,6 +2801,10 @@ dependencies = [
 [[package]]
 name = "rtklib2"
 version = "0.1.0"
+dependencies = [
+ "rtklib2-core",
+ "rtklib2-formats",
+]
 
 [[package]]
 name = "rtklib2-core"
