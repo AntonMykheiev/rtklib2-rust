@@ -336,7 +336,7 @@ pub struct SatState {
     /// TGD (s) of the selected record.
     ///
     /// Known difference K1 from C: `pntpos` takes the TGD of the first record of the
-    /// satellite in the whole list (`gettgd`, `src/pntpos.c:78-93`), not of the
+    /// satellite in the whole list (`gettgd`, `src/pntpos.c:78-94`), not of the
     /// record that was selected for the time. This field is the TGD of the selected
     /// record, as the record holds it.
     pub tgd: f64,
@@ -361,17 +361,16 @@ impl Navigation {
     /// removed when its satellite, whole seconds of `toe` and `iode` equal those of
     /// the record that was kept before it. Another `iode` keeps the record.
     ///
-    /// The Galileo rule of C `cmpeph` and `uniqeph` (the `code` bits as an extra key)
-    /// is not ported (see below). An empty list is allowed.
+    /// An empty list is allowed.
     ///
     /// Known difference K9 from C. C `cmpeph` casts the difference of the seconds to
-    /// `int` (`src/rtkcmn.c:2961-2962`), which wraps for a difference of more than
-    /// 2^31 s (about 68 years); this code compares the seconds exactly. C `uniqeph`
+    /// `int` (`src/rtkcmn.c:2961-2962`), which wraps for a difference of
+    /// 2^31 s or more (about 68 years); this code compares the seconds exactly. C `uniqeph`
     /// sorts with `qsort` (`src/rtkcmn.c:2978`), which is not stable; this sort is,
     /// so records with equal `ttr`, `toe` and satellite keep the order of the input.
     ///
     /// The Galileo rule of C (the `code` bits as an extra key in `cmpeph`,
-    /// `src/rtkcmn.c:2964-2968`, and in `uniqeph`, `src/rtkcmn.c:2987-2991`) is not
+    /// `src/rtkcmn.c:2964-2968`, and in `uniqeph`, `src/rtkcmn.c:2988-2992`) is not
     /// ported: slice S3 adds the other systems here.
     pub fn new(mut ephemerides: Vec<Ephemeris>, klobuchar: Option<Klobuchar>) -> Navigation {
         ephemerides.sort_by(compare_ephemeris);
@@ -436,7 +435,7 @@ impl Navigation {
     ///
     /// C: `satposs`, `src/ephemeris.c:781`, for one satellite and broadcast
     /// ephemeris. `time` is the observation time; it is also the time `teph` that
-    /// selects the record. `pseudorange` is a non-zero pseudorange (m). The steps are
+    /// selects the record. `pseudorange` is a pseudorange (m). The steps are
     /// those of C: the transmission time `t = time - pseudorange / CLIGHT`; the clock
     /// bias `dt` of [`Ephemeris::clock_bias`] at `t`; `t = t - dt`; then
     /// [`Ephemeris::position`] at `t`. One selection serves both steps; C selects
@@ -445,6 +444,12 @@ impl Navigation {
     /// Gives `None` when [`Navigation::select`] finds no record, when the record has
     /// `a <= 0` and for a system other than GPS. A pseudorange that is NaN or infinite
     /// gives a state with NaN values; the function does not panic.
+    ///
+    /// C `satposs` takes the first non-zero pseudorange of the satellite and gives no
+    /// state for a satellite that has none (`src/ephemeris.c:797-801`). This function
+    /// computes a state for any value: with 0.0 it gives the state at `time`. The
+    /// caller chooses the pseudorange (for example with `SatObs::best_pseudorange`)
+    /// and skips a satellite that has none.
     ///
     /// Known difference K2 from C: C recomputes the clock with the broadcast clock
     /// when the clock bias from the position step is exactly 0.0, and then writes the
@@ -1224,13 +1229,12 @@ mod tests {
         assert_eq!(ids(&nav), vec![2, 1]);
     }
 
-    /// Source: `uniqeph`, `src/rtkcmn.c:2980-2988`: a record is removed when it equals
+    /// Source: `uniqeph`, `src/rtkcmn.c:2980-2987`: a record is removed when it equals
     /// satellite, `toe.time` and `iode` of the record kept before it (`eph[j]`).
     #[test]
     fn new_removes_duplicates_of_the_kept_record() {
         let toe = week_time(1000.0);
-        let mut other_toe = plain(5, 5, week_time(2000.0), week_time(50.0));
-        other_toe.toe = week_time(2000.0);
+        let other_toe = plain(5, 5, week_time(2000.0), week_time(50.0));
         let mut same_second = plain(5, 6, week_time(2000.5), week_time(60.0));
         same_second.iode = 5;
         let nav = Navigation::new(
@@ -1249,7 +1253,7 @@ mod tests {
         assert_eq!(ttrs, vec![base + 10, base + 20, base + 30, base + 50]);
     }
 
-    /// Source: `seleph`, `src/ephemeris.c:432-466`: candidates have
+    /// Source: `seleph`, `src/ephemeris.c:442` and `460`: candidates have
     /// `|toe - time| <= MAXDTOE + 1.0`, which is 7201 s.
     #[test]
     fn select_limit_is_7201_seconds() {
@@ -1341,6 +1345,29 @@ mod tests {
         let d = plain(6, 4, toe, week_time(50.0));
         let nav = Navigation::new(vec![d, c], None);
         assert_eq!(ids(&nav), vec![4, 3]);
+    }
+
+    /// Source: C `eph2clk`, `src/ephemeris.c:191-207`, and `eph2pos`,
+    /// `src/ephemeris.c:283-284`, worked out by hand. The record has toc = T,
+    /// toe = T + 100 s, e = 0, f0 = 0, f1 = 0.5, f2 = 0.
+    ///
+    /// `clock_bias(T + 10)`: ts = 10 (from `toc`). Round 1: t = 10 - 0.5 * 10 = 5.
+    /// Round 2: t = 10 - 0.5 * 5 = 7.5. Result 0.5 * 7.5 = 3.75. One round would give
+    /// 0.5 * 5 = 2.5. With `toe` in place of `toc`: ts = -90, t = -45, then -67.5,
+    /// result -33.75.
+    ///
+    /// `position(T + 10)`: tk = 10 from `toc`, clock 0.5 * 10 = 5.0; the relativity
+    /// term has the factor e = 0, so it is 0. With `toe` in place of `toc`: -45.
+    /// All values are exact in binary floating point.
+    #[test]
+    fn clock_uses_toc_and_two_iterations() {
+        let t = week_time(100_000.0);
+        let mut eph = plain(5, 1, t + 100.0, t);
+        eph.toc = t;
+        eph.e = 0.0;
+        eph.f1 = 0.5;
+        assert_eq!(eph.clock_bias(t + 10.0), 3.75);
+        assert_eq!(eph.position(t + 10.0).unwrap().clock_bias, 5.0);
     }
 
     /// Source: decision 3 of RR-7: S2 supports GPS only.
