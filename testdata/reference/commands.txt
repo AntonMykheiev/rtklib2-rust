@@ -306,11 +306,25 @@ section 4. NAV and OBS are:
 
 -sys is a list separated by commas (G,R,E,J,C): the program stops reading the list at
 the first letter that has no comma after it, so -sys GREJC would give GPS only.
-Satellite systems: G GPS, R GLONASS, E Galileo, J QZSS, C BeiDou. The satellites of
-NavIC (I) are in the observation file. They are read, and then the program leaves them
-out, because I is not in the list of -sys. The satellite C56 of BeiDou is read by no
-run: the program has the BeiDou numbers 1 to 50 only (MAXPRNCMP 50 in src/rtklib.h),
-so decode_obsdata in src/rinex.c rejects it ("unsupported sat").
+Satellite systems: G GPS, R GLONASS, E Galileo, J QZSS, C BeiDou.
+
+Records that the C program does not use (facts seen in the full trace of the run
+spp_multi_str1_trace, level 4, and in the C source of the reference commit):
+  - C56 (BeiDou PRN 56), 120 records, one in every epoch. The program has the BeiDou
+    numbers 1 to 50 only (MAXPRNCMP 50 in src/rtklib.h), so satid2no gives 0 and
+    decode_obsdata in src/rinex.c, lines 809 to 812, writes the trace line "4
+    decode_obsdata: unsupported sat sat=C56" and rejects the record. The full trace
+    has this line 120 times, all for C56 and for no other satellite. The record is
+    not in nobs.
+  - NavIC (I10, satellite number 165), 120 records, one in every epoch. The reader
+    keeps them: the full trace has 120 lines "4 decode_obsdata: time=... sat=165".
+    They leave later, in the loop "exclude satellites" of src/postpos.c, lines 457
+    to 460, because the test satsys(sat)&popt->navsys is false when I is not in the
+    list of -sys. So they are in nobs, and they are not in the n of "3 satposs".
+  - Counts: the file has 6398 records, the full trace has 6398 lines "4
+    decode_obsdata: ver=3.04", 6278 lines "4 decode_obsdata: time=" (accepted) and 120
+    "unsupported sat". 6398 - 120 = 6278 = nobs. 6278 - 120 (NavIC) = 6158 = the sum
+    of n over the 120 "3 satposs" lines.
 
 Run spp_multi_str1
   Purpose:    single point positioning with five systems, all epochs, other options
@@ -360,17 +374,65 @@ Run spp_multi_str1_trace
   Kept line kinds. The kinds (b) to (e) are as in section 6; the changes are named.
   (a) 4 readrnxobs: nobs=<int> stat=<int>
               As in section 6. Here nobs=6278 is the 6398 records of the file minus
-              the 120 records of C56. It still has the 120 records of NavIC.
+              the 120 records of C56 (rejected by the reader, see above). It still
+              has the 120 records of NavIC.
               Source: readrnxobs in src/rinex.c.
   (b) 4 uniqeph: n=<int>
               As in section 6. n is the number of broadcast ephemerides of GPS,
               Galileo, QZSS, BeiDou and NavIC (not GLONASS) after sort and removal of
               doubles. The file has 3017 such records (G 185, E 2230, C 458, J 132,
-              I 12); the program keeps 3010. The 7 that are gone were not examined.
-              Source: uniqeph in src/rtkcmn.c.
+              I 12). The reader (readrnxnavb, decode_eph and add_eph in src/rinex.c)
+              rejects none of them: the full trace has 3017 lines "4 decode_eph:
+              ver=3.04" and no line "invalid satellite". So uniqeph drops all 7
+              records that are gone (3017 - 3010), and no record is dropped by the
+              reader.
+              The rule of uniqeph (src/rtkcmn.c, cmpeph from line 2958 and uniqeph
+              from line 2972): sort by the time of transmission ttr, then toe, then
+              satellite number, then (Galileo only) a set flag. Then a record is
+              dropped when it has the same satellite, the same toe and the same iode
+              as the last record that was kept (lines 2981 to 2984). For Galileo it
+              is dropped only when also the set flag is the same (lines 2988 to
+              2991). The set flag is 1 when bit 1 or bit 8 of the data source is set
+              (F/NAV), else 0 (I/NAV); a pair of an I/NAV and an F/NAV record with
+              the same iode and toe is kept, both records. The iode of Galileo is
+              the IODnav (decode_eph, line 1247). Of two equal records the one with
+              the earlier ttr stays (it is sorted first).
+              The 7 dropped records are all Galileo I/NAV records (data source 517).
+              Each has a twin with the same satellite, the same toc, the same toe and
+              the same IODnav, one second later in ttr; the twin with the earlier ttr
+              stays. The lines are lines of testdata/rinex/STR100AUS_R_20263000000_01D_MN.rnx
+              (the first line of the record). The time of clock (toc) is in
+              Galileo system time:
+                  dropped E14 toc 00:30:00 line 745   stays line 737    IODnav  37
+                  dropped E12 toc 01:00:00 line 1393  stays line 1385   IODnav  40
+                  dropped E21 toc 01:20:00 line 1673  stays line 1665   IODnav  42
+                  dropped E31 toc 12:20:00 line 13753 stays line 13745  IODnav 108
+                  dropped E09 toc 12:50:00 line 14385 stays line 14377  IODnav 111
+                  dropped E15 toc 13:10:00 line 14689 stays line 14681  IODnav 113
+                  dropped E36 toc 13:10:00 line 14749 stays line 14741  IODnav 113
+              The date of all seven is 2026-10-27. The pairs are equal in the first
+              six lines of the record (clock, orbit, IODnav, toe, week). They differ
+              in the last two lines: the transmission time (data field 27) is 1 s
+              later in the dropped record, and the group delays (BGD E5a/E1 and
+              E5b/E1) differ by 1E-9 s or less (for example -2.79E-09 and -3.03E-09 s
+              in the first pair). So uniqeph
+              also drops a record whose group delay is not byte equal to the one that
+              stays. How the 7 were found: the records of the file were sorted and
+              compared with the rule above in a script (not stored); it gives 3010
+              kept and 7 dropped, the same n as the trace.
+              Source: uniqeph in src/rtkcmn.c, caller uniqnav in src/rtkcmn.c
+              (lines 3087 to 3095).
   (b2) 4 uniqgeph: ng=<int>
               ng: the number of GLONASS broadcast ephemerides (geph_t) after sort and
-              removal of doubles. Here 450, the number of R records of the file.
+              removal of doubles. Here 450: the file has 450 R records, the full
+              trace has 450 lines "4 decode_geph: ver=3.04", so the reader keeps all
+              and uniqgeph drops none. The rule of uniqgeph (src/rtkcmn.c, cmpgeph
+              from line 3009 and uniqgeph with the test at lines 3026 to 3030):
+              sort by the time of frame tof, then toe, then satellite number; a
+              record is dropped when it has the same satellite, the same toe and the
+              same health svh as the last record that was kept. The 450 records have
+              450 different pairs of satellite and time of clock (checked in the file),
+              so no two can be doubles.
               Source: uniqgeph in src/rtkcmn.c.
   (c) 3 satposs : teph=<yyyy/mm/dd hh:mm:ss.sss> n=<int> ephopt=<int>
               As in section 6. teph is GPS time. n is the number of satellite records
@@ -447,7 +509,11 @@ Run glo2_count
   Filter:     grep -E '^4 uniqgeph: ng=' <out>/glo2.pos.trace > testdata/reference/glo2_brdc0910_trace.txt
   Stored:     testdata/reference/glo2_brdc0910_trace.txt, one line (19 bytes):
               "4 uniqgeph: ng=912". The template is (b2) above. 912 is the number of
-              records of the file (3648 record lines divided by 4).
+              records of the file (3648 record lines divided by 4). The full trace
+              of this run has 912 lines "4 decode_geph:", so the reader keeps all,
+              and uniqgeph drops none by the same rule as in (b2). The 912 records
+              have 912 different pairs of PRN and time of clock (checked in the
+              file).
               SHA-256 2b21e3738ab95bcb0b66f64e58e954c887b68802ff7ca04790d84b5c96947c29
   Not stored: <out>/glo2.pos (header lines only, no solution line), its events file,
               the full trace and rnx2rtkp.trace in the working folder (delete it).
