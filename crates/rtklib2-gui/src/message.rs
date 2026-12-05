@@ -5,10 +5,16 @@ use std::time::{Duration, Instant};
 
 use rtklib2_formats::ubx::ack::{AckAck, AckNak};
 use rtklib2_formats::ubx::mon::MonVer;
+use rtklib2_formats::ubx::nav::{NavDop, NavHpPosLlh, NavPvt};
+use rtklib2_formats::ubx::nav_sat::{NavSat, NavSig};
 use rtklib2_formats::ubx::{Frame, Message};
 
 /// Width of the window of the rate counter (start value of RR-22, `untested`).
 pub(crate) const RATE_WINDOW: Duration = Duration::from_secs(5);
+
+/// A value of the live data that is older than this is shown grey (start value of
+/// RR-23, `untested`).
+pub(crate) const STALE_LIMIT: Duration = Duration::from_secs(3);
 
 /// A frame that the program has looked at. One arm for each message that the program
 /// shows; later tasks add arms.
@@ -20,6 +26,16 @@ pub(crate) enum Decoded {
     AckNak(AckNak),
     /// UBX-MON-VER.
     MonVer(MonVer),
+    /// UBX-NAV-PVT. Boxed: it is much larger than the other arms.
+    NavPvt(Box<NavPvt>),
+    /// UBX-NAV-HPPOSLLH.
+    NavHpPosLlh(NavHpPosLlh),
+    /// UBX-NAV-DOP.
+    NavDop(NavDop),
+    /// UBX-NAV-SAT.
+    NavSat(NavSat),
+    /// UBX-NAV-SIG.
+    NavSig(NavSig),
     /// Any other frame, and a frame of a known kind whose payload does not decode.
     Other {
         /// Class of the frame.
@@ -42,6 +58,21 @@ impl Decoded {
         if let Some(Ok(ver)) = frame.decode::<MonVer>() {
             return Decoded::MonVer(ver);
         }
+        if let Some(Ok(pvt)) = frame.decode::<NavPvt>() {
+            return Decoded::NavPvt(Box::new(pvt));
+        }
+        if let Some(Ok(hp)) = frame.decode::<NavHpPosLlh>() {
+            return Decoded::NavHpPosLlh(hp);
+        }
+        if let Some(Ok(dop)) = frame.decode::<NavDop>() {
+            return Decoded::NavDop(dop);
+        }
+        if let Some(Ok(sat)) = frame.decode::<NavSat>() {
+            return Decoded::NavSat(sat);
+        }
+        if let Some(Ok(sig)) = frame.decode::<NavSig>() {
+            return Decoded::NavSig(sig);
+        }
         Decoded::Other {
             class: frame.class(),
             id: frame.id(),
@@ -54,8 +85,67 @@ impl Decoded {
             Decoded::AckAck(_) => (AckAck::CLASS, AckAck::ID),
             Decoded::AckNak(_) => (AckNak::CLASS, AckNak::ID),
             Decoded::MonVer(_) => (MonVer::CLASS, MonVer::ID),
+            Decoded::NavPvt(_) => (NavPvt::CLASS, NavPvt::ID),
+            Decoded::NavHpPosLlh(_) => (NavHpPosLlh::CLASS, NavHpPosLlh::ID),
+            Decoded::NavDop(_) => (NavDop::CLASS, NavDop::ID),
+            Decoded::NavSat(_) => (NavSat::CLASS, NavSat::ID),
+            Decoded::NavSig(_) => (NavSig::CLASS, NavSig::ID),
             Decoded::Other { class, id } => (*class, *id),
         }
+    }
+}
+
+/// A value of the live data and the time when its message arrived.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Latest<T> {
+    /// The decoded message.
+    pub(crate) value: T,
+    /// When the message arrived.
+    pub(crate) at: Instant,
+}
+
+impl<T> Latest<T> {
+    /// True when the message is older than [`STALE_LIMIT`] at `now`.
+    pub(crate) fn is_stale(&self, now: Instant) -> bool {
+        is_stale(self.at, now, STALE_LIMIT)
+    }
+}
+
+/// True when a message that arrived at `at` is older than `limit` at `now`. A message
+/// that is exactly `limit` old is not stale yet.
+pub(crate) fn is_stale(at: Instant, now: Instant, limit: Duration) -> bool {
+    now.saturating_duration_since(at) > limit
+}
+
+/// The newest message of each kind that the panels show. A new message replaces the
+/// old one, so it also clears the grey mark of the old one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct LiveData {
+    /// The last UBX-NAV-PVT.
+    pub(crate) pvt: Option<Latest<NavPvt>>,
+    /// The last UBX-NAV-HPPOSLLH.
+    pub(crate) hp_pos: Option<Latest<NavHpPosLlh>>,
+    /// The last UBX-NAV-DOP.
+    pub(crate) dop: Option<Latest<NavDop>>,
+    /// The last UBX-NAV-SAT.
+    pub(crate) sat: Option<Latest<NavSat>>,
+    /// The last UBX-NAV-SIG.
+    pub(crate) sig: Option<Latest<NavSig>>,
+}
+
+impl LiveData {
+    /// Keeps `decoded` when it is one of the five messages and returns `None`; gives
+    /// any other message back.
+    pub(crate) fn take(&mut self, decoded: Decoded, at: Instant) -> Option<Decoded> {
+        match decoded {
+            Decoded::NavPvt(value) => self.pvt = Some(Latest { value: *value, at }),
+            Decoded::NavHpPosLlh(value) => self.hp_pos = Some(Latest { value, at }),
+            Decoded::NavDop(value) => self.dop = Some(Latest { value, at }),
+            Decoded::NavSat(value) => self.sat = Some(Latest { value, at }),
+            Decoded::NavSig(value) => self.sig = Some(Latest { value, at }),
+            other => return Some(other),
+        }
+        None
     }
 }
 
@@ -251,6 +341,92 @@ mod tests {
             }
         );
         assert_eq!(Decoded::from_frame(&frame).class_id(), (0x01, 0x07));
+    }
+
+    // Sizes: UBX-22008968 R01 3.15.13 (NAV-PVT 92), 3.15.7 (NAV-HPPOSLLH 36), 3.15.3
+    // (NAV-DOP 18), 3.15.16 (NAV-SAT 8, version 1 at offset 4) and 3.15.18 (NAV-SIG 8,
+    // version 0 at offset 4). Class 0x01 for all; ids 0x07, 0x14, 0x04, 0x35, 0x43.
+    #[test]
+    fn nav_frames_decode_to_their_arms() {
+        let pvt = frame_with_payload(0x01, 0x07, &[0u8; 92]);
+        assert!(matches!(Decoded::from_frame(&pvt), Decoded::NavPvt(_)));
+        let hp = frame_with_payload(0x01, 0x14, &[0u8; 36]);
+        assert!(matches!(Decoded::from_frame(&hp), Decoded::NavHpPosLlh(_)));
+        let dop = frame_with_payload(0x01, 0x04, &[0u8; 18]);
+        assert!(matches!(Decoded::from_frame(&dop), Decoded::NavDop(_)));
+        let sat = frame_with_payload(0x01, 0x35, &[0, 0, 0, 0, 1, 0, 0, 0]);
+        assert!(matches!(Decoded::from_frame(&sat), Decoded::NavSat(_)));
+        let sig = frame_with_payload(0x01, 0x43, &[0u8; 8]);
+        assert!(matches!(Decoded::from_frame(&sig), Decoded::NavSig(_)));
+        for (frame, expected) in [
+            (&pvt, (0x01, 0x07)),
+            (&hp, (0x01, 0x14)),
+            (&dop, (0x01, 0x04)),
+            (&sat, (0x01, 0x35)),
+            (&sig, (0x01, 0x43)),
+        ] {
+            assert_eq!(Decoded::from_frame(frame).class_id(), expected);
+        }
+    }
+
+    // A NAV-PVT with a wrong size is counted as a message of its kind, nothing more.
+    #[test]
+    fn nav_frame_with_a_bad_size_is_other() {
+        let pvt = frame_with_payload(0x01, 0x07, &[0u8; 91]);
+        assert_eq!(
+            Decoded::from_frame(&pvt),
+            Decoded::Other {
+                class: 0x01,
+                id: 0x07
+            }
+        );
+    }
+
+    // The limit is 3 s. A value that is exactly 3 s old is not stale; 1 ms more is.
+    #[test]
+    fn stale_limit_is_exclusive() {
+        let base = Instant::now();
+        let limit = Duration::from_secs(3);
+        assert!(!is_stale(base, base, limit));
+        assert!(!is_stale(base, base + limit, limit));
+        assert!(is_stale(
+            base,
+            base + limit + Duration::from_millis(1),
+            limit
+        ));
+        // A clock that went back gives no stale value.
+        assert!(!is_stale(base + limit, base, limit));
+    }
+
+    // A value older than the limit is marked; a new message of its kind clears the
+    // mark; a message of another kind does not.
+    #[test]
+    fn a_new_message_clears_the_stale_mark() {
+        let base = Instant::now();
+        let at = |s: u64| base + Duration::from_secs(s);
+        let dop = frame_with_payload(0x01, 0x04, &[0u8; 18]);
+        let sat = frame_with_payload(0x01, 0x35, &[0, 0, 0, 0, 1, 0, 0, 0]);
+        let mut live = LiveData::default();
+        assert!(live.take(Decoded::from_frame(&dop), at(0)).is_none());
+        assert!(!live.dop.as_ref().unwrap().is_stale(at(3)));
+        assert!(live.dop.as_ref().unwrap().is_stale(at(4)));
+        assert!(live.take(Decoded::from_frame(&sat), at(4)).is_none());
+        assert!(live.dop.as_ref().unwrap().is_stale(at(4)));
+        assert!(!live.sat.as_ref().unwrap().is_stale(at(4)));
+        assert!(live.take(Decoded::from_frame(&dop), at(4)).is_none());
+        assert!(!live.dop.as_ref().unwrap().is_stale(at(4)));
+        assert!(live.dop.as_ref().unwrap().is_stale(at(8)));
+    }
+
+    #[test]
+    fn take_gives_other_messages_back() {
+        let mut live = LiveData::default();
+        let other = Decoded::Other {
+            class: 0x0a,
+            id: 0x09,
+        };
+        assert_eq!(live.take(other.clone(), Instant::now()), Some(other));
+        assert_eq!(live, LiveData::default());
     }
 
     // Hand calculation. Times are seconds after a base instant. Messages arrive at

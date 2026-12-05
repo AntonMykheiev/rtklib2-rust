@@ -2,8 +2,8 @@
 //!
 //! The logic has no thread and no port, so tests drive it:
 //!
-//! - [`SessionCore`] turns bytes into decoded messages and makes the bytes of the
-//!   version poll;
+//! - [`SessionCore`] turns bytes into decoded messages, keeps the send queue of UBX
+//!   frames and the [`AckWaiter`] that matches each CFG frame with its answer;
 //! - [`FastEmptyReads`] finds a port that gives no data and does not wait;
 //! - [`Session`] runs the loop over any [`ByteLink`] and sends [`Event`]s;
 //! - [`SessionHandle`] owns the thread and the channels of the program.
@@ -11,12 +11,23 @@
 //! Read contract of the port (`SerialPort::read`): `Ok(0)` only means "no data yet";
 //! any `Err` means the port is gone, so the session stops at the first `Err`. A failed
 //! write is not sent again.
+//!
+//! Every UBX frame that the session writes goes through the queue of [`SessionCore`]
+//! (RR-23, planner comment 19116): the next frame goes out only when the waiter is
+//! ready, so a CFG frame blocks the frames behind it until its UBX-ACK-ACK, its
+//! UBX-ACK-NAK or the timeout. The raw bytes of [`Command::Send`] do not use the queue.
+//! On disconnect the queue and the waiter are dropped with the session; a new
+//! connection starts with an empty queue.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use rtklib2_formats::ubx::cfg::{
+    self, AckOutcome, AckWaiter, DEFAULT_ACK_TIMEOUT, KeyInfo, Layers, keys,
+};
 use rtklib2_formats::ubx::mon::MonVer;
 use rtklib2_formats::ubx::{Frame, FrameReader, Message, ReaderStats};
 use rtklib2_stream::Error;
@@ -42,6 +53,58 @@ const NO_DATA_TEXT: &str =
 
 /// Name of the I/O thread.
 const THREAD_NAME: &str = "rtklib2-io";
+
+/// The value of a `CFG-MSGOUT` item that turns a message on: it is sent once for every
+/// navigation solution (UBX-22008968 R01, 6.9.11: "output rate of the message", 1
+/// means every epoch).
+const MSGOUT_ON: f64 = 1.0;
+
+/// The `CFG-MSGOUT-*_USB` items that the panels need: NAV-PVT, NAV-HPPOSLLH, NAV-DOP,
+/// NAV-SAT and NAV-SIG (decision 3 of RR-23).
+const GUI_MESSAGE_ITEMS: [KeyInfo; 5] = [
+    keys::MSGOUT_UBX_NAV_PVT_USB,
+    keys::MSGOUT_UBX_NAV_HPPOSLLH_USB,
+    keys::MSGOUT_UBX_NAV_DOP_USB,
+    keys::MSGOUT_UBX_NAV_SAT_USB,
+    keys::MSGOUT_UBX_NAV_SIG_USB,
+];
+
+/// The `CFG-MSGOUT-*_USB` items of the raw measurements: RXM-RAWX and RXM-SFRBX
+/// (decision 3 of RR-23).
+const RAW_MESSAGE_ITEMS: [KeyInfo; 2] = [
+    keys::MSGOUT_UBX_RXM_RAWX_USB,
+    keys::MSGOUT_UBX_RXM_SFRBX_USB,
+];
+
+/// One UBX-CFG-VALSET to the RAM layer only, that sets every item to [`MSGOUT_ON`].
+/// The program never writes BBR or Flash on its own.
+fn msgout_frame(items: &[KeyInfo]) -> Result<Frame, rtklib2_formats::Error> {
+    let mut values = Vec::with_capacity(items.len());
+    for item in items {
+        values.push((item.id, item.raw_from_number(MSGOUT_ON)?));
+    }
+    let ram_only = Layers {
+        ram: true,
+        bbr: false,
+        flash: false,
+    };
+    cfg::valset(ram_only, &values)
+}
+
+/// The VALSET that turns on the messages of the panels, in RAM.
+pub(crate) fn gui_messages_frame() -> Result<Frame, rtklib2_formats::Error> {
+    msgout_frame(&GUI_MESSAGE_ITEMS)
+}
+
+/// The VALSET that turns on RXM-RAWX and RXM-SFRBX, in RAM.
+pub(crate) fn raw_measurements_frame() -> Result<Frame, rtklib2_formats::Error> {
+    msgout_frame(&RAW_MESSAGE_ITEMS)
+}
+
+/// The poll of UBX-MON-VER (`B5 62 0A 04 00 00 0E 34`, 3.14.15).
+pub(crate) fn mon_ver_poll() -> Frame {
+    Frame::poll(MonVer::CLASS, MonVer::ID)
+}
 
 /// Counts the fast empty reads in a row.
 ///
@@ -90,15 +153,30 @@ pub(crate) struct StreamStats {
     pub(crate) recorded_bytes: u64,
 }
 
+/// The outcome of one CFG frame, with the class and id of the frame that waited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AckReport {
+    /// Class of the frame that waited.
+    pub(crate) class: u8,
+    /// Id of the frame that waited.
+    pub(crate) id: u8,
+    /// How the wait ended.
+    pub(crate) outcome: AckOutcome,
+}
+
 /// What the I/O thread tells the user interface.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Event {
-    /// The port is open and the version poll is sent.
+    /// The port is open and the version poll is queued.
     Opened,
     /// A frame came in, at the given time.
     Message(Decoded, Instant),
     /// New counters.
     Stats(StreamStats),
+    /// The answer to a CFG frame: UBX-ACK-ACK, UBX-ACK-NAK or the timeout.
+    Ack(AckReport),
+    /// A queued frame could not be sent; it stays first in the queue.
+    SendFailed(String),
     /// The recording to this file started.
     RecordingStarted(PathBuf),
     /// The recording stopped; the file holds this many bytes.
@@ -117,10 +195,12 @@ pub(crate) enum Event {
 /// What the user interface tells the I/O thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Command {
-    /// Write these bytes to the port. The program sends no such command yet; the
-    /// task RR-23 adds the sender.
-    #[allow(dead_code, reason = "RR-23 adds the code that sends this command")]
+    /// Write these raw bytes to the port at once. They do not use the send queue or
+    /// the waiter; this is for the RTCM 3 forward (task P4.5).
+    #[allow(dead_code, reason = "task P4.5 adds the code that sends this command")]
     Send(Vec<u8>),
+    /// Put this UBX frame at the end of the send queue.
+    SendUbx(Frame),
     /// Record every byte that is read to this file.
     StartRecording(PathBuf),
     /// Stop the recording and flush the file.
@@ -147,38 +227,104 @@ impl ByteLink for SerialPort {
     }
 }
 
+/// What one chunk of bytes gave.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Received {
+    /// The frames that are complete now, decoded.
+    pub(crate) decoded: Vec<Decoded>,
+    /// The CFG frames that were answered by these bytes.
+    pub(crate) reports: Vec<AckReport>,
+}
+
 /// The part of the session that needs no port and no thread.
 pub(crate) struct SessionCore {
     reader: FrameReader,
     bytes_read: u64,
     fast_empty: FastEmptyReads,
+    waiter: AckWaiter,
+    queue: VecDeque<Frame>,
+    /// Class and id of the frame that the waiter waits for.
+    waiting: Option<(u8, u8)>,
 }
 
 impl SessionCore {
-    /// A new core with no data.
+    /// A new core with no data and an empty queue.
     pub(crate) fn new() -> SessionCore {
         SessionCore {
             reader: FrameReader::new(),
             bytes_read: 0,
             fast_empty: FastEmptyReads::default(),
+            waiter: AckWaiter::new(DEFAULT_ACK_TIMEOUT),
+            queue: VecDeque::new(),
+            waiting: None,
         }
     }
 
-    /// The bytes to write when the port is open: the poll of UBX-MON-VER
-    /// (`B5 62 0A 04 00 00 0E 34`, 3.14.15).
-    pub(crate) fn connect_bytes(&self) -> Vec<u8> {
-        Frame::poll(MonVer::CLASS, MonVer::ID).to_bytes()
+    /// Puts a frame at the end of the send queue.
+    pub(crate) fn queue_frame(&mut self, frame: Frame) {
+        self.queue.push_back(frame);
     }
 
-    /// Takes bytes from the port and returns the frames that are complete now, decoded.
-    pub(crate) fn push_bytes(&mut self, bytes: &[u8]) -> Vec<Decoded> {
+    /// The number of frames in the queue.
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// The report of an outcome of the waiter: the frame that waited ends its wait.
+    fn report(&mut self, outcome: AckOutcome) -> Option<AckReport> {
+        let (class, id) = self.waiting.take()?;
+        Some(AckReport { class, id, outcome })
+    }
+
+    /// Takes bytes from the port that arrived at `now` (time since the connect) and
+    /// returns the frames that are complete now. Each frame goes to the waiter first
+    /// and then to the decoder (planner comment 19116, step (a)).
+    pub(crate) fn push_bytes(&mut self, bytes: &[u8], now: Duration) -> Received {
         self.bytes_read += bytes.len() as u64;
         self.reader.push(bytes);
-        let mut decoded = Vec::new();
+        let mut received = Received {
+            decoded: Vec::new(),
+            reports: Vec::new(),
+        };
         while let Some(frame) = self.reader.next_frame() {
-            decoded.push(Decoded::from_frame(&frame));
+            if let Some(outcome) = self.waiter.on_frame(&frame, now)
+                && let Some(report) = self.report(outcome)
+            {
+                received.reports.push(report);
+            }
+            received.decoded.push(Decoded::from_frame(&frame));
         }
-        decoded
+        received
+    }
+
+    /// Step (b): ends the wait when the timeout has come.
+    pub(crate) fn poll(&mut self, now: Duration) -> Option<AckReport> {
+        let outcome = self.waiter.poll(now)?;
+        self.report(outcome)
+    }
+
+    /// Step (c): gives the first frame of the queue when the waiter is ready, and tells
+    /// the waiter that it is sent. The caller writes the frame. Returns `Ok(None)` when
+    /// the queue is empty or the waiter is not ready. When the waiter refuses the
+    /// frame, it stays first in the queue; this cannot happen after `ready` was true.
+    pub(crate) fn next_to_send(
+        &mut self,
+        now: Duration,
+    ) -> Result<Option<Frame>, rtklib2_formats::Error> {
+        if !self.waiter.ready(now) {
+            return Ok(None);
+        }
+        let Some(frame) = self.queue.front() else {
+            return Ok(None);
+        };
+        self.waiter.sent(frame, now)?;
+        // `ready` was true before `sent`, so it is false now only when the frame waits.
+        let (class, id) = (frame.class(), frame.id());
+        if !self.waiter.ready(now) {
+            self.waiting = Some((class, id));
+        }
+        Ok(self.queue.pop_front())
     }
 
     /// Notes the result of one read; returns the reason to disconnect, if any.
@@ -221,8 +367,9 @@ impl EventSink {
         self.dropped
     }
 
-    /// Sends an event; when the channel is full, drops it and counts it. A gone user
-    /// interface is noticed by the reliable events.
+    /// Sends an event; when the channel is full, drops it and counts it. It does not
+    /// tell whether the user interface is gone: the loop ends when the command channel
+    /// closes, and only `Session::start` checks the result of `send_reliable`.
     pub(crate) fn send_lossy(&mut self, event: Event) {
         if let Err(TrySendError::Full(_)) = self.sender.try_send(event) {
             self.dropped += 1;
@@ -264,15 +411,21 @@ pub(crate) struct Session<L: ByteLink> {
     recorder: Option<Recorder>,
     commands: Receiver<Command>,
     read_timeout: Duration,
+    /// The time of the connect: the clock of the waiter counts from here.
+    started: Instant,
+    /// Frames that go out first, before the version poll.
+    startup: Vec<Frame>,
 }
 
 impl<L: ByteLink> Session<L> {
     /// A session over `link`; `read_timeout` is the read timeout of the open port.
+    /// `startup` frames are queued before the version poll.
     pub(crate) fn new(
         link: L,
         sink: EventSink,
         commands: Receiver<Command>,
         read_timeout: Duration,
+        startup: Vec<Frame>,
     ) -> Session<L> {
         Session {
             link,
@@ -281,13 +434,25 @@ impl<L: ByteLink> Session<L> {
             recorder: None,
             commands,
             read_timeout,
+            started: Instant::now(),
+            startup,
         }
     }
 
-    /// Writes the version poll and tells the user interface that the port is open.
+    /// Queues the startup frames and the version poll, sends what the queue lets out
+    /// and tells the user interface that the port is open.
     pub(crate) fn start(&mut self) -> Flow {
-        if let Err(error) = self.link.write_all(&self.core.connect_bytes()) {
-            return Flow::Stop(format!("Disconnected: the version poll failed: {error}"));
+        let started = self.started;
+        self.start_with(&|| started.elapsed())
+    }
+
+    fn start_with(&mut self, clock: &dyn Fn() -> Duration) -> Flow {
+        for frame in std::mem::take(&mut self.startup) {
+            self.core.queue_frame(frame);
+        }
+        self.core.queue_frame(mon_ver_poll());
+        if let Flow::Stop(reason) = self.send_queued(clock()) {
+            return Flow::Stop(reason);
         }
         if !self.sink.send_reliable(Event::Opened) {
             return Flow::Stop("Disconnected: the program closed the connection".to_owned());
@@ -295,8 +460,32 @@ impl<L: ByteLink> Session<L> {
         Flow::Continue
     }
 
-    /// Handles the waiting commands, then one read.
+    /// Step (c): writes the frames that the queue lets out.
+    fn send_queued(&mut self, now: Duration) -> Flow {
+        loop {
+            match self.core.next_to_send(now) {
+                Ok(Some(frame)) => {
+                    if let Err(error) = self.link.write_all(&frame.to_bytes()) {
+                        return Flow::Stop(format!("Disconnected: the write failed: {error}"));
+                    }
+                }
+                Ok(None) => return Flow::Continue,
+                Err(error) => {
+                    self.sink
+                        .send_reliable(Event::SendFailed(error.to_string()));
+                    return Flow::Continue;
+                }
+            }
+        }
+    }
+
+    /// Handles the waiting commands, then one read, then the steps (a), (b) and (c).
     pub(crate) fn step(&mut self) -> Flow {
+        let started = self.started;
+        self.step_with(&|| started.elapsed())
+    }
+
+    fn step_with(&mut self, clock: &dyn Fn() -> Duration) -> Flow {
         loop {
             match self.commands.try_recv() {
                 Ok(command) => {
@@ -318,8 +507,15 @@ impl<L: ByteLink> Session<L> {
         let elapsed = started.elapsed();
         match result {
             Ok(count) => {
+                let now = clock();
                 if count > 0 {
-                    self.handle_data(&buffer[..count]);
+                    self.handle_data(&buffer[..count], now);
+                }
+                if let Some(report) = self.core.poll(now) {
+                    self.sink.send_reliable(Event::Ack(report));
+                }
+                if let Flow::Stop(reason) = self.send_queued(now) {
+                    return Flow::Stop(reason);
                 }
                 match self.core.note_read(count, elapsed, self.read_timeout) {
                     Some(reason) => Flow::Stop(reason.to_owned()),
@@ -358,6 +554,7 @@ impl<L: ByteLink> Session<L> {
                     return Flow::Stop(format!("Disconnected: the write failed: {error}"));
                 }
             }
+            Command::SendUbx(frame) => self.core.queue_frame(frame),
             Command::StartRecording(path) => {
                 self.stop_recording();
                 match Recorder::create(&path) {
@@ -394,8 +591,9 @@ impl<L: ByteLink> Session<L> {
         };
     }
 
-    /// Records the bytes, decodes the frames and sends the events.
-    fn handle_data(&mut self, bytes: &[u8]) {
+    /// Records the bytes, decodes the frames and sends the events. `now` is the time
+    /// since the connect.
+    fn handle_data(&mut self, bytes: &[u8], now: Duration) {
         // The recording comes first and never depends on the event channel.
         if let Some(recorder) = self.recorder.as_mut()
             && let Err(error) = recorder.write(bytes)
@@ -406,9 +604,14 @@ impl<L: ByteLink> Session<L> {
                 "Cannot write {path}: {error}"
             )));
         }
-        let now = Instant::now();
-        for decoded in self.core.push_bytes(bytes) {
-            self.sink.send_lossy(Event::Message(decoded, now));
+        let arrived = Instant::now();
+        let received = self.core.push_bytes(bytes, now);
+        for decoded in received.decoded {
+            self.sink.send_lossy(Event::Message(decoded, arrived));
+        }
+        // The outcome of a CFG frame must arrive, and after the message that gave it.
+        for report in received.reports {
+            self.sink.send_reliable(Event::Ack(report));
         }
         let (bytes_read, reader) = self.core.counters();
         let stats = StreamStats {
@@ -430,10 +633,12 @@ pub(crate) struct SessionHandle {
 
 impl SessionHandle {
     /// Starts the I/O thread. The thread opens the port at `path`, so the caller does
-    /// not wait for the port. `repaint` wakes the user interface.
+    /// not wait for the port. `startup` frames go out before the version poll.
+    /// `repaint` wakes the user interface.
     pub(crate) fn spawn(
         path: String,
         baud_rate: u32,
+        startup: Vec<Frame>,
         repaint: Box<dyn Fn() + Send>,
     ) -> std::io::Result<SessionHandle> {
         let (command_sender, command_receiver) = mpsc::channel();
@@ -442,7 +647,7 @@ impl SessionHandle {
             .name(THREAD_NAME.to_owned())
             .spawn(move || {
                 let sink = EventSink::new(event_sender, repaint);
-                io_thread(&path, baud_rate, sink, command_receiver);
+                io_thread(&path, baud_rate, startup, sink, command_receiver);
             })?;
         Ok(SessionHandle {
             commands: command_sender,
@@ -475,12 +680,18 @@ impl Drop for SessionHandle {
 }
 
 /// The body of the I/O thread.
-fn io_thread(path: &str, baud_rate: u32, mut sink: EventSink, commands: Receiver<Command>) {
+fn io_thread(
+    path: &str,
+    baud_rate: u32,
+    startup: Vec<Frame>,
+    mut sink: EventSink,
+    commands: Receiver<Command>,
+) {
     let mut settings = SerialSettings::default();
     settings.baud_rate = baud_rate;
     let read_timeout = settings.read_timeout;
     match SerialPort::open(path, &settings) {
-        Ok(port) => Session::new(port, sink, commands, read_timeout).run(),
+        Ok(port) => Session::new(port, sink, commands, read_timeout, startup).run(),
         Err(error) => {
             sink.send_reliable(Event::Disconnected(format!("Cannot open {path}: {error}")));
         }
@@ -489,6 +700,7 @@ fn io_thread(path: &str, baud_rate: u32, mut sink: EventSink, commands: Receiver
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::VecDeque;
     use std::io::ErrorKind;
     use std::sync::{Arc, Mutex};
@@ -555,11 +767,19 @@ mod tests {
         link: FakeLink,
         capacity: usize,
     ) -> (Session<FakeLink>, Receiver<Event>, Sender<Command>) {
+        make_session_with(link, capacity, Vec::new())
+    }
+
+    fn make_session_with(
+        link: FakeLink,
+        capacity: usize,
+        startup: Vec<Frame>,
+    ) -> (Session<FakeLink>, Receiver<Event>, Sender<Command>) {
         let (event_sender, event_receiver) = mpsc::sync_channel(capacity);
         let (command_sender, command_receiver) = mpsc::channel();
         let sink = EventSink::new(event_sender, Box::new(|| {}));
         (
-            Session::new(link, sink, command_receiver, LONG_TIMEOUT),
+            Session::new(link, sink, command_receiver, LONG_TIMEOUT, startup),
             event_receiver,
             command_sender,
         )
@@ -597,7 +817,7 @@ mod tests {
             let mut core = SessionCore::new();
             let mut decoded = Vec::new();
             for piece in bytes.chunks(piece_len) {
-                decoded.extend(core.push_bytes(piece));
+                decoded.extend(core.push_bytes(piece, Duration::ZERO).decoded);
             }
             assert_eq!(decoded, expected, "piece length {piece_len}");
             let (bytes_read, reader) = core.counters();
@@ -624,7 +844,7 @@ mod tests {
         stream.extend_from_slice(nmea_b);
         stream.extend_from_slice(&bytes[ack_len..]);
         let mut core = SessionCore::new();
-        let decoded = core.push_bytes(&stream);
+        let decoded = core.push_bytes(&stream, Duration::ZERO).decoded;
         assert_eq!(decoded, expected);
         let (_, reader) = core.counters();
         assert_eq!(reader.skipped_bytes, (nmea_a.len() + nmea_b.len()) as u64);
@@ -634,9 +854,8 @@ mod tests {
     // answered on 2026-12-05.
     #[test]
     fn connect_bytes_are_the_mon_ver_poll() {
-        let core = SessionCore::new();
         assert_eq!(
-            core.connect_bytes(),
+            mon_ver_poll().to_bytes(),
             [0xb5, 0x62, 0x0a, 0x04, 0x00, 0x00, 0x0e, 0x34]
         );
     }
@@ -891,13 +1110,233 @@ mod tests {
             event_sender,
             Box::new(move || repaint_log.lock().unwrap().push("repaint")),
         );
-        let session = Session::new(link, sink, command_receiver, LONG_TIMEOUT);
+        let session = Session::new(link, sink, command_receiver, LONG_TIMEOUT, Vec::new());
         session.finish("gone".to_owned());
         assert_eq!(*log.lock().unwrap(), ["link dropped", "repaint"]);
         assert_eq!(
             events.try_recv().unwrap(),
             Event::Disconnected("gone".to_owned())
         );
+    }
+
+    /// The bytes of an UBX-ACK-ACK (`ack`) or UBX-ACK-NAK of the message `class`, `id`
+    /// (UBX-22008968 R01, 3.9: ACK-NAK is 0x05 0x00, ACK-ACK is 0x05 0x01).
+    fn ack_bytes(ack: bool, class: u8, id: u8) -> Vec<u8> {
+        let ack_id = if ack { 0x01 } else { 0x00 };
+        Frame::new(0x05, ack_id, vec![class, id])
+            .unwrap()
+            .to_bytes()
+    }
+
+    /// Class and id of UBX-CFG-VALSET (3.10.26).
+    const VALSET: (u8, u8) = (0x06, 0x8a);
+
+    /// All the events that are waiting, in order.
+    fn drain(events: &Receiver<Event>) -> Vec<Event> {
+        std::iter::from_fn(|| events.try_recv().ok()).collect()
+    }
+
+    // Key IDs and names: UBX-22008968 R01, 6.9.11 (pages 250 and later). The value
+    // of each item is 1 (U1). The payload of VALSET (3.10.26.1) is: version 0, layers
+    // 0x01 (RAM), two reserved bytes, then each key (U4, little endian) and its value.
+    fn expected_valset(keys: &[u32]) -> Vec<u8> {
+        let mut payload = vec![0x00, 0x01, 0x00, 0x00];
+        for key in keys {
+            payload.extend_from_slice(&key.to_le_bytes());
+            payload.push(1);
+        }
+        payload
+    }
+
+    #[test]
+    fn the_two_valset_frames_are_the_library_valset_of_the_listed_keys_in_ram() {
+        // CFG-MSGOUT-UBX_NAV_PVT_USB, _NAV_HPPOSLLH_USB, _NAV_DOP_USB, _NAV_SAT_USB,
+        // _NAV_SIG_USB.
+        let gui = [
+            0x2091_0009,
+            0x2091_0036,
+            0x2091_003b,
+            0x2091_0018,
+            0x2091_0348,
+        ];
+        // CFG-MSGOUT-UBX_RXM_RAWX_USB and _RXM_SFRBX_USB.
+        let raw = [0x2091_02a7, 0x2091_0234];
+        let ram = cfg::Layers {
+            ram: true,
+            bbr: false,
+            flash: false,
+        };
+        for (frame, keys) in [
+            (gui_messages_frame().unwrap(), &gui[..]),
+            (raw_measurements_frame().unwrap(), &raw[..]),
+        ] {
+            let items: Vec<_> = keys
+                .iter()
+                .map(|&key| {
+                    let value = cfg::RawValue::new(cfg::ValueSize::One, 1).unwrap();
+                    (cfg::KeyId::new(key), value)
+                })
+                .collect();
+            assert_eq!(frame, cfg::valset(ram, &items).unwrap());
+            assert_eq!((frame.class(), frame.id()), VALSET);
+            assert_eq!(frame.payload(), expected_valset(keys));
+        }
+    }
+
+    // Planner comment 19116, test 1 and 2: the VALSET goes out first; the poll that was
+    // queued after it goes out only after the ACK-ACK, in the turn of the ACK; the
+    // event has the class and id of the VALSET.
+    #[test]
+    fn the_valset_goes_out_first_and_the_poll_after_the_ack() {
+        let (link, written) = FakeLink::new(vec![
+            Ok(Vec::new()),
+            Ok(ack_bytes(true, VALSET.0, VALSET.1)),
+        ]);
+        let (mut session, events, _commands) =
+            make_session_with(link, 64, vec![gui_messages_frame().unwrap()]);
+        let valset = gui_messages_frame().unwrap().to_bytes();
+        let poll = mon_ver_poll().to_bytes();
+        let now = Cell::new(Duration::ZERO);
+        assert_eq!(session.start_with(&|| now.get()), Flow::Continue);
+        assert_eq!(*written.lock().unwrap(), valset);
+        now.set(Duration::from_millis(500));
+        assert_eq!(session.step_with(&|| now.get()), Flow::Continue);
+        assert_eq!(
+            *written.lock().unwrap(),
+            valset,
+            "the poll waits for the ACK"
+        );
+        now.set(Duration::from_millis(900));
+        assert_eq!(session.step_with(&|| now.get()), Flow::Continue);
+        let mut both = valset;
+        both.extend_from_slice(&poll);
+        assert_eq!(*written.lock().unwrap(), both);
+        let events = drain(&events);
+        assert_eq!(events[0], Event::Opened);
+        assert!(events.contains(&Event::Ack(AckReport {
+            class: VALSET.0,
+            id: VALSET.1,
+            outcome: AckOutcome::Acked,
+        })));
+        assert_eq!(
+            events.iter().filter(|e| matches!(e, Event::Ack(_))).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_nak_gives_a_rejected_event_and_the_queue_goes_on() {
+        let (link, written) = FakeLink::new(vec![Ok(ack_bytes(false, VALSET.0, VALSET.1))]);
+        let (mut session, events, _commands) =
+            make_session_with(link, 64, vec![gui_messages_frame().unwrap()]);
+        let now = Cell::new(Duration::ZERO);
+        session.start_with(&|| now.get());
+        now.set(Duration::from_millis(100));
+        session.step_with(&|| now.get());
+        assert!(drain(&events).contains(&Event::Ack(AckReport {
+            class: VALSET.0,
+            id: VALSET.1,
+            outcome: AckOutcome::Rejected,
+        })));
+        let mut both = gui_messages_frame().unwrap().to_bytes();
+        both.extend_from_slice(&mon_ver_poll().to_bytes());
+        assert_eq!(*written.lock().unwrap(), both);
+    }
+
+    // With no answer, `NoAnswer` comes at the timeout (2 s), not before, and the next
+    // frame goes out in the same turn.
+    #[test]
+    fn no_answer_comes_at_the_timeout_and_the_next_frame_goes_out_in_that_turn() {
+        let (link, written) = FakeLink::new(vec![]);
+        let (mut session, events, _commands) =
+            make_session_with(link, 64, vec![gui_messages_frame().unwrap()]);
+        let valset = gui_messages_frame().unwrap().to_bytes();
+        let now = Cell::new(Duration::ZERO);
+        session.start_with(&|| now.get());
+        now.set(DEFAULT_ACK_TIMEOUT - Duration::from_millis(1));
+        session.step_with(&|| now.get());
+        assert_eq!(*written.lock().unwrap(), valset);
+        assert!(!drain(&events).iter().any(|e| matches!(e, Event::Ack(_))));
+        now.set(DEFAULT_ACK_TIMEOUT);
+        session.step_with(&|| now.get());
+        let mut both = valset;
+        both.extend_from_slice(&mon_ver_poll().to_bytes());
+        assert_eq!(*written.lock().unwrap(), both);
+        assert!(drain(&events).contains(&Event::Ack(AckReport {
+            class: VALSET.0,
+            id: VALSET.1,
+            outcome: AckOutcome::NoAnswer,
+        })));
+    }
+
+    // An ACK that is read in the turn of the deadline still counts: step (a) runs
+    // before step (b) (planner comment 19116, item 5).
+    #[test]
+    fn an_ack_in_the_turn_of_the_deadline_is_an_answer() {
+        let (link, _) = FakeLink::new(vec![Ok(ack_bytes(true, VALSET.0, VALSET.1))]);
+        let (mut session, events, _commands) =
+            make_session_with(link, 64, vec![gui_messages_frame().unwrap()]);
+        let now = Cell::new(Duration::ZERO);
+        session.start_with(&|| now.get());
+        now.set(DEFAULT_ACK_TIMEOUT);
+        session.step_with(&|| now.get());
+        let acks: Vec<_> = drain(&events)
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Ack(report) => Some(report.outcome),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(acks, [AckOutcome::Acked]);
+    }
+
+    // Frames of another class than CFG do not wait, so they go out one after the
+    // other in the order of the queue. The raw bytes of `Send` go out at once, also
+    // while a CFG frame waits, and are not queued.
+    #[test]
+    fn polls_go_out_in_order_and_raw_bytes_skip_the_queue() {
+        let (link, written) = FakeLink::new(vec![]);
+        let (mut session, _events, commands) = make_session(link, 64);
+        let ver = mon_ver_poll().to_bytes();
+        session.start_with(&|| Duration::ZERO);
+        assert_eq!(*written.lock().unwrap(), ver);
+        let rf = Frame::poll(0x0a, 0x38);
+        let other = Frame::poll(0x0a, 0x09);
+        commands.send(Command::SendUbx(rf.clone())).unwrap();
+        commands.send(Command::SendUbx(other.clone())).unwrap();
+        session.step_with(&|| Duration::ZERO);
+        let mut expected = ver;
+        expected.extend(rf.to_bytes());
+        expected.extend(other.to_bytes());
+        assert_eq!(*written.lock().unwrap(), expected);
+        // A CFG frame waits; a raw write goes out, a queued poll does not.
+        commands
+            .send(Command::SendUbx(gui_messages_frame().unwrap()))
+            .unwrap();
+        session.step_with(&|| Duration::ZERO);
+        expected.extend(gui_messages_frame().unwrap().to_bytes());
+        assert_eq!(*written.lock().unwrap(), expected);
+        commands.send(Command::SendUbx(rf.clone())).unwrap();
+        commands.send(Command::Send(vec![9, 8, 7])).unwrap();
+        session.step_with(&|| Duration::ZERO);
+        expected.extend([9, 8, 7]);
+        assert_eq!(*written.lock().unwrap(), expected);
+        assert_eq!(session.core.queued(), 1);
+    }
+
+    // The queue and the waiter belong to the session: a finished session sends no
+    // queued frame, and a new session starts with an empty queue.
+    #[test]
+    fn finish_does_not_send_the_queue() {
+        let (link, written) = FakeLink::new(vec![]);
+        let (mut session, _events, _commands) =
+            make_session_with(link, 64, vec![gui_messages_frame().unwrap()]);
+        session.start_with(&|| Duration::ZERO);
+        let before = written.lock().unwrap().len();
+        session.core.queue_frame(Frame::poll(0x0a, 0x38));
+        session.finish("gone".to_owned());
+        assert_eq!(written.lock().unwrap().len(), before);
+        assert_eq!(SessionCore::new().queued(), 0);
     }
 
     // A path that is not a device: the thread reports one `Disconnected` event that
@@ -907,9 +1346,13 @@ mod tests {
         let path = std::env::temp_dir()
             .join("rtklib2_gui_no_such_port_folder")
             .join("port");
-        let handle =
-            SessionHandle::spawn(path.to_string_lossy().into_owned(), 38_400, Box::new(|| {}))
-                .unwrap();
+        let handle = SessionHandle::spawn(
+            path.to_string_lossy().into_owned(),
+            38_400,
+            Vec::new(),
+            Box::new(|| {}),
+        )
+        .unwrap();
         let wait = Duration::from_secs(10);
         match handle.events.recv_timeout(wait) {
             Ok(Event::Disconnected(text)) => {
