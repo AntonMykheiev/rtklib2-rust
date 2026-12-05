@@ -1136,7 +1136,7 @@ mod tests {
             Time::from_bdt_week(0, f64::INFINITY),
             Err(Error::InvalidTime)
         );
-        // The limits themselves are accepted (rtkcmn.c:1736 tests `<-1E9||1E9<`).
+        // The limits themselves are accepted (rtkcmn.c:1736 tests `sec<-1E9||1E9<sec`).
         assert!(Time::from_bdt_week(0, 1e9).is_ok());
         assert!(Time::from_bdt_week(0, -1e9).is_ok());
         assert!(Time::from_bdt_week(i32::MAX, 0.0).is_ok());
@@ -1160,8 +1160,8 @@ mod tests {
     }
 
     /// Negative time of week with a fraction, as `gps_week_negative_tow_with_fraction`.
-    /// rtkcmn.c:1737-1738: `t.time += 86400*7*week + (int)sec; t.sec = sec - (int)sec;`
-    /// gives for week 1 and sec -0.25 the moment BDT origin + 604800 s - 0.25 s.
+    /// rtkcmn.c:1737 `t.time+=(time_t)86400*7*week+(int)sec;` and 1738 `t.sec=sec-(int)sec;`
+    /// give for week 1 and sec -0.25 the moment BDT origin + 604800 s - 0.25 s.
     #[test]
     fn bdt_week_negative_sow_with_fraction() {
         let origin = Time::from_bdt_week(0, 0.0).unwrap();
