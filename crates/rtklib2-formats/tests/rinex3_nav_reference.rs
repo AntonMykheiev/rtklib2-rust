@@ -1465,7 +1465,7 @@ fn file_types_and_the_system_letter() {
         assert_eq!(nav.ephemerides()[0].satellite, expected, "letter {letter}");
     }
     // A RINEX 2 `N` file with the system letter S (SBAS) has the PRN and records of 15
-    // values. The PRN is 20: C `satno(SYS_SBS,prn+100)` (`src/rinex.c:1435`) gives SBAS 120,
+    // values. The PRN is 20: C `satno(SYS_SBS,prn+100)` (`src/rinex.c:1436`) gives SBAS 120,
     // which is valid (`MINPRNSBS` is 120, `src/rtklib.h:244`), so C keeps the record in
     // `seph` (`src/rinex.c:1467-1471`) and this reader keeps none (D10). With the PRN 1 C
     // would drop it too (`satno` gives 0 and `decode_seph` returns 0, `src/rinex.c:1375`),
