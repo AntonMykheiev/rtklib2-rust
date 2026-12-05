@@ -12,6 +12,9 @@ pub mod consts;
 pub mod coord;
 pub mod geometry;
 
+pub mod obs;
+pub mod sat;
+pub mod signal;
 pub mod time;
 
 pub use error::Error;
