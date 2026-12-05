@@ -36,6 +36,12 @@ jobs:
             targets: aarch64-linux-android armv7-linux-androideabi
           - os: macos-latest
             targets: aarch64-apple-ios
+          # Why: the crate rtklib2-gui needs Rust 1.95 (eframe 0.38.0), and the
+          # 1.89 jobs check that the library crates still build on their minimum
+          # version. The value is empty on the stable jobs, so they check the GUI
+          # crate too. Cargo.toml of the GUI crate says rust-version 1.95.
+          - toolchain: "1.89"
+            exclude_gui: --exclude rtklib2-gui
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       # Why: the tests read stored files byte by byte. This step proves that every
@@ -58,8 +64,8 @@ jobs:
       # Rust version that this job really used.
       - run: rustc -vV
       - run: cargo fmt --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --workspace ${{ matrix.exclude_gui }} --all-targets -- -D warnings
+      - run: cargo test --workspace ${{ matrix.exclude_gui }}
       # Why --lib and not "cargo check": "cargo check" stops before code
       # generation, so it does not prove that the code compiles to machine code of
       # the target. "cargo build --lib" does, and it does not link, so it needs no
@@ -67,10 +73,13 @@ jobs:
       # "Builds for" does NOT prove that an app links with the library, that the
       # code runs on a device, or that the results are right there. Tests do not
       # run on Android or iOS.
+      # Why --exclude rtklib2-gui: it is a desktop program for Linux, macOS and
+      # Windows, not for Android or iOS. Cargo skips a crate with only a binary
+      # target under --lib, but the exclusion also holds if it gets a library.
       - name: Build for Android or iOS
         if: matrix.targets
         run: |
           for t in ${{ matrix.targets }}; do
             rustup target add "$t"
-            cargo build --workspace --lib --target "$t"
+            cargo build --workspace --exclude rtklib2-gui --lib --target "$t"
           done
