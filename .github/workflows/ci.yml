@@ -34,6 +34,9 @@ jobs:
           # or iOS". The targets are a list that the step reads word by word.
           - os: ubuntu-latest
             targets: aarch64-linux-android armv7-linux-androideabi
+            # Why: the build check of rtklib2-core without std. See the step
+            # "Build rtklib2-core for a bare-metal target".
+            nostd: thumbv7em-none-eabihf
           - os: macos-latest
             targets: aarch64-apple-ios
           # Why: the crate rtklib2-gui needs Rust 1.95 (eframe 0.38.0), and the
@@ -66,6 +69,15 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace ${{ matrix.exclude_gui }} --all-targets -- -D warnings
       - run: cargo test --workspace ${{ matrix.exclude_gui }}
+      # Why: the feature libm is the path without std for small boards. The
+      # default build tests the std math only. These two steps run the lints and
+      # the tests of the core on the libm path on every host. The results can
+      # differ from the std path in the last bits, so the tests must pass here too.
+      # Why -p rtklib2-core: a --workspace build unifies the features of the
+      # library crates with the ones of the GUI crate and could hide a feature
+      # that the core misses. This also needs no --exclude rtklib2-gui.
+      - run: cargo clippy -p rtklib2-core --all-targets --no-default-features --features libm -- -D warnings
+      - run: cargo test -p rtklib2-core --no-default-features --features libm
       # Why --lib and not "cargo check": "cargo check" stops before code
       # generation, so it does not prove that the code compiles to machine code of
       # the target. "cargo build --lib" does, and it does not link, so it needs no
@@ -80,6 +92,15 @@ jobs:
         if: matrix.targets
         run: |
           for t in ${{ matrix.targets }}; do
+            echo "target: $t"
             rustup target add "$t"
             cargo build --workspace --exclude rtklib2-gui --lib --target "$t"
           done
+      # Why: the crate rtklib2-core must build without std for 32-bit boards (for
+      # example Cortex-M4F and Cortex-M7). "Builds for" is all that this proves:
+      # nothing runs on the target. -p rtklib2-core keeps the GUI features out.
+      - name: Build rtklib2-core for a bare-metal target
+        if: matrix.nostd
+        run: |
+          rustup target add "${{ matrix.nostd }}"
+          cargo build -p rtklib2-core --lib --no-default-features --features libm --target "${{ matrix.nostd }}"
