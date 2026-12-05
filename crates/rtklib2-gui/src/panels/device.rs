@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use eframe::egui;
 use rtklib2_formats::ubx::Message;
+use rtklib2_formats::ubx::cfg::keys;
 use rtklib2_formats::ubx::mon::{
     AntennaPower, AntennaStatus, JammingState, MonRf, MonVer, RfBlock, RfBlockId,
 };
@@ -19,7 +20,13 @@ const CW_NONE: u8 = 0;
 /// `cwSuppression` when there is strong CW jamming (3.14.9.1).
 const CW_STRONG: u8 = 255;
 /// Said on the label of the jamming state: the monitor is off by default.
-const JAMMING_HOVER: &str = "The receiver gives 0 (unknown or monitor off) when its interference monitor is off (CFG-ITFM-ENABLE, default false).";
+/// The key name comes from the library (rule X3 of RR-13).
+pub(crate) fn jamming_hover() -> String {
+    format!(
+        "The receiver gives 0 (unknown or monitor off) when its interference monitor is off ({}, default false).",
+        keys::ITFM_ENABLE.name
+    )
+}
 /// Said while the version values come from a connection that has ended.
 const OLD_VERSION_TEXT: &str = "From the last connection";
 
@@ -185,7 +192,7 @@ pub(crate) fn show(
                 for (name, cells) in rf_rows(&rf.value) {
                     let label = ui.label(&name);
                     if name == JAMMING_LABEL {
-                        label.on_hover_text(JAMMING_HOVER);
+                        label.on_hover_text(jamming_hover());
                     }
                     for cell in cells {
                         value_label(ui, cell, stale);
@@ -211,6 +218,17 @@ mod tests {
     use super::*;
 
     // One assert for each code of the document (3.14.9.1).
+    // The hover names the key from the library (rule X3 of RR-13); the words are the old
+    // ones.
+    #[test]
+    fn the_jamming_hover_names_the_key_of_the_library() {
+        assert!(jamming_hover().contains(keys::ITFM_ENABLE.name));
+        assert_eq!(
+            jamming_hover(),
+            "The receiver gives 0 (unknown or monitor off) when its interference monitor is off (CFG-ITFM-ENABLE, default false)."
+        );
+    }
+
     #[test]
     fn band_texts() {
         assert_eq!(band_text(RfBlockId::L1), "L1 band");
