@@ -1,0 +1,329 @@
+//! The reader of the local record file (Q3, task RR-29).
+//!
+//! The file `testdata-local/reference/local-record.txt` holds the sizes, the SHA-256
+//! values and the counts of the local files. Its format and the script that writes it
+//! are in section 10 of `testdata/reference/commands.txt` ("Local record file").
+//!
+//! This module never prints anything and never puts the text of a line, a size, a hash
+//! or a count into an error text: an error names a rule id (P1 to P11) and a line
+//! number, so a failing local test cannot leak a value of the record. The types of
+//! this module derive no `Debug` for the same reason.
+
+// Each test crate uses a part of this module.
+#![allow(dead_code)]
+
+use std::path::Path;
+
+/// Path of the record file inside the local test data folder.
+pub const LOCAL_RECORD: &str = "reference/local-record.txt";
+
+/// Name of the local data set of the first recording.
+pub const ZEDF9P_20261205: &str = "zedf9p_20261205";
+
+/// Ids of the counts of the data set `zedf9p_20261205` and the number of values of each
+/// (RR-26 comment 19211, NB2; the ids are the ones of "Counts of this data set" in
+/// section 10 of `testdata/reference/commands.txt`).
+pub const ZEDF9P_20261205_COUNTS: [(&str, usize); 16] = [
+    ("N01", 2),
+    ("N02", 7),
+    ("N03", 7),
+    ("N04", 1),
+    ("N05", 7),
+    ("N06", 2),
+    ("N07", 2),
+    ("N08", 7),
+    ("N09", 2),
+    ("N10", 9),
+    ("N11", 3),
+    ("N12", 3),
+    ("N13", 7),
+    ("N14", 7),
+    ("N15", 7),
+    ("N16", 3),
+];
+
+/// The folder name that every path of the record starts with.
+pub const LOCAL_FOLDER_PREFIX: &str = "testdata-local/";
+
+/// The first and last byte of the printable ASCII range (rule P1).
+const PRINTABLE_FIRST: u8 = 0x20;
+const PRINTABLE_LAST: u8 = 0x7E;
+/// Length of a SHA-256 value in lower case hex digits (rule P7).
+const SHA256_HEX_LEN: usize = 64;
+
+/// The values of the wanted block of the record file. It has no `Debug` on purpose.
+pub struct LocalRecord {
+    files: Vec<(String, u64)>,
+    counts: Vec<(String, Vec<u64>)>,
+}
+
+/// An error text: the rule id, the line number, a short fixed reason.
+fn fail(rule: &str, line: usize, reason: &str) -> String {
+    format!("{rule} line {line}: {reason}")
+}
+
+/// A whole number of 1 or more digits that fits `u64` (rules P7 and P9).
+fn parse_u64(field: &str) -> Option<u64> {
+    if field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    field.parse::<u64>().ok()
+}
+
+/// A SHA-256 value: 64 characters of `0-9a-f` (rule P7).
+fn is_sha256_hex(field: &str) -> bool {
+    field.len() == SHA256_HEX_LEN
+        && field
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Rule P1: bytes, final LF, no empty line. Returns the lines without their LF.
+fn split_lines(text: &str) -> Result<Vec<&str>, String> {
+    let mut line = 1;
+    for byte in text.bytes() {
+        if byte == b'\n' {
+            line += 1;
+        } else if !(PRINTABLE_FIRST..=PRINTABLE_LAST).contains(&byte) {
+            return Err(fail("P1", line, "byte outside 0x20 to 0x7E and LF"));
+        }
+    }
+    if !text.ends_with('\n') {
+        return Err(fail("P1", line, "the text does not end with LF"));
+    }
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    // The text ends with LF, so the last piece is empty and is no line.
+    lines.pop();
+    for (index, piece) in lines.iter().enumerate() {
+        if piece.is_empty() {
+            return Err(fail("P1", index + 1, "empty line"));
+        }
+    }
+    Ok(lines)
+}
+
+/// The values of one block while it is read.
+struct Block {
+    wanted: bool,
+    files: Vec<(String, u64)>,
+    counts: Vec<(String, Vec<u64>)>,
+    last_path: Option<String>,
+}
+
+/// Parses the record text and returns the block of the set `set`. `counts` is the
+/// table of the ids with the number of values of each; it applies to the wanted block
+/// only (rule P11). The error text starts with the rule id (P1 to P11).
+pub fn parse_local_record(
+    text: &str,
+    set: &str,
+    counts: &[(&str, usize)],
+) -> Result<LocalRecord, String> {
+    let lines = split_lines(text)?;
+    let mut names: Vec<&str> = Vec::new();
+    let mut block: Option<Block> = None;
+    let mut found: Option<LocalRecord> = None;
+
+    for (index, line) in lines.iter().enumerate() {
+        let number = index + 1;
+        // P3: a comment line.
+        if line.starts_with('#') {
+            continue;
+        }
+        // P2: one blank between fields, none at the start or the end.
+        if line.starts_with(' ') || line.ends_with(' ') || line.contains("  ") {
+            return Err(fail(
+                "P2",
+                number,
+                "blank at the start or the end, or two blanks",
+            ));
+        }
+        let fields: Vec<&str> = line.split(' ').collect();
+        match fields[0] {
+            "set" => {
+                if block.is_some() {
+                    return Err(fail("P5", number, "set inside a block"));
+                }
+                if fields.len() != 2 {
+                    return Err(fail("P5", number, "set needs 2 fields"));
+                }
+                if names.contains(&fields[1]) {
+                    return Err(fail("P6", number, "set name used twice"));
+                }
+                names.push(fields[1]);
+                block = Some(Block {
+                    wanted: fields[1] == set,
+                    files: Vec::new(),
+                    counts: Vec::new(),
+                    last_path: None,
+                });
+            }
+            "end" => {
+                if fields.len() != 1 {
+                    return Err(fail("P5", number, "end needs 1 field"));
+                }
+                let Some(done) = block.take() else {
+                    return Err(fail("P5", number, "end outside a block"));
+                };
+                if done.wanted {
+                    for (id, _) in counts {
+                        if !done.counts.iter().any(|(have, _)| have == id) {
+                            return Err(format!("P11 line {number}: id {id} is missing"));
+                        }
+                    }
+                    found = Some(LocalRecord {
+                        files: done.files,
+                        counts: done.counts,
+                    });
+                }
+            }
+            "file" => {
+                let Some(open) = block.as_mut() else {
+                    return Err(fail("P5", number, "file outside a block"));
+                };
+                if fields.len() != 4 {
+                    return Err(fail("P7", number, "file needs 4 fields"));
+                }
+                let Some(size) = parse_u64(fields[2]) else {
+                    return Err(fail(
+                        "P7",
+                        number,
+                        "size is not a whole number that fits u64",
+                    ));
+                };
+                if !is_sha256_hex(fields[3]) {
+                    return Err(fail("P7", number, "hash is not 64 lower case hex digits"));
+                }
+                if let Some(last) = &open.last_path
+                    && fields[1].as_bytes() <= last.as_bytes()
+                {
+                    return Err(fail("P8", number, "paths are not strictly rising"));
+                }
+                open.last_path = Some(fields[1].to_string());
+                if open.wanted {
+                    open.files.push((fields[1].to_string(), size));
+                }
+            }
+            "count" => {
+                let Some(open) = block.as_mut() else {
+                    return Err(fail("P5", number, "count outside a block"));
+                };
+                if fields.len() < 3 {
+                    return Err(fail("P9", number, "count needs 3 or more fields"));
+                }
+                let mut values = Vec::with_capacity(fields.len() - 2);
+                for field in &fields[2..] {
+                    let Some(value) = parse_u64(field) else {
+                        return Err(fail(
+                            "P9",
+                            number,
+                            "value is not a whole number that fits u64",
+                        ));
+                    };
+                    values.push(value);
+                }
+                if open.wanted {
+                    let Some((_, want)) = counts.iter().find(|(id, _)| *id == fields[1]) else {
+                        return Err(fail("P11", number, "id is not in the table"));
+                    };
+                    if open.counts.iter().any(|(have, _)| have == fields[1]) {
+                        return Err(fail("P11", number, "id twice"));
+                    }
+                    if values.len() != *want {
+                        return Err(fail("P11", number, "wrong number of values"));
+                    }
+                    open.counts.push((fields[1].to_string(), values));
+                }
+            }
+            _ => return Err(fail("P4", number, "unknown first field")),
+        }
+    }
+    if block.is_some() {
+        return Err(fail(
+            "P5",
+            lines.len(),
+            "the text ends inside a block (no end)",
+        ));
+    }
+    found.ok_or_else(|| "P10 the text has no block of the wanted set".to_string())
+}
+
+/// The files of a local data set, as the record script of section 10 of
+/// `testdata/reference/commands.txt` writes them: 9 paths from the repository root, in
+/// byte order (the order the record keeps, rule P8). The names come from the set name.
+pub fn data_set_files(set: &str) -> Vec<String> {
+    let reference = format!("{LOCAL_FOLDER_PREFIX}reference/{set}");
+    vec![
+        format!("{reference}.gnav"),
+        format!("{reference}.nav"),
+        format!("{reference}.obs"),
+        format!("{reference}_304.nav"),
+        format!("{reference}_304.obs"),
+        format!("{reference}_304_spp_all.pos"),
+        format!("{reference}_304_spp_gre.pos"),
+        format!("{reference}_spp_gps.pos"),
+        format!("{LOCAL_FOLDER_PREFIX}ubx/{set}.ubx"),
+    ]
+}
+
+/// Panics with the path, the set and the error text. Each caller line is its own
+/// location, so the location that the hook of a local test prints names the rule.
+#[track_caller]
+fn rule_panic(path: &Path, set: &str, error: &str) -> ! {
+    panic!("record {} set {set}: {error}", path.display())
+}
+
+/// Reads and parses the record file. Panics with a text that names the path, the set
+/// and the error text. Each rule id (P1 to P11) panics on a line of its own below, and
+/// a read error and a byte error have lines of their own, so the location of the panic
+/// names the cause.
+pub fn read_local_record(path: &Path, set: &str, counts: &[(&str, usize)]) -> LocalRecord {
+    let bytes = std::fs::read(path)
+        .unwrap_or_else(|error| panic!("cannot read the record {}: {error}", path.display()));
+    let text = String::from_utf8(bytes).unwrap_or_else(|_| {
+        panic!(
+            "record {} set {set}: P1 the bytes are not ASCII",
+            path.display()
+        )
+    });
+    match parse_local_record(&text, set, counts) {
+        Ok(record) => record,
+        // The rule id is the first word of the error text.
+        Err(error) => match error.split(' ').next().unwrap_or_default() {
+            "P1" => rule_panic(path, set, &error),
+            "P2" => rule_panic(path, set, &error),
+            "P4" => rule_panic(path, set, &error),
+            "P5" => rule_panic(path, set, &error),
+            "P6" => rule_panic(path, set, &error),
+            "P7" => rule_panic(path, set, &error),
+            "P8" => rule_panic(path, set, &error),
+            "P9" => rule_panic(path, set, &error),
+            "P10" => rule_panic(path, set, &error),
+            "P11" => rule_panic(path, set, &error),
+            _ => rule_panic(path, set, &error),
+        },
+    }
+}
+
+impl LocalRecord {
+    /// The values of the count `id`. Panics, and names the id, when it is missing.
+    pub fn count(&self, id: &str) -> &[u64] {
+        match self.counts.iter().find(|(have, _)| have == id) {
+            Some((_, values)) => values,
+            None => panic!("the record has no count {id}"),
+        }
+    }
+
+    /// The size of the file `path` (as written in the record). Panics, and names the
+    /// path, when it is missing.
+    pub fn file_size(&self, path: &str) -> u64 {
+        match self.files.iter().find(|(have, _)| have == path) {
+            Some((_, size)) => *size,
+            None => panic!("the record has no file {path}"),
+        }
+    }
+
+    /// The path and the size of each file, in record order.
+    pub fn files(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.files.iter().map(|(path, size)| (path.as_str(), *size))
+    }
+}
