@@ -200,8 +200,11 @@ pub struct SppOptions {
     /// C: the option `navsys` of `postpos` drops the records of other systems before
     /// `pntpos` (`src/postpos.c:457-461`); the default of `rnx2rtkp` is
     /// `SYS_GPS|SYS_GLO|SYS_GAL|SYS_CMP` (`app/consapp/rnx2rtkp/rnx2rtkp.c:195-197`). The
-    /// order and repeated entries have no meaning. `System::Sbas` changes nothing: the
-    /// navigation store keeps no SBAS record, so no SBAS satellite has a state.
+    /// order and repeated entries have no meaning. `System::Sbas` changes nothing:
+    /// [`Navigation::satellite_state`] gives no state for an SBAS satellite (the store can hold an
+    /// SBAS record, but `select` finds none for SBAS, and the RINEX reader keeps none), so no
+    /// SBAS satellite is used. Without GPS in the list the clock of GPS is not estimated: see
+    /// [`Solution::time_offsets`].
     pub systems: Vec<System>,
 }
 
@@ -255,21 +258,25 @@ impl SolutionStatus {
     }
 }
 
-/// The offset of the time scale of a system from the time scale of GPS, from
-/// [`Solution::time_offsets`].
+/// The clock value of a system other than GPS and SBAS, from [`Solution::time_offsets`]: its
+/// offset from the clock of GPS, or, without a used GPS or SBAS satellite, its whole receiver
+/// clock bias.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TimeOffset {
     /// The system.
     pub system: System,
-    /// The offset (s): the receiver clock bias of this system minus the one of GPS. C:
-    /// `dtr[1]` to `dtr[5]`, `src/pntpos.c:443-448`.
+    /// The value (s). C: `dtr[1]` to `dtr[5]`, `src/pntpos.c:443-448`. The residual of a
+    /// satellite of this system takes [`Solution::clock_bias`] plus this value, so the value
+    /// is the offset of the system from GPS. When no GPS or SBAS satellite is used,
+    /// `clock_bias` is 0.0 and this value is the whole receiver clock bias of the system.
     pub offset: f64,
 }
 
 /// A position solution of one epoch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Solution {
-    /// Time of the solution: the observation time minus the receiver clock bias.
+    /// Time of the solution: the observation time minus `clock_bias`, so it is the
+    /// observation time when no GPS or SBAS satellite is used.
     pub time: Time,
     /// Receiver position in ECEF (m).
     pub position: [f64; 3],
@@ -280,12 +287,16 @@ pub struct Solution {
     pub covariance: [[f64; 3]; 3],
     /// Receiver clock bias (s): the clock of GPS and SBAS. C: `dtr[0]`,
     /// `src/pntpos.c:442`. It is 0.0 when no GPS or SBAS satellite was used in any
-    /// iteration.
+    /// iteration: then the clock of GPS is not estimated and the whole receiver clock bias
+    /// of each other system is in [`Solution::time_offsets`].
     pub clock_bias: f64,
-    /// Time offsets of the systems other than GPS and SBAS that have a used satellite at
+    /// Clock values of the systems other than GPS and SBAS that have a used satellite at
     /// convergence, in the order GLONASS, Galileo, BeiDou, NavIC, QZSS. C: `dtr[1]` to
     /// `dtr[5]`, `src/pntpos.c:443-448`; C also gives the value of a system without a
-    /// satellite, which is not meaningful and is not listed here.
+    /// satellite, which is not meaningful and is not listed here. With a used GPS or SBAS
+    /// satellite each value is the offset from `clock_bias`; without one, `clock_bias` is
+    /// 0.0 and each value is the whole receiver clock bias of its system (see
+    /// [`TimeOffset`]).
     pub time_offsets: Vec<TimeOffset>,
     /// The status of the solution.
     pub status: SolutionStatus,
@@ -402,16 +413,12 @@ fn sqr(x: f64) -> f64 {
 
 /// The clock group of a system: 0 for GPS and SBAS, 1 GLONASS, 2 Galileo, 3 BeiDou, 4 NavIC,
 /// 5 QZSS. C: the chain of `if` that writes `mask`, `src/pntpos.c:344-351`; the group of the
-/// last `else` is 0.
+/// last `else` is 0. The order is the one of [`OFFSET_SYSTEMS`] (one owner).
 fn clock_group(system: System) -> usize {
-    match system {
-        System::Glonass => 1,
-        System::Galileo => 2,
-        System::BeiDou => 3,
-        System::Navic => 4,
-        System::Qzss => 5,
-        _ => 0,
-    }
+    OFFSET_SYSTEMS
+        .iter()
+        .position(|&offset_system| offset_system == system)
+        .map_or(0, |index| index + 1)
 }
 
 /// Variance of the pseudorange error from the elevation (m2).
@@ -470,9 +477,9 @@ fn is_excluded(system: System, state: &SatState) -> bool {
 ///   (168-171); no `dtaun` counts as 0 (the record has no value).
 /// * Galileo: `P1-b1` with the BGD E5b/E1 (173-176), because `rnx2rtkp` never selects
 ///   F/NAV (`getseleph` is 0).
-/// * BeiDou: `P1-b1` with TGD1 for the code `L2I` (179). For another code C takes the
-///   sum of two values (180-181) that the navigation records of this crate do not have, so
-///   there is no correction (the codes `L2Q` and `L2X` of RINEX 3 get none either).
+/// * BeiDou: `P1-b1` with TGD1 for the code `L2I` (179). For another code C takes `tgd[2]`
+///   (`L1P`, 180) or `tgd[2]+tgd[4]` (181), which the navigation records of this crate do
+///   not have, so there is no correction (the codes `L2Q` and `L2X` of RINEX 3 get none).
 /// * NavIC: `P1-gamma*b1` with `gamma` the square of `FREQs/FREQL5` (184-187).
 /// * SBAS: `P1` (190).
 fn corrected_pseudorange(system: System, code: Code, group_delay: GroupDelay, p1: f64) -> f64 {
@@ -645,7 +652,10 @@ impl Spp {
     /// Each iteration estimates the position, the clock of GPS and SBAS when a satellite of
     /// one of them is used, and the clock value of each other group that has a used
     /// satellite. The residual of a satellite takes the clock of GPS and SBAS and the value of
-    /// its group (C: `src/pntpos.c:335` and `344-350`).
+    /// its group (C: `src/pntpos.c:335` and `344-350`). When no GPS or SBAS satellite is
+    /// used, the clock of GPS is not estimated: `clock_bias` is 0.0, the time of the
+    /// solution is the observation time, and each value of [`Solution::time_offsets`] is the
+    /// whole receiver clock bias of its system.
     ///
     /// Errors: [`Error::NoObservations`] when no record of the epoch belongs to a system of
     /// the options (C: `n<=0`, `src/pntpos.c:659`); [`Error::TooFewSatellites`] when an
@@ -672,7 +682,7 @@ impl Spp {
     ///   A normal matrix or an inverse with a value that is not finite gives
     ///   [`Error::SingularMatrix`].
     /// * The velocity estimate `estvel` (`src/pntpos.c:694`) is not ported.
-    /// * SBAS ranging is not ported: the navigation store keeps no SBAS record.
+    /// * SBAS ranging is not ported: [`Navigation::satellite_state`] gives no state for SBAS.
     ///
     /// The satellites are taken in the order of `epoch.satellites`. C sorts the
     /// observations by time and satellite and removes duplicates before `pntpos`
@@ -1340,6 +1350,10 @@ mod tests {
         System::Sbas,
     ];
 
+    /// Bound for a compared sum of variances (about 8 m2): the two sums can differ in the
+    /// last bits, and the elevation goes through trigonometric functions.
+    const SUM_BOUND: f64 = 1e-12;
+
     /// C `varerr` (`src/pntpos.c:55-63`, `src/rtklib.h:121-127`): the factor is GPS 1.0,
     /// GLONASS 1.5, SBAS 3.0, BeiDou 1.0, QZSS 1.0, NavIC 1.5; Galileo has no case and takes
     /// the default, the factor of GPS (1.0). `SQR(fact)*varr` with `varr` 2.43 at 30 degrees
@@ -1373,10 +1387,8 @@ mod tests {
         };
         let gps = var(System::Gps);
         assert_eq!(gps, 5.76 + 0.09 + pseudorange_variance(el, System::Gps));
-        assert_eq!(
-            var(System::Glonass),
-            5.76 + 0.09 + 2.25 * (gps - 5.76 - 0.09)
-        );
+        let glonass = var(System::Glonass);
+        assert!((glonass - (5.76 + 0.09 + 2.25 * (gps - 5.76 - 0.09))).abs() < SUM_BOUND);
         assert!(var(System::Glonass) > gps + 0.1);
     }
 
@@ -1703,7 +1715,9 @@ mod tests {
     /// Only the groups with a used satellite are listed, and a group without a satellite
     /// does not change the other values. Without a GPS or SBAS satellite `clock_bias` is
     /// 0.0 and the time of the solution is the observation time; the offsets are then the
-    /// full clock values (C keeps `x[3]` at 0, `src/pntpos.c:406`).
+    /// full clock values. C ties `x[3]` by the constraint row of column 3
+    /// (`src/pntpos.c:362-367`), so its update is 0 up to rounding and nothing of it is
+    /// printed; the engine does not estimate it.
     #[test]
     fn without_gps_the_clock_bias_stays_zero() {
         use System::{Galileo, Glonass, Qzss};
@@ -1807,6 +1821,75 @@ mod tests {
             Err(Error::BadGeometry { gdop: Some(gdop) }) => assert!(gdop > MAX_GDOP, "{gdop}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A GLONASS record that is far below the horizon of the receiver: the point opposite to
+    /// it on the Earth (35 S, 41 W), so its elevation is about -90 degrees, whatever the
+    /// first steps of the iteration do. Its pseudorange is consistent with the true receiver.
+    fn below_the_horizon(number: u8, clock: f64) -> SatData {
+        let rr = receiver();
+        let rs = satellite_above(-35.0, -41.0);
+        let (r, _, el, _) = look(&rr, &rs);
+        assert!(el < 0.0);
+        sat_in(
+            System::Glonass,
+            number,
+            Some(healthy_state(rs)),
+            Some(r + clock),
+        )
+    }
+
+    /// A group that has a row in the iteration 0 and none at convergence. The iteration starts
+    /// at the origin (0, 0, 0), where every satellite has the elevation PI/2 (`satazel`,
+    /// `src/rtkcmn.c:3620-3622`), so the GLONASS satellite that is below the horizon of the
+    /// receiver is used in the iteration 0. From the iteration 1 on the elevation is that of
+    /// the position found, about -90 degrees, below the mask: `satazel(...)<opt->elmin`
+    /// skips it (`src/pntpos.c:311`), so `mask[1]` stays 0 and C ties column 4 with a
+    /// constraint row (`src/pntpos.c:362-367`). By hand, in the last iteration: 5 GPS rows
+    /// and 5 constraint rows give `nv` = 10, not below `NX` = 9 (`src/pntpos.c:421`); the
+    /// count `ns` of used satellites is 5 (`src/pntpos.c:353`). The group is not in the
+    /// offsets, and `satellites` is the 5 rows of the last iteration, not the 6 of the first.
+    #[test]
+    fn a_group_that_loses_its_only_row_is_not_listed() {
+        use System::Gps;
+        let mut sats = synthetic(&[
+            (Gps, 0, 300.0),
+            (Gps, 1, 300.0),
+            (Gps, 2, 300.0),
+            (Gps, 3, 300.0),
+            (Gps, 4, 300.0),
+        ]);
+        sats.push(below_the_horizon(1, 1300.0));
+        let solution = Spp::new(SppOptions::default())
+            .estimate(epoch_time(), &sats, None)
+            .expect("a solution");
+        assert!(solution.time_offsets.is_empty());
+        assert_eq!(solution.satellites, 5);
+        assert!(distance_to_receiver(&solution) < 60.0);
+        assert!((solution.clock_bias * CLIGHT - 300.0).abs() < 60.0);
+    }
+
+    /// The same loss makes the rows too few in the iteration 1. Three GPS rows and one GLONASS
+    /// row above the mask, plus the GLONASS satellite below the horizon: the iteration 0 has
+    /// 5 rows and 2 groups, so `nv` = 5 + 4 = 9, not below `NX` (`src/pntpos.c:421`). In the
+    /// iteration 1 the satellite below the horizon is skipped (`src/pntpos.c:311`): 4 rows and
+    /// 2 groups give `nv` = 4 + 4 = 8 < 9, "lack of valid sats ns=8" (`src/pntpos.c:422`).
+    /// The count of this port is the number of used satellites of the current iteration, 4.
+    #[test]
+    fn the_rows_of_the_current_iteration_decide() {
+        use System::{Glonass, Gps};
+        let mut sats = synthetic(&[
+            (Gps, 1, 300.0),
+            (Gps, 3, 300.0),
+            (Gps, 4, 300.0),
+            (Glonass, 2, 1300.0),
+        ]);
+        sats.push(below_the_horizon(2, 1300.0));
+        let result = Spp::new(SppOptions::default()).estimate(epoch_time(), &sats, None);
+        assert_eq!(
+            result.map(|s| s.satellites),
+            Err(Error::TooFewSatellites { used: 4 })
+        );
     }
 
     use crate::consts::RE_WGS84;
