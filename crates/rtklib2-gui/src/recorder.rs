@@ -3,7 +3,7 @@
 //! The file holds every byte that was read from the port, unchanged and in order. It
 //! is a raw log that `convbin -r ubx` can read.
 
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -59,9 +59,10 @@ pub(crate) struct Recorder {
 }
 
 impl Recorder {
-    /// Creates (or truncates) the file at `path` and records into it.
+    /// Creates the file at `path` and records into it. An existing file is an error
+    /// and stays as it is.
     pub(crate) fn create(path: &Path) -> io::Result<Recorder> {
-        let file = File::create(path)?;
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
         Ok(Recorder::from_writer(
             Box::new(BufWriter::new(file)),
             path.to_path_buf(),
@@ -180,6 +181,23 @@ mod tests {
         let content = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(content, b"abc\x00\x01\x02");
+    }
+
+    #[test]
+    fn existing_file_is_not_overwritten() {
+        let path = std::env::temp_dir().join(format!(
+            "rtklib2_gui_recorder_existing_{}.ubx",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"old bytes").unwrap();
+        let result = Recorder::create(&path);
+        let content = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            result.err().map(|e| e.kind()),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(content, b"old bytes");
     }
 
     #[test]

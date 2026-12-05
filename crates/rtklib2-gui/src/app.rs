@@ -165,7 +165,7 @@ impl App {
             Action::StartRecording(path) => self.send(Command::StartRecording(path)),
             Action::StopRecording => {
                 self.send(Command::StopRecording);
-                self.connection.reset_record_path();
+                self.connection.refresh_record_path();
             }
             Action::Invalid(text) => self.model.status = text,
         }

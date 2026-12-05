@@ -12,12 +12,6 @@ use rtklib2_formats::ubx::{Frame, Message};
 /// Width of the window of the rate counter (start value of RR-22, `untested`).
 pub(crate) const RATE_WINDOW: Duration = Duration::from_secs(5);
 
-/// Class of UBX-RXM (UBX-22008968 R01, section 3.17) and ids of RXM-RAWX (3.17.6) and
-/// RXM-SFRBX (3.17.9). Their decoders come with later tasks; here they only get names.
-const CLASS_RXM: u8 = 0x02;
-const ID_RXM_RAWX: u8 = 0x15;
-const ID_RXM_SFRBX: u8 = 0x13;
-
 /// A frame that the program has looked at. One arm for each message that the program
 /// shows; later tasks add arms.
 #[derive(Clone, Debug, PartialEq)]
@@ -80,8 +74,6 @@ pub(crate) fn message_name(class: u8, id: u8) -> Option<&'static str> {
         ((NavSig::CLASS, NavSig::ID), "NAV-SIG"),
         ((MonVer::CLASS, MonVer::ID), "MON-VER"),
         ((MonRf::CLASS, MonRf::ID), "MON-RF"),
-        ((CLASS_RXM, ID_RXM_RAWX), "RXM-RAWX"),
-        ((CLASS_RXM, ID_RXM_SFRBX), "RXM-SFRBX"),
     ];
     names.iter().find(|(k, _)| *k == key).map(|(_, name)| *name)
 }
@@ -280,15 +272,17 @@ mod tests {
         assert_eq!(Decoded::from_frame(&frame).class_id(), (0x01, 0x07));
     }
 
-    // Source of the names and numbers: UBX-22008968 R01 section 6 of the GUI design
-    // (NAV-PVT 01 07, NAV-SAT 01 35, MON-VER 0A 04, RXM-RAWX 02 15, RXM-SFRBX 02 13).
+    // Source of the numbers: UBX-22008968 R01, class and id of ACK-ACK 05 01 (3.9.1),
+    // ACK-NAK 05 00 (3.9.2), MON-VER 0A 04 (3.14.15), NAV-PVT 01 07 (3.15.13) and
+    // NAV-SAT 01 35 (3.15.16).
     #[test]
     fn names_of_known_messages() {
         assert_eq!(message_name(0x01, 0x07), Some("NAV-PVT"));
         assert_eq!(message_name(0x01, 0x35), Some("NAV-SAT"));
         assert_eq!(message_name(0x0a, 0x04), Some("MON-VER"));
-        assert_eq!(message_name(0x02, 0x15), Some("RXM-RAWX"));
-        assert_eq!(message_name(0x02, 0x13), Some("RXM-SFRBX"));
+        // RXM frames have no library type yet, so they show without a name.
+        assert_eq!(message_name(0x02, 0x15), None);
+        assert_eq!(message_name(0x02, 0x13), None);
         assert_eq!(message_name(0x05, 0x01), Some("ACK-ACK"));
         assert_eq!(message_name(0x05, 0x00), Some("ACK-NAK"));
         assert_eq!(message_name(0x06, 0x8a), None);

@@ -119,7 +119,7 @@ pub(crate) enum Event {
 pub(crate) enum Command {
     /// Write these bytes to the port. The program sends no such command yet; the
     /// task RR-23 adds the sender.
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "RR-23 adds the code that sends this command")]
     Send(Vec<u8>),
     /// Record every byte that is read to this file.
     StartRecording(PathBuf),
@@ -221,26 +221,29 @@ impl EventSink {
         self.dropped
     }
 
-    /// Sends an event; when the channel is full, drops it and counts it. Returns
-    /// `false` when the user interface is gone.
-    pub(crate) fn send_lossy(&mut self, event: Event) -> bool {
-        let alive = match self.sender.try_send(event) {
+    /// Sends an event; when the channel is full, drops it and counts it. A gone user
+    /// interface is noticed by the reliable events.
+    pub(crate) fn send_lossy(&mut self, event: Event) {
+        if let Err(TrySendError::Full(_)) = self.sender.try_send(event) {
+            self.dropped += 1;
+        }
+        (self.repaint)();
+    }
+
+    /// Sends an event that must arrive; waits while the channel is full (and wakes the
+    /// user interface first, so that it drains the channel). Wakes it again after the
+    /// send. Returns `false` when the user interface is gone.
+    pub(crate) fn send_reliable(&mut self, event: Event) -> bool {
+        let sent = match self.sender.try_send(event) {
             Ok(()) => true,
-            Err(TrySendError::Full(_)) => {
-                self.dropped += 1;
-                true
+            Err(TrySendError::Full(event)) => {
+                (self.repaint)();
+                self.sender.send(event).is_ok()
             }
             Err(TrySendError::Disconnected(_)) => false,
         };
         (self.repaint)();
-        alive
-    }
-
-    /// Sends an event that must arrive; waits while the channel is full. Returns
-    /// `false` when the user interface is gone.
-    pub(crate) fn send_reliable(&mut self, event: Event) -> bool {
-        (self.repaint)();
-        self.sender.send(event).is_ok()
+        sent
     }
 }
 
@@ -327,10 +330,14 @@ impl<L: ByteLink> Session<L> {
         }
     }
 
-    /// Stops the recording and tells the user interface why the connection ended.
-    pub(crate) fn finish(&mut self, reason: String) {
+    /// Stops the recording, closes the link and then tells the user interface why the
+    /// connection ended. `Disconnected` is the last event, so the user interface can
+    /// join the thread at once.
+    pub(crate) fn finish(mut self, reason: String) {
         self.stop_recording();
-        self.sink.send_reliable(Event::Disconnected(reason));
+        let Session { link, mut sink, .. } = self;
+        drop(link);
+        sink.send_reliable(Event::Disconnected(reason));
     }
 
     /// Runs until the connection ends.
@@ -469,8 +476,6 @@ impl Drop for SessionHandle {
 
 /// The body of the I/O thread.
 fn io_thread(path: &str, baud_rate: u32, mut sink: EventSink, commands: Receiver<Command>) {
-    // `SerialSettings` is `non_exhaustive`, so a field is set after `default()`.
-    #[allow(clippy::field_reassign_with_default)]
     let mut settings = SerialSettings::default();
     settings.baud_rate = baud_rate;
     let read_timeout = settings.read_timeout;
@@ -501,6 +506,14 @@ mod tests {
         reads: VecDeque<Result<Vec<u8>, ErrorKind>>,
         written: Arc<Mutex<Vec<u8>>>,
         fail_writes: bool,
+        /// Gets "link dropped" when the link is dropped.
+        log: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Drop for FakeLink {
+        fn drop(&mut self) {
+            self.log.lock().unwrap().push("link dropped");
+        }
     }
 
     impl FakeLink {
@@ -510,6 +523,7 @@ mod tests {
                 reads: reads.into(),
                 written: Arc::clone(&written),
                 fail_writes: false,
+                log: Arc::default(),
             };
             (link, written)
         }
@@ -861,5 +875,58 @@ mod tests {
             events.try_recv().unwrap(),
             Event::Disconnected("gone".to_owned())
         );
+    }
+
+    // The log gets "link dropped" when the link is dropped and "repaint" after each
+    // event that is sent. With no recording, `finish` sends one event, so the link
+    // must be dropped before the first "repaint".
+    #[test]
+    fn finish_drops_the_link_before_it_sends_disconnected() {
+        let (link, _) = FakeLink::new(vec![]);
+        let log = Arc::clone(&link.log);
+        let (event_sender, events) = mpsc::sync_channel(8);
+        let (_command_sender, command_receiver) = mpsc::channel();
+        let repaint_log = Arc::clone(&log);
+        let sink = EventSink::new(
+            event_sender,
+            Box::new(move || repaint_log.lock().unwrap().push("repaint")),
+        );
+        let session = Session::new(link, sink, command_receiver, LONG_TIMEOUT);
+        session.finish("gone".to_owned());
+        assert_eq!(*log.lock().unwrap(), ["link dropped", "repaint"]);
+        assert_eq!(
+            events.try_recv().unwrap(),
+            Event::Disconnected("gone".to_owned())
+        );
+    }
+
+    // A path that is not a device: the thread reports one `Disconnected` event that
+    // says the port cannot be opened, and dropping the handle returns.
+    #[test]
+    fn spawn_with_a_missing_port_reports_and_can_be_dropped() {
+        let path = std::env::temp_dir()
+            .join("rtklib2_gui_no_such_port_folder")
+            .join("port");
+        let handle =
+            SessionHandle::spawn(path.to_string_lossy().into_owned(), 38_400, Box::new(|| {}))
+                .unwrap();
+        let wait = Duration::from_secs(10);
+        match handle.events.recv_timeout(wait) {
+            Ok(Event::Disconnected(text)) => {
+                assert!(text.starts_with("Cannot open "), "{text}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // No other event follows: the thread has dropped its end of the channel.
+        assert!(matches!(
+            handle.events.recv_timeout(wait),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        let (done_sender, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(handle);
+            let _ = done_sender.send(());
+        });
+        assert!(done.recv_timeout(wait).is_ok(), "dropping the handle hangs");
     }
 }

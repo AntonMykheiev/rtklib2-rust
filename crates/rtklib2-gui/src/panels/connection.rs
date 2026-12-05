@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use eframe::egui;
-use rtklib2_stream::serial::available_ports;
+use rtklib2_stream::serial::{SerialSettings, available_ports};
 
 use crate::recorder::default_file_name_now;
 
@@ -12,11 +12,6 @@ const MACOS_USB_MARK: &str = "usbmodem";
 
 /// Part of a port path that marks a u-blox USB port on Linux.
 const LINUX_USB_MARK: &str = "ttyACM";
-
-/// Start text of the baud rate field: the factory value of UART1
-/// (UBX-22008968 R01, section 6.9.31 and Table 107). Only UART adapters need it; a USB
-/// port ignores it.
-const DEFAULT_BAUD_TEXT: &str = "38400";
 
 /// Width of the text fields.
 const FIELD_WIDTH: f32 = 220.0;
@@ -67,12 +62,25 @@ pub(crate) fn parse_baud_rate(text: &str) -> Result<u32, String> {
     }
 }
 
+/// The text of the recording file field after a refresh. A field that still holds the
+/// name that the program made (`auto`) gets the `fresh` name; a field that the user
+/// edited keeps its text.
+pub(crate) fn refreshed_record_path(current: &str, auto: &str, fresh: &str) -> String {
+    if current == auto {
+        fresh.to_owned()
+    } else {
+        current.to_owned()
+    }
+}
+
 /// The state of the connection panel.
 pub(crate) struct ConnectionPanel {
     ports: Vec<String>,
     path: String,
     baud_text: String,
     record_path: String,
+    /// The last default name that the program put in `record_path`.
+    auto_record_path: String,
     /// Text of the last failure of the port list.
     pub(crate) list_error: Option<String>,
 }
@@ -80,11 +88,13 @@ pub(crate) struct ConnectionPanel {
 impl ConnectionPanel {
     /// A panel with the port list read now.
     pub(crate) fn new() -> ConnectionPanel {
+        let auto_record_path = default_file_name_now();
         let mut panel = ConnectionPanel {
             ports: Vec::new(),
             path: String::new(),
-            baud_text: DEFAULT_BAUD_TEXT.to_owned(),
-            record_path: default_file_name_now(),
+            baud_text: SerialSettings::default().baud_rate.to_string(),
+            record_path: auto_record_path.clone(),
+            auto_record_path,
             list_error: None,
         };
         panel.refresh();
@@ -110,9 +120,12 @@ impl ConnectionPanel {
         }
     }
 
-    /// Sets a new default name for the next recording.
-    pub(crate) fn reset_record_path(&mut self) {
-        self.record_path = default_file_name_now();
+    /// Makes a new default name for the next recording, unless the user edited the
+    /// field.
+    pub(crate) fn refresh_record_path(&mut self) {
+        let fresh = default_file_name_now();
+        self.record_path = refreshed_record_path(&self.record_path, &self.auto_record_path, &fresh);
+        self.auto_record_path = fresh;
     }
 
     /// Draws the panel and returns what the user asked for.
@@ -172,6 +185,7 @@ impl ConnectionPanel {
                 );
                 let start = ui.add_enabled(view.connected, egui::Button::new("Record"));
                 if start.clicked() {
+                    self.refresh_record_path();
                     let text = self.record_path.trim();
                     action = Some(if text.is_empty() {
                         Action::Invalid("No recording file name".to_owned())
@@ -207,6 +221,28 @@ mod tests {
         );
         assert_eq!(preferred_port(&ports(&["COM3"])), None);
         assert_eq!(preferred_port(&[]), None);
+    }
+
+    #[test]
+    fn record_path_is_refreshed_only_when_not_edited() {
+        assert_eq!(
+            refreshed_record_path("ubx_a.ubx", "ubx_a.ubx", "ubx_b.ubx"),
+            "ubx_b.ubx"
+        );
+        assert_eq!(
+            refreshed_record_path("mine.ubx", "ubx_a.ubx", "ubx_b.ubx"),
+            "mine.ubx"
+        );
+        assert_eq!(refreshed_record_path("", "ubx_a.ubx", "ubx_b.ubx"), "");
+    }
+
+    #[test]
+    fn baud_field_starts_with_the_library_default() {
+        let text = SerialSettings::default().baud_rate.to_string();
+        assert_eq!(
+            parse_baud_rate(&text),
+            Ok(SerialSettings::default().baud_rate)
+        );
     }
 
     #[test]
