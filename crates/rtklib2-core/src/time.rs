@@ -26,7 +26,7 @@ const DAYS_PER_WEEK: i64 = 7;
 const SECS_PER_WEEK: i64 = DAYS_PER_WEEK * SECS_PER_DAY;
 
 /// Half a GPS week (s). C: `302400.0` in `adjweek`, `src/rinex.c:164`.
-const HALF_WEEK: f64 = 302_400.0;
+const HALF_WEEK: f64 = (SECS_PER_WEEK / 2) as f64;
 
 /// Largest absolute time of week that `gpst2time` accepts (s). C: `1E9`, `src/rtkcmn.c:1676`.
 const MAX_TOW: f64 = 1e9;
@@ -65,7 +65,7 @@ const MARCH: i32 = 3;
 const DAY_COUNT_CORRECTION: i64 = 2;
 
 /// Days of four years including one leap year. C: `1461`, `src/rtkcmn.c:1653`.
-const DAYS_PER_4_YEARS: i64 = 1461;
+const DAYS_PER_4_YEARS: i64 = DAYS_PER_YEAR * YEARS_PER_LEAP_CYCLE as i64 + 1;
 
 /// Largest number of decimals of `format`. C: `12`, `src/rtkcmn.c:2004`.
 const MAX_DECIMALS: usize = 12;
@@ -92,6 +92,30 @@ const MDAY: [i64; 48] = [
     31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31,
     31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31,
 ];
+
+/// Converts a whole number of a calendar field to the C type `int`.
+/// An error when the value is not finite or does not fit (C casts with `(int)`).
+fn int_field(v: f64) -> Result<i32, Error> {
+    if v.is_finite() && (i32::MIN as f64..=i32::MAX as f64).contains(&v) {
+        Ok(v as i32)
+    } else {
+        Err(Error::InvalidTime)
+    }
+}
+
+/// Days from 1970-01-01 to the given day. C: `days` in `epoch2time`,
+/// `src/rtkcmn.c:1629`. `year` is in 1970..=2099 and `mon` in 1..=12.
+fn days_since_base(year: i32, mon: i32, day: i32) -> Option<i64> {
+    i64::from(year - BASE_YEAR)
+        .checked_mul(DAYS_PER_YEAR)?
+        .checked_add(i64::from(
+            (year - LEAP_COUNT_BASE_YEAR) / YEARS_PER_LEAP_CYCLE,
+        ))?
+        .checked_add(i64::from(*DOY.get((mon - FIRST_NUMBER) as usize)?))?
+        .checked_add(i64::from(day))?
+        .checked_sub(DAY_COUNT_CORRECTION)?
+        .checked_add(i64::from(year % YEARS_PER_LEAP_CYCLE == 0 && mon >= MARCH))
+}
 
 /// A point in GPS time: whole seconds since 1970-01-01 00:00:00 and a fraction.
 ///
@@ -128,38 +152,31 @@ impl Time {
     ///
     /// C: `epoch2time`, `src/rtkcmn.c:1620`. C returns time 0 for a year outside
     /// 1970..=2099 or a month outside 1..=12; this function returns
-    /// [`Error::InvalidTime`] for these, for a value that is not finite, and for a
-    /// second value whose whole part does not fit in 64 bits.
+    /// [`Error::InvalidTime`] for these. It also returns the error for a value that
+    /// is not finite, for a field (the whole second counted) that does not fit the C
+    /// type `int`, and for a result that does not fit in `i64`; it never clamps.
     pub fn from_calendar(ep: [f64; 6]) -> Result<Time, Error> {
-        if ep.iter().any(|v| !v.is_finite()) {
-            return Err(Error::InvalidTime);
-        }
-        // `as` truncates toward zero and saturates, like the C casts (int).
-        let year = ep[0] as i32;
-        let mon = ep[1] as i32;
-        let day = ep[2] as i32;
+        let year = int_field(ep[0].trunc())?;
+        let mon = int_field(ep[1].trunc())?;
+        let day = int_field(ep[2].trunc())?;
+        let hour = int_field(ep[3].trunc())?;
+        let min = int_field(ep[4].trunc())?;
+        let sec = ep[5].floor();
+        let whole = int_field(sec)?;
         if !YEAR_RANGE.contains(&year) || !(FIRST_NUMBER..=MONTHS_PER_YEAR).contains(&mon) {
             return Err(Error::InvalidTime);
         }
         // leap year if year%4==0 in 1901-2099
-        let days = i64::from(year - BASE_YEAR) * DAYS_PER_YEAR
-            + i64::from((year - LEAP_COUNT_BASE_YEAR) / YEARS_PER_LEAP_CYCLE)
-            + i64::from(DOY[(mon - FIRST_NUMBER) as usize])
-            + i64::from(day)
-            - DAY_COUNT_CORRECTION
-            + i64::from(year % YEARS_PER_LEAP_CYCLE == 0 && mon >= MARCH);
-        let sec = ep[5].floor();
-        let frac = ep[5] - sec;
-        // The whole seconds must fit in 64 bits (the cast below would saturate).
-        if !(i64::MIN as f64..i64::MAX as f64).contains(&sec) {
-            return Err(Error::InvalidTime);
-        }
-        let secs = days
-            .saturating_mul(SECS_PER_DAY)
-            .saturating_add(i64::from(ep[3] as i32) * SECS_PER_HOUR)
-            .saturating_add(i64::from(ep[4] as i32) * SECS_PER_MIN)
-            .saturating_add(sec as i64);
-        Ok(Time { secs, frac })
+        let secs = days_since_base(year, mon, day)
+            .and_then(|days| days.checked_mul(SECS_PER_DAY))
+            .and_then(|s| s.checked_add(i64::from(hour).checked_mul(SECS_PER_HOUR)?))
+            .and_then(|s| s.checked_add(i64::from(min).checked_mul(SECS_PER_MIN)?))
+            .and_then(|s| s.checked_add(i64::from(whole)))
+            .ok_or(Error::InvalidTime)?;
+        Ok(Time {
+            secs,
+            frac: ep[5] - sec,
+        })
     }
 
     /// Converts the time to a calendar time `[year, month, day, hour, minute, second]`.
@@ -484,7 +501,7 @@ mod tests {
     /// t_time.c:232-265 utest9.
     #[test]
     fn utest9_format() {
-        // t_time.c:233 has 59.1234567890123456. This literal is the same f64 with
+        // t_time.c:234 has 59.1234567890123456. This literal is the same f64 with
         // 17 significant digits, because clippy rejects the longer text.
         let ep0 = [1970.0, 12.0, 31.0, 23.0, 59.0, 59.123_456_789_012_344];
         let ep1 = [2004.0, 1.0, 1.0, 0.0, 0.0, 0.0];
@@ -516,6 +533,34 @@ mod tests {
             Time::from_calendar([2000.0, 1.0, 1.0, 0.0, 0.0, f64::INFINITY]),
             Err(Error::InvalidTime)
         );
+    }
+
+    /// A field that does not fit the C type `int` gives an error, not a clamped time
+    /// (`epoch2time` casts every field to `int`, rtkcmn.c:1624, 1630 and 1631).
+    #[test]
+    fn calendar_field_beyond_int_is_error() {
+        let two31 = 2_147_483_648.0;
+        let with = |i: usize, v: f64| {
+            let mut ep = [2000.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+            ep[i] = v;
+            Time::from_calendar(ep)
+        };
+        for i in 2..6 {
+            assert_eq!(with(i, two31), Err(Error::InvalidTime), "field {i}");
+            assert_eq!(with(i, -two31 - 1.0), Err(Error::InvalidTime), "field {i}");
+            assert_eq!(with(i, 1e18), Err(Error::InvalidTime), "field {i}");
+            assert_eq!(with(i, -9.2e18), Err(Error::InvalidTime), "field {i}");
+            // The limits of `int` are valid inputs.
+            assert!(with(i, two31 - 1.0).is_ok(), "field {i}");
+            assert!(with(i, -two31).is_ok(), "field {i}");
+        }
+        // Seconds near the limits of i64 and the whole part beyond i32.
+        assert_eq!(with(5, 9.2e18), Err(Error::InvalidTime));
+        assert_eq!(with(5, 9.223372036854775e18), Err(Error::InvalidTime));
+        assert_eq!(with(5, 1e300), Err(Error::InvalidTime));
+        // A year or a month beyond `int` is outside the valid range as well.
+        assert_eq!(with(0, two31), Err(Error::InvalidTime));
+        assert_eq!(with(1, -two31 - 1.0), Err(Error::InvalidTime));
     }
 
     /// `gpst2time` sets the seconds to 0 in C for |tow| > 1E9: rtkcmn.c:1676.
@@ -683,7 +728,7 @@ mod tests {
 
     /// A negative time of week with a fraction (`gpst2time`, rtkcmn.c:1672-1679):
     /// the time minus the time of the same week with tow 0 equals the tow, within
-    /// the tolerance of utest4 (t_time.c:78 uses 1E-14).
+    /// the tolerance of utest3 (t_time.c:74, 78 and 85 use 1E-14).
     #[test]
     fn gps_week_negative_tow_with_fraction() {
         for (week, tow) in [(1000, -0.25), (1000, -1.5), (2000, -86400.75), (0, -0.1)] {
