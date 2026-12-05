@@ -49,7 +49,7 @@ const TOC_WIDTH: usize = 19;
 const VALUE_WIDTH: usize = 19;
 
 /// Column of the first value of the first line of a record (after the time of
-/// clock). C: `p=buff+sp+19`, `src/rinex.c:1451`.
+/// clock). C: `p=buff+sp+19`, `src/rinex.c:1452`.
 const FIRST_LINE_COLUMN: usize = TOC_COLUMN + TOC_WIDTH;
 
 /// Number of values on the first line of a record. C: `j<3`, `src/rinex.c:1452`.
@@ -67,8 +67,8 @@ const RECORD_VALUES: usize = 31;
 const NEXT_LINES: usize = (RECORD_VALUES - FIRST_LINE_VALUES) / NEXT_LINE_VALUES;
 
 // Indexes of the values of a record: the array `data[]` of C `decode_eph`,
-// `src/rinex.c:1197-1245` (the order of the broadcast orbit lines of the RINEX 2.11
-// document, table A4).
+// `src/rinex.c:1197` (the GPS branch is `:1225-1245`). The order is the one of the
+// broadcast orbit lines of the RINEX 2.11 document, table A4.
 const F0: usize = 0;
 const F1: usize = 1;
 const F2: usize = 2;
@@ -127,16 +127,20 @@ type Values = [f64; RECORD_VALUES];
 /// `src/postpos.c:61`), and the model then uses its default parameters (`ionmodel`,
 /// `src/rtkcmn.c:3686`, when `norm(ion,8)<=0.0`; called from `ionocorr`,
 /// `src/pntpos.c:232`). When one line is missing, the result is `Some` and the four
-/// values of the missing line are 0.0, as in C. The lines `DELTA-UTC: A0,A1,T,W` and `LEAP SECONDS` are not used.
+/// values of the missing line are 0.0, as in C. The lines `DELTA-UTC: A0,A1,T,W` and
+/// `LEAP SECONDS` are not used.
 ///
 /// # Records
 ///
 /// Each record has 8 lines: the PRN (columns 0 and 1), the time of clock `toc`
 /// (columns 3 to 21) and 3 values of 19 columns, then 7 lines of 4 values of 19
-/// columns from column 3 (31 values; the exponent letter may be `D`). A blank value is
-/// 0.0, as in C (`str2num`, `src/rtkcmn.c:1576`): RINEX leaves spare fields and the
-/// last values blank, so a missing fit interval is 0.0. Lines that
-/// are blank between records are skipped.
+/// columns from column 3 (31 values; the exponent letter may be `D`). A value that is
+/// blank, or that starts at or after the end of its line, is 0.0 (RINEX leaves spare
+/// fields and the last values blank, so a missing fit interval is 0.0). C agrees for a
+/// blank value inside the line and for a value that starts exactly at the end of the
+/// line (C reads the line end, `str2num`, `src/rtkcmn.c:1576`); it differs for a value
+/// that starts behind the end of the line (known difference K7, below). Lines that are
+/// blank between records are skipped.
 ///
 /// The values become the fields of [`Ephemeris`] as in `decode_eph` for GPS
 /// (`src/rinex.c:1197-1245`): `toe` is `adjweek(gpst2time(week, toes), toc)` and `ttr`
@@ -151,14 +155,18 @@ type Values = [f64; RECORD_VALUES];
 /// The reader gives an error with the line number where C skips, drops or reads 0.0:
 ///
 /// - A field that does not parse gives [`Error::Record`] (or [`Error::Header`] in the
-///   header), also for a value that C does not use. C reads the prefix of the text or
-///   0.0 (`str2num`, `src/rtkcmn.c:1576`); for a time of clock that does not parse, C
+///   header), also for a value that C does not use. C reads the longest prefix that
+///   `strtod` accepts (`str2num`, `src/rtkcmn.c:1576`), and 0.0 when there is none. That
+///   includes `inf`, `nan` and hexadecimal numbers, and a number that overflows gives
+///   infinity; this reader gives an error for all of these (it accepts finite decimal
+///   numbers only). For a time of clock that does not parse, C
 ///   ends the record at once (`src/rinex.c:1447-1449`) and reads the next line as the
 ///   first line of a new record. A PRN that is not a number is the same case (C: 0, and
 ///   `decode_eph` skips the record, `src/rinex.c:1207`).
 /// - A value that does not fit its type gives [`Error::Record`]: `iode`, `iodc`, `week`,
 ///   `code` and `flag` outside the range of `i32`, a negative or too large `svh`, and a
-///   time of week of 1e9 s or more in absolute value (`toes` and value 27). C casts a
+///   time of week of more than 1e9 s in absolute value (`toes` and value 27; exactly
+///   1e9 s is accepted, as in C). C casts a
 ///   double that is out of range to `int`, which is undefined behavior
 ///   (`src/rinex.c:1225-1245`), stores a negative `svh` as it is, and replaces such a
 ///   time of week by 0.0 (`gpst2time`, `src/rtkcmn.c:1676`). This reader does not clamp
@@ -167,8 +175,20 @@ type Values = [f64; RECORD_VALUES];
 ///   the first line of the record. C drops that record without a message: `fgets`
 ///   fails and `readrnxnavb` returns -1 (`src/rinex.c:1479`), and `readrnxnav` ends
 ///   the loop (`src/rinex.c:1544`).
-/// - A file without `RINEX VERSION / TYPE` or without `END OF HEADER` gives
-///   [`Error::Header`]. C ignores such a file (`readrnxh` returns 0, `src/rinex.c:732`).
+/// - A file without `END OF HEADER` or without `RINEX VERSION / TYPE` gives
+///   [`Error::Header`]. C ignores such a file: without `END OF HEADER` `readrnxh`
+///   returns 0 (`src/rinex.c:732`); with `END OF HEADER` but no version line it returns
+///   1 (`src/rinex.c:728`), and `readrnxfp` returns 0 for the blank file type
+///   (`src/rinex.c:1674-1675`).
+/// - A value of a record that starts behind the end of its line is 0.0 (a blank value).
+///   C calls `str2num(p,0,19)` with `p` behind the end of the line (`src/rinex.c:1458`);
+///   with a start of 0 `str2num` skips the length check (`src/rtkcmn.c:1583`) and reads
+///   the bytes that an earlier `fgets` left in the line buffer (the bytes of the earlier
+///   lines at the same columns). The same holds for the time of clock of a
+///   line that is shorter than column 3 (`str2time`, `src/rinex.c:1447`). A value that
+///   starts exactly at the end of the line is not this case: C reads the line end and
+///   gets 0.0, as here. In the stored file this concerns only the values 29 and 30,
+///   which no field uses; the fit interval (value 28) starts at the end of its line.
 /// - A file with no record is an empty [`Navigation`]. C `readrnxnav` returns 0 for it
 ///   (`src/rinex.c:1556`) and the caller reports that there is no data.
 ///
@@ -186,8 +206,10 @@ type Values = [f64; RECORD_VALUES];
 ///   The satellite system letter in column 40 is not read; C uses it to choose the
 ///   record layout (`src/rinex.c:698-711` and `:1421`). Slice S3 adds these.
 ///
-/// A blank line between records is skipped, as in C (the time of clock of a blank line
-/// does not parse, and C goes on, `src/rinex.c:1447-1449`).
+/// A blank line after a record is skipped, as in C: C reads the time of clock from the
+/// bytes that the last line of the record left in its buffer, which hold one number,
+/// so the time does not parse and C goes on (`src/rinex.c:1447-1449`). For a blank line
+/// before the first record the buffer of C is not set, so its result is undefined.
 ///
 /// ```
 /// use rtklib2_formats::rinex::read_nav;
