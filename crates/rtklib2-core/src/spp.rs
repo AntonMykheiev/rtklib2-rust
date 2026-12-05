@@ -13,10 +13,13 @@
 //! offsets are tied by constraint rows that touch no other state, so the first four
 //! states and their covariance are the same.
 //!
-//! Known differences from C: K1 (the group delay comes from the selected record,
-//! see [`SatState::tgd`](crate::ephemeris::SatState::tgd)) and K10 (the covariance is
-//! kept as `f64`, see [`Solution::covariance`]). The other differences are named at
-//! the items: [`Spp::solve`] and [`dops`].
+//! The group delay of a satellite is the one of the first record of the satellite in
+//! the navigation data, as in C (see
+//! [`SatState::group_delay`](crate::ephemeris::SatState::group_delay)).
+//!
+//! Known difference from C: K10 (the covariance is kept as `f64`, see
+//! [`Solution::covariance`]). The other differences are named at the items:
+//! [`Spp::solve`] and [`dops`].
 //!
 //! ```
 //! use rtklib2_core::ephemeris::Navigation;
@@ -39,7 +42,7 @@
 use crate::atmos::{Klobuchar, klobuchar_delay, saastamoinen_delay};
 use crate::consts::{CLIGHT, FREQL1};
 use crate::coord::{covariance_to_enu, ecef_to_geodetic, norm, sum_products};
-use crate::ephemeris::{Navigation, SatState};
+use crate::ephemeris::{GroupDelay, Navigation, SatState};
 use crate::error::Error;
 use crate::geometry::{azimuth_elevation, dops, geometric_distance, invert4, sqrt_or_zero};
 use crate::math;
@@ -310,6 +313,18 @@ fn is_excluded(state: &SatState) -> bool {
     state.health != 0 || state.variance > MAX_VAR_EPH
 }
 
+/// The group delay (s) that this engine takes from a state: the TGD of a GPS satellite.
+///
+/// C: `prange` takes `tgd[0]` for GPS, `src/pntpos.c:164-167`. The other systems are not
+/// part of this engine yet, so any other kind of delay gives 0.0.
+fn gps_group_delay(group_delay: GroupDelay) -> f64 {
+    if let GroupDelay::Tgd(delay) = group_delay {
+        delay
+    } else {
+        0.0
+    }
+}
+
 /// The rows of one iteration and the look angles of the used satellites.
 ///
 /// C: `rescode`, `src/pntpos.c:277-369`, for GPS only. `x` is the state (the
@@ -385,7 +400,7 @@ fn rescode(
         if pr == 0.0 {
             continue;
         }
-        let p = pr - state.tgd * CLIGHT;
+        let p = pr - gps_group_delay(state.group_delay) * CLIGHT;
         if p == 0.0 {
             continue;
         }
@@ -433,7 +448,12 @@ impl Spp {
     /// (C: line 466); [`Error::BadGeometry`] when the GDOP of the used satellites is
     /// not above 0 or is above 30 (C: `valsol`, `src/pntpos.c:393-397`).
     ///
-    /// Differences from C, besides K1 and K10:
+    /// The engine uses only GPS satellites in this version and takes the group delay
+    /// `GroupDelay::Tgd` of the first record of the satellite; when the first record of
+    /// the satellite has another kind of group delay, the satellite gets no group delay
+    /// correction. A later version adds the other systems.
+    ///
+    /// Differences from C, besides K10:
     ///
     /// * C reads only the first 96 observations (`MAXOBS`, `src/pntpos.c:293`); this
     ///   function has no limit.
@@ -566,10 +586,12 @@ mod tests {
         SatState {
             transmit_time: epoch_time(),
             position,
+            velocity: [0.0; 3],
             clock_bias: 0.0,
+            clock_drift: 0.0,
             variance: 5.76,
             health: 0,
-            tgd: 0.0,
+            group_delay: GroupDelay::Tgd(0.0),
         }
     }
 
@@ -773,9 +795,9 @@ mod tests {
     fn group_delay_reduces_the_pseudorange() {
         let rr = receiver();
         let rs = satellite_above(37.0, 140.0);
-        let row = |tgd: f64| {
+        let row = |delay: f64| {
             let mut s = healthy_state(rs);
-            s.tgd = tgd;
+            s.group_delay = GroupDelay::Tgd(delay);
             one_row(0, sat_data(3, Some(s), Some(2.1e7)), rr, 0.0, epoch_time())[0].v
         };
         let diff = row(1e-8) - row(0.0);
@@ -797,7 +819,7 @@ mod tests {
         assert_eq!(count(sat_data(3, None, Some(2.1e7))), 0);
         // P1 - TGD*CLIGHT == 0
         let mut s = state;
-        s.tgd = 1.0 / CLIGHT;
+        s.group_delay = GroupDelay::Tgd(1.0 / CLIGHT);
         assert_eq!(count(sat_data(3, Some(s), Some(1.0))), 0);
         // P1 == 0 is tested before the correction (line 123): with a group delay the
         // corrected value is not 0, and the satellite is still skipped
