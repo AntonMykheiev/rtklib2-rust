@@ -129,9 +129,13 @@ const GIT_IGNORED: i32 = 0;
 /// Exit code of `git check-ignore`: the path is not ignored, so Git would track it.
 const GIT_NOT_IGNORED: i32 = 1;
 
-/// Exit code of `git` for a fatal error, for example "not a git repository". The
-/// log folder may lie outside a repository; then no commit can take the file.
+/// Exit code of `git` for every fatal error, for example "not a git repository" and
+/// "dubious ownership". The log folder may lie outside a repository; then no commit can
+/// take the file.
 const GIT_FATAL: i32 = 128;
+
+/// Part of the message of `git` when the folder is in no repository (with `LC_ALL=C`).
+const GIT_NOT_A_REPOSITORY: &str = "not a git repository";
 
 /// The recorder: the frames that may reach the receiver, the guard, and the run.
 mod recorder {
@@ -139,8 +143,8 @@ mod recorder {
     use std::time::{Duration, Instant};
 
     use rtklib2_formats::ubx::cfg::{
-        AckOutcome, AckWaiter, KeyId, Layer, Layers, RawValue, ValGet, ValueSize, keys, valget,
-        valset,
+        AckOutcome, AckWaiter, KeyId, Layer, Layers, RawValue, ValGetPoll, ValGetResult, ValueSize,
+        keys, valget, valset,
     };
     use rtklib2_formats::ubx::{Frame, FrameReader};
     use rtklib2_stream::serial::SerialPort;
@@ -177,6 +181,13 @@ mod recorder {
     /// layers, and two more bytes (3.10.25.1, 3.10.26.1).
     pub(super) const REQUEST_HEADER_LEN: usize = 4;
 
+    /// The `position` of the VALGET poll: no pair is skipped (3.10.25.1).
+    const VALGET_POSITION: u16 = 0;
+
+    /// Part of the error text of the poll: the poll is the only frame that was sent
+    /// (it may not have reached the receiver).
+    const NO_SETTING_WRITTEN: &str = "no setting was written (only the VALGET poll)";
+
     /// Size of a Key ID (6.2).
     const KEY_LEN: usize = 4;
 
@@ -189,7 +200,12 @@ mod recorder {
     /// The value that switches an output on: one message per navigation epoch (6.9.11).
     const OUTPUT_ON: u64 = 1;
 
-    /// Part of the text of every error after which the outputs may stay on.
+    /// Part of the text of every `Err` of `record` after which the outputs may stay on,
+    /// and of the failed restore check `check_restore_acked`, which
+    /// `receiver_record_raw_log` runs first after `record` returns `Ok` (the restore has
+    /// no certain ACK-ACK). It is not in the errors before the enable was sent, in the
+    /// rejected enable (3.10.26: a rejected VALSET applies nothing), and in a log-file
+    /// error whose restore has an ACK-ACK that is certain.
     pub(super) const RAM_NOTE: &str = "the outputs of UBX-RXM-RAWX and UBX-RXM-SFRBX may be on \
          in the RAM layer of the receiver; a power cycle of the receiver clears them \
          (UBX-22008968 R01, 6.7: the RAM layer is built again from the lower layers at start)";
@@ -210,7 +226,8 @@ mod recorder {
 
     /// The poll of the current values of the recorder keys in the RAM layer.
     pub(super) fn poll_frame() -> Frame {
-        valget(RECORDER_GET_LAYER, 0, &recorder_keys()).expect("the poll has two keys")
+        valget(RECORDER_GET_LAYER, VALGET_POSITION, &recorder_keys())
+            .expect("the poll has two keys")
     }
 
     /// The VALSET that sets the recorder keys to these values, in the RAM layer only.
@@ -386,57 +403,67 @@ mod recorder {
             }
         }
 
-        /// Looks for the VALGET answer after the ACK came first. It takes the frames
-        /// that the reader holds, then reads the link, until an answer comes or the
-        /// ACK timeout ends. The order of ACK and answer is not fixed by the document
-        /// (3.5.1, 3.9, 3.10.25), so both orders must work.
-        fn wait_valget_answer(&mut self) -> Result<Option<ValGet>, String> {
-            let deadline = self.start.elapsed() + self.ack_timeout;
+        /// Reads until the VALGET poll is complete (3.10.25): the answer and the ACK
+        /// came in either order, or the ACK-NAK came, or the timeout came. Every frame
+        /// goes to the poll and to the waiter. The order of ACK and answer is not fixed
+        /// by the document (3.5.1, 3.9, 3.10.25), so both orders must work. A read error
+        /// gives the error text and the outcome that was seen before it, if any.
+        fn await_poll(
+            &mut self,
+            poll: &mut ValGetPoll,
+        ) -> Result<ValGetResult, (Option<AckOutcome>, String)> {
             let mut buffer = [0u8; CHUNK_SIZE];
+            let mut seen = None;
             loop {
+                let count = self.link.read(&mut buffer).map_err(|error| (seen, error))?;
+                self.reader.push(&buffer[..count]);
                 while let Some(frame) = self.reader.next_frame() {
-                    if let Some(Ok(get)) = frame.decode::<ValGet>() {
-                        return Ok(Some(get));
+                    poll.on_frame(&frame);
+                    if let Some(outcome) = self.waiter.on_frame(&frame, self.start.elapsed()) {
+                        seen = Some(outcome);
+                        poll.on_outcome(outcome);
                     }
                 }
-                if self.start.elapsed() >= deadline {
-                    return Ok(None);
+                if let Some(outcome) = self.waiter.poll(self.start.elapsed()) {
+                    seen = Some(outcome);
+                    poll.on_outcome(outcome);
                 }
-                let count = self.link.read(&mut buffer)?;
-                self.reader.push(&buffer[..count]);
+                if let Some(result) = poll.result(self.start.elapsed()) {
+                    return Ok(result);
+                }
             }
         }
 
         /// Reads the kept values of the recorder keys from the RAM layer. Every error
-        /// text names the outcome of the poll (`valget_ack=`) and says that nothing
-        /// was written.
+        /// text names the outcome of the poll (`valget_ack=`) and says that no setting
+        /// was written (only the VALGET poll).
         fn keep_values(&mut self) -> Result<(AckOutcome, [RawValue; 2]), String> {
-            let before =
-                |error: String| format!("valget_ack=unknown: {error}; nothing was written");
-            self.send(&poll_frame()).map_err(before)?;
-            let mut answer: Option<ValGet> = None;
-            let outcome = self
-                .await_outcome(|frame| {
-                    if let Some(Ok(get)) = frame.decode::<ValGet>() {
-                        answer = Some(get);
-                    }
-                })
-                .map_err(before)?;
+            let before = |seen: Option<AckOutcome>, error: String| {
+                let outcome = seen.map_or("unknown".to_string(), |outcome| format!("{outcome:?}"));
+                format!("valget_ack={outcome}: {error}; {NO_SETTING_WRITTEN}")
+            };
+            self.send(&poll_frame())
+                .map_err(|error| before(None, error))?;
+            let mut poll = ValGetPoll::new(
+                RECORDER_GET_LAYER,
+                VALGET_POSITION,
+                self.start.elapsed(),
+                self.ack_timeout,
+            );
+            let result = self
+                .await_poll(&mut poll)
+                .map_err(|(seen, error)| before(seen, error))?;
+            let outcome = result.outcome;
             let fail =
-                |reason: String| format!("valget_ack={outcome:?}: {reason}; nothing was written");
+                |reason: String| format!("valget_ack={outcome:?}: {reason}; {NO_SETTING_WRITTEN}");
             if outcome == AckOutcome::Rejected {
                 return Err(fail("the receiver rejected the poll (ACK-NAK)".into()));
             }
-            if answer.is_none() && outcome == AckOutcome::Acked {
-                answer = self.wait_valget_answer().map_err(fail)?;
-            }
-            let answer = answer.ok_or_else(|| fail("no VALGET answer".into()))?;
-            if answer.layer != Layer::Ram {
-                return Err(fail(format!(
-                    "the VALGET answer is of layer {:?}",
-                    answer.layer
-                )));
-            }
+            let answer = result.answer.ok_or_else(|| {
+                fail(format!(
+                    "no VALGET answer of layer {RECORDER_GET_LAYER:?} at position {VALGET_POSITION}"
+                ))
+            })?;
             let find = |key: KeyId| {
                 answer
                     .items
@@ -480,6 +507,28 @@ mod recorder {
         }
     }
 
+    /// The text of the result of a restore that follows an enable with no answer. An
+    /// ACK-ACK or ACK-NAK of the restore cannot be told from a late answer of the
+    /// enable: both name class 0x06 and id 0x8a only (3.9).
+    fn describe_restore_after_silent_enable(result: &Result<AckOutcome, String>) -> String {
+        match result {
+            Ok(AckOutcome::Acked | AckOutcome::Rejected) => {
+                "restore sent; its ACK cannot be told from a late ACK of the enable (3.9)".into()
+            }
+            other => describe_restore(other),
+        }
+    }
+
+    /// Checks that the restore ended with an ACK-ACK. The error text names the outcome
+    /// and [`RAM_NOTE`], because the outputs may still be on.
+    pub(super) fn check_restore_acked(restore_ack: AckOutcome) -> Result<(), String> {
+        if restore_ack == AckOutcome::Acked {
+            Ok(())
+        } else {
+            Err(format!("restore_ack={restore_ack:?}; {RAM_NOTE}"))
+        }
+    }
+
     /// Records the raw stream of the receiver into `out` for `config.span`.
     ///
     /// Steps: poll the two keys (RAM), switch both outputs on (RAM), write every byte
@@ -520,7 +569,7 @@ mod recorder {
                 let restored = session.restore(kept);
                 return Err(format!(
                     "no ACK for the VALSET that switched the outputs on; {}; {}",
-                    describe_restore(&restored),
+                    describe_restore_after_silent_enable(&restored),
                     RAM_NOTE
                 ));
             }
@@ -557,7 +606,13 @@ mod recorder {
             }),
             (None, Err(error)) => Err(format!("restore failed: {error}; {RAM_NOTE}")),
             (Some(Stop::File(error)), restored) => {
-                Err(format!("{error}; {}", describe_restore(&restored)))
+                // The outputs are off again only when the restore has its ACK-ACK.
+                let note = if restored == Ok(AckOutcome::Acked) {
+                    String::new()
+                } else {
+                    format!("; {RAM_NOTE}")
+                };
+                Err(format!("{error}; {}{note}", describe_restore(&restored)))
             }
             (Some(Stop::Port(error)), restored) => Err(format!(
                 "{error}; {RAM_NOTE}; {}",
@@ -567,7 +622,7 @@ mod recorder {
     }
 }
 
-use recorder::{PortLink, RecordConfig, record};
+use recorder::{PortLink, RecordConfig, check_restore_acked, record};
 
 /// What the frame reader finds in a log.
 #[derive(Debug, Default)]
@@ -606,11 +661,15 @@ fn valid_record_name(name: &str) -> bool {
 }
 
 /// The decision on the exit code of `git check-ignore -q <log file>` (Q3: a receiver log
-/// never goes to Git). 0 (ignored) and 128 (not in a repository) allow the file; 1
-/// (Git would track it), any other code and no code (killed by a signal) refuse it.
-fn log_path_decision(exit_code: Option<i32>) -> Result<(), String> {
+/// never goes to Git). 0 (ignored) allows the file. 128 is a fatal error of Git for
+/// many reasons (for example "dubious ownership"), so it allows the file only when
+/// `outside_repository` is true: the folder is known not to be in a Git work tree. 1
+/// (Git would track it), 128 with `outside_repository` false, any other code and no code
+/// (killed by a signal) refuse the file.
+fn log_path_decision(exit_code: Option<i32>, outside_repository: bool) -> Result<(), String> {
     match exit_code {
-        Some(GIT_IGNORED) | Some(GIT_FATAL) => Ok(()),
+        Some(GIT_IGNORED) => Ok(()),
+        Some(GIT_FATAL) if outside_repository => Ok(()),
         Some(GIT_NOT_IGNORED) => Err(
             "Git would track this log file; receiver logs stay local and outside Git (Q3). \
              Put the folder under an ignored path such as testdata-local/"
@@ -622,17 +681,49 @@ fn log_path_decision(exit_code: Option<i32>) -> Result<(), String> {
     }
 }
 
+/// True when `git -C <folder> rev-parse --is-inside-work-tree` fails with the message
+/// "not a git repository": the folder is outside every repository. Any other failure
+/// (also "dubious ownership") and a start error of `git` give false. The message is
+/// read with `LC_ALL=C`, so that a translation does not hide it.
+fn folder_is_outside_repository(folder: &Path) -> bool {
+    let Ok(output) = std::process::Command::new("git")
+        .env("LC_ALL", "C")
+        .arg("-C")
+        .arg(folder)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+    else {
+        return false;
+    };
+    !output.status.success()
+        && String::from_utf8_lossy(&output.stderr).contains(GIT_NOT_A_REPOSITORY)
+}
+
 /// Refuses a log path that Git would track. It runs `git -C <folder> check-ignore -q
-/// <file>`. When `git` cannot be started the file is refused too.
+/// <file name>`: the name is relative to `folder`, so a relative `folder` cannot make
+/// Git read the path a second time. `file` must lie directly in `folder`; any other
+/// file is refused, because Git would check another file. When `git` cannot be started
+/// the file is refused too.
 fn check_log_path_ignored(folder: &Path, file: &Path) -> Result<(), String> {
+    if file.parent() != Some(folder) {
+        return Err(format!(
+            "the log path {} is not in the folder {}",
+            file.display(),
+            folder.display()
+        ));
+    }
+    let name = file
+        .file_name()
+        .ok_or_else(|| format!("the log path {} has no file name", file.display()))?;
     let status = std::process::Command::new("git")
         .arg("-C")
         .arg(folder)
         .args(["check-ignore", "-q"])
-        .arg(file)
+        .arg(name)
         .status()
         .map_err(|error| format!("cannot start git to check the log path (Q3): {error}"))?;
-    log_path_decision(status.code())
+    let outside = status.code() == Some(GIT_FATAL) && folder_is_outside_repository(folder);
+    log_path_decision(status.code(), outside)
 }
 
 /// Class and id of UBX-RXM-RAWX (UBX-22008968 R01, section 3.17.4).
@@ -680,6 +771,8 @@ fn receiver_record_raw_log() {
         ack_timeout: DEFAULT_ACK_TIMEOUT,
     };
     let report = record(&mut link, &mut out, &config).expect("record the log");
+    // First check after `record`: no panic before it may hide the state of the outputs.
+    check_restore_acked(report.restore_ack).unwrap_or_else(|error| panic!("{error}"));
     out.flush().expect("flush the log file");
     drop(out);
 
@@ -707,7 +800,6 @@ fn receiver_record_raw_log() {
 
     assert_eq!(report.bytes, data.len() as u64);
     assert_eq!(report.enable_ack, AckOutcome::Acked);
-    assert_eq!(report.restore_ack, AckOutcome::Acked);
     assert!(
         count_of(RXM_RAWX) * 100 >= seconds * MIN_RAWX_PERCENT,
         "RXM-RAWX count {} is below {MIN_RAWX_PERCENT} % of {seconds} s",
@@ -906,6 +998,8 @@ enum GetMode {
     MissingKey,
     /// No answer and no ACK.
     Silent,
+    /// ACK-ACK only; the next read finds the port gone.
+    AckThenBreak,
 }
 
 /// A receiver in memory: it answers CFG frames like the receiver (ACK-ACK, or VALGET
@@ -922,11 +1016,23 @@ struct FakeReceiver {
     reject_valset: bool,
     /// The first VALSET is applied but gets no ACK.
     silent_enable: bool,
+    /// The first VALSET is applied and gets no ACK in time; its ACK comes later, as soon
+    /// as the second VALSET is written (a late ACK has the same class and id, 3.9). The
+    /// second VALSET gets no ACK of its own.
+    late_enable_ack: bool,
+    /// Like `late_enable_ack`, but the late answer is an ACK-NAK.
+    late_enable_nak: bool,
+    /// The second VALSET is applied and gets no ACK.
+    silent_restore: bool,
+    /// The second VALSET is applied and gets an ACK-NAK.
+    reject_restore: bool,
     /// The port breaks as soon as the first VALSET is written (before any ACK).
     break_on_enable: bool,
     /// The port breaks at the first read while both outputs stream.
     break_while_streaming: bool,
     broken: bool,
+    /// The port breaks at the first read that finds no byte waiting.
+    break_when_empty: bool,
     valsets_seen: usize,
     streamed_bytes: usize,
 }
@@ -942,9 +1048,14 @@ impl FakeReceiver {
             get_mode: GetMode::AnswerThenAck,
             reject_valset: false,
             silent_enable: false,
+            late_enable_ack: false,
+            late_enable_nak: false,
+            silent_restore: false,
+            reject_restore: false,
             break_on_enable: false,
             break_while_streaming: false,
             broken: false,
+            break_when_empty: false,
             valsets_seen: 0,
             streamed_bytes: 0,
         }
@@ -979,6 +1090,10 @@ impl FakeReceiver {
 impl Link for FakeReceiver {
     fn read(&mut self, buffer: &mut [u8]) -> Result<usize, String> {
         if self.broken {
+            return Err("device removed".into());
+        }
+        if self.break_when_empty && self.inbox.is_empty() {
+            self.broken = true;
             return Err("device removed".into());
         }
         if self.streaming() && self.break_while_streaming && self.streamed_bytes > 0 {
@@ -1040,6 +1155,10 @@ impl Link for FakeReceiver {
                             self.inbox.extend(ack);
                         }
                         GetMode::Silent => {}
+                        GetMode::AckThenBreak => {
+                            self.inbox.extend(ack);
+                            self.break_when_empty = true;
+                        }
                     }
                 }
                 VALSET_ID => {
@@ -1060,6 +1179,18 @@ impl Link for FakeReceiver {
                         self.inbox.extend(nak);
                     } else if self.silent_enable && self.valsets_seen == 1 {
                         // Applied, no answer.
+                    } else if (self.late_enable_ack || self.late_enable_nak)
+                        && self.valsets_seen == 1
+                    {
+                        // Applied, the ACK comes after the second VALSET.
+                    } else if self.late_enable_ack && self.valsets_seen == 2 {
+                        self.inbox.extend(ack);
+                    } else if self.late_enable_nak && self.valsets_seen == 2 {
+                        self.inbox.extend(nak);
+                    } else if self.silent_restore && self.valsets_seen == 2 {
+                        // Applied, no answer.
+                    } else if self.reject_restore && self.valsets_seen == 2 {
+                        self.inbox.extend(nak);
                     } else {
                         self.inbox.extend(ack);
                     }
@@ -1141,7 +1272,7 @@ fn recorder_stops_with_the_poll_only_on_a_bad_valget() {
     let cases = [
         (GetMode::Silent, "no VALGET answer"),
         (GetMode::Nak, "rejected the poll"),
-        (GetMode::WrongLayer, "layer"),
+        (GetMode::WrongLayer, "no VALGET answer"),
         (GetMode::MissingKey, "no U1 value"),
     ];
     for (mode, text) in cases {
@@ -1151,7 +1282,11 @@ fn recorder_stops_with_the_poll_only_on_a_bad_valget() {
         let error = record(&mut receiver, &mut out, &test_config()).unwrap_err();
         assert!(error.contains(text), "{error}");
         assert!(error.contains("valget_ack="), "{error}");
-        assert!(error.contains("nothing was written"), "{error}");
+        assert!(
+            error.contains("no setting was written (only the VALGET poll)"),
+            "{error}"
+        );
+        assert!(!error.contains("nothing was written"), "{error}");
         assert_eq!(receiver.written, [expected_poll()], "{error}");
         assert!(out.is_empty());
     }
@@ -1236,7 +1371,11 @@ fn recorder_gives_the_values_back_at_once_when_the_enable_has_no_answer() {
     let mut out = Vec::new();
     let error = record(&mut receiver, &mut out, &test_config()).unwrap_err();
     assert!(error.contains("no ACK for the VALSET"), "{error}");
-    assert!(error.contains("restore_ack=Acked"), "{error}");
+    // The ACK of the restore cannot be told from a late ACK of the enable (R2-1).
+    assert!(
+        error.contains("restore sent; its ACK cannot be told"),
+        "{error}"
+    );
     // The restore was sent before any recording, and nothing was recorded.
     assert_eq!(
         receiver.written,
@@ -1244,6 +1383,103 @@ fn recorder_gives_the_values_back_at_once_when_the_enable_has_no_answer() {
     );
     assert!(out.is_empty());
     assert_eq!(receiver.ram, [4, 9]);
+}
+
+// R2-1 of RR-44: after an enable with no answer, the ACK of the restore cannot be told
+// from the late ACK of the enable (3.9). The fake receiver sends the ACK of the enable
+// after the timeout and gives the restore no ACK of its own.
+#[test]
+fn recorder_does_not_call_a_late_enable_ack_the_restore_ack() {
+    let mut receiver = FakeReceiver::new([4, 9]);
+    receiver.late_enable_ack = true;
+    let error = record(&mut receiver, &mut Vec::new(), &test_config()).unwrap_err();
+    assert!(error.contains("no ACK for the VALSET"), "{error}");
+    assert!(
+        error.contains("restore sent; its ACK cannot be told from a late ACK of the enable (3.9)"),
+        "{error}"
+    );
+    assert!(!error.contains("restore_ack=Acked"), "{error}");
+    assert!(error.contains(RAM_NOTE), "{error}");
+}
+
+// M1 of the review of RR-59: a late ACK-NAK of the enable is not the NAK of the restore
+// either (same class and id, 3.9).
+#[test]
+fn recorder_does_not_call_a_late_enable_nak_the_restore_nak() {
+    let mut receiver = FakeReceiver::new([4, 9]);
+    receiver.late_enable_nak = true;
+    let error = record(&mut receiver, &mut Vec::new(), &test_config()).unwrap_err();
+    assert!(
+        error.contains("restore sent; its ACK cannot be told from a late ACK of the enable (3.9)"),
+        "{error}"
+    );
+    assert!(!error.contains("restore_ack=Rejected"), "{error}");
+    assert!(error.contains(RAM_NOTE), "{error}");
+}
+
+// M2 of the review of RR-59 (R2-3): a write error of the poll. Nothing reaches the
+// link, and the text names the unknown outcome and says that no setting was written.
+#[test]
+fn recorder_poll_write_error_says_no_setting_was_written() {
+    let mut receiver = FakeReceiver::new([0, 0]);
+    receiver.broken = true;
+    let error = record(&mut receiver, &mut Vec::new(), &test_config()).unwrap_err();
+    assert!(error.contains("valget_ack=unknown"), "{error}");
+    assert!(error.contains("device removed"), "{error}");
+    assert!(
+        error.contains("no setting was written (only the VALGET poll)"),
+        "{error}"
+    );
+    assert!(receiver.written.is_empty());
+}
+
+// N5 of the review of RR-59: the port is gone after the ACK of the poll; the text keeps
+// the outcome that was seen.
+#[test]
+fn recorder_read_error_after_the_poll_ack_names_the_outcome() {
+    let mut receiver = FakeReceiver::new([0, 0]);
+    receiver.get_mode = GetMode::AckThenBreak;
+    let error = record(&mut receiver, &mut Vec::new(), &test_config()).unwrap_err();
+    assert!(error.contains("valget_ack=Acked"), "{error}");
+    assert!(error.contains("device removed"), "{error}");
+    assert!(error.contains("no setting was written"), "{error}");
+    assert_eq!(receiver.written, [expected_poll()]);
+}
+
+// R2-2 of RR-44: the text of the log-file error names the RAM state unless the restore
+// has its ACK-ACK.
+#[test]
+fn recorder_log_file_error_names_the_ram_state_unless_the_restore_is_acked() {
+    let mut receiver = FakeReceiver::new([2, 5]);
+    let error = record(&mut receiver, &mut FailingWriter, &test_config()).unwrap_err();
+    assert!(error.contains("restore_ack=Acked"), "{error}");
+    assert!(!error.contains(RAM_NOTE), "{error}");
+
+    let mut receiver = FakeReceiver::new([2, 5]);
+    receiver.silent_restore = true;
+    let error = record(&mut receiver, &mut FailingWriter, &test_config()).unwrap_err();
+    assert!(error.contains("restore_ack=NoAnswer"), "{error}");
+    assert!(error.contains(RAM_NOTE), "{error}");
+
+    let mut receiver = FakeReceiver::new([2, 5]);
+    receiver.reject_restore = true;
+    let error = record(&mut receiver, &mut FailingWriter, &test_config()).unwrap_err();
+    assert!(error.contains("restore_ack=Rejected"), "{error}");
+    assert!(error.contains(RAM_NOTE), "{error}");
+}
+
+// R2-2 of RR-44: the end-of-span check of the restore names the RAM state.
+#[test]
+fn restore_check_names_the_ram_state_unless_acked() {
+    assert_eq!(check_restore_acked(AckOutcome::Acked), Ok(()));
+    for outcome in [AckOutcome::NoAnswer, AckOutcome::Rejected] {
+        let error = check_restore_acked(outcome).unwrap_err();
+        assert!(
+            error.contains(&format!("restore_ack={outcome:?}")),
+            "{error}"
+        );
+        assert!(error.contains(RAM_NOTE), "{error}");
+    }
 }
 
 #[test]
@@ -1320,26 +1556,67 @@ fn record_name_stays_in_its_folder() {
 
 #[test]
 fn log_path_decision_follows_the_exit_code_of_git() {
-    // `git check-ignore -q`: 0 ignored, 1 not ignored, 128 fatal (not a repository).
-    assert_eq!(log_path_decision(Some(0)), Ok(()));
-    assert_eq!(log_path_decision(Some(128)), Ok(()));
-    let tracked = log_path_decision(Some(1)).unwrap_err();
-    assert!(tracked.contains("Q3"), "{tracked}");
-    for other in [Some(2), Some(127), Some(255), None] {
-        assert!(log_path_decision(other).is_err(), "{other:?}");
+    // `git check-ignore -q`: 0 ignored, 1 not ignored, 128 fatal. A fatal error allows
+    // the file only for a folder outside every work tree (R2-4 of RR-44).
+    for outside in [false, true] {
+        assert_eq!(log_path_decision(Some(0), outside), Ok(()));
+        let tracked = log_path_decision(Some(1), outside).unwrap_err();
+        assert!(tracked.contains("Q3"), "{tracked}");
+        for other in [Some(2), Some(127), Some(255), None] {
+            assert!(log_path_decision(other, outside).is_err(), "{other:?}");
+        }
     }
+    assert_eq!(log_path_decision(Some(128), true), Ok(()));
+    assert!(log_path_decision(Some(128), false).is_err());
 }
 
+// The folder of the next tests is the workspace root, with the ignored name `notes.md`
+// (the rule `*.md` of `.gitignore`) and the tracked-looking name `log.ubx`.
 #[test]
 fn log_path_check_refuses_a_path_that_git_would_track() {
-    // Needs `git` and a checkout (CI has both): the folder `testdata-local/` is ignored,
-    // and a new file in the root is not.
+    // Needs `git` and a checkout (CI has both).
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let ignored = root.join("testdata-local/ubx/x.ubx");
-    assert_eq!(check_log_path_ignored(&root, &ignored), Ok(()));
-    let tracked = root.join("log-that-git-would-track.ubx");
-    let error = check_log_path_ignored(&root, &tracked).unwrap_err();
+    assert_eq!(
+        check_log_path_ignored(&root, &root.join("notes.md")),
+        Ok(())
+    );
+    let error = check_log_path_ignored(&root, &root.join("log.ubx")).unwrap_err();
     assert!(error.contains("Q3"), "{error}");
+}
+
+// R2-4 of RR-44: a relative folder must not make Git read the file path twice. The test
+// runs in the folder of the crate, so `../..` is the workspace root.
+#[test]
+fn log_path_check_works_with_a_relative_folder() {
+    let folder = Path::new("../..");
+    assert_eq!(
+        check_log_path_ignored(folder, &folder.join("notes.md")),
+        Ok(())
+    );
+    let error = check_log_path_ignored(folder, &folder.join("log.ubx")).unwrap_err();
+    assert!(error.contains("Q3"), "{error}");
+}
+
+// R2-4 of RR-44: a folder in no repository allows the file (exit code 128, and
+// `rev-parse` says "not a git repository"); a path with no file name is refused.
+#[test]
+fn log_path_check_allows_a_folder_outside_every_repository() {
+    // The folder of temporary files is outside a repository on the CI machines.
+    let folder = std::env::temp_dir();
+    assert!(folder_is_outside_repository(&folder));
+    assert_eq!(
+        check_log_path_ignored(&folder, &folder.join("x.ubx")),
+        Ok(())
+    );
+    // A folder inside the work tree is not outside.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    assert!(!folder_is_outside_repository(&root));
+    assert!(check_log_path_ignored(&root, Path::new("..")).is_err());
+    // N4 of the review of RR-59: a file in another folder is refused, also when the
+    // name alone would be ignored (`notes.md` in the root).
+    let other = root.join("crates").join("notes.md");
+    let error = check_log_path_ignored(&root, &other).unwrap_err();
+    assert!(error.contains("is not in the folder"), "{error}");
 }
 
 #[test]

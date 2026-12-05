@@ -128,7 +128,8 @@ const RAW_ROUND_TOLERANCE: f64 = 1e-6;
 
 /// Factor of the relative part of the tolerance, in units of `f64::EPSILON` times the
 /// size of the scaled value: the error of `value / scale` is about half of that unit
-/// per operation, so 4 covers the division with a margin. Own choice, `untested`.
+/// per operation, so 4 covers the division with a margin. Own choice, `untested`. It is
+/// used only when the key has a scale (`scale` is `Some`).
 const RAW_ROUND_RELATIVE: f64 = 4.0;
 
 /// Size of a Key ID in bytes (6.2: a Key ID is a 32-bit integer; 6.5: the key comes
@@ -427,9 +428,9 @@ impl KeyInfo {
     /// `untested`), so that the error of `value / scale` of an 8-byte type does not
     /// refuse a good value. The second part applies only when `scale` is `Some`; without
     /// a scale the tolerance is a millionth of a raw unit. With a scale, a scaled value of
-    /// size 2^49 or more is rounded to the nearest integer. The rounding is exact (a tie goes away from zero). Every
-    /// integer up to 2^53 is exact in an `f64`; above it only multiples of 2, 4, ...
-    /// can be given.
+    /// size 2^49 or more is rounded to the nearest integer. The rounding is exact (a tie
+    /// goes away from zero). Every integer up to 2^53 is exact in an `f64`; above it only
+    /// multiples of 2, 4, ... can be given.
     pub fn raw_from_number(&self, value: f64) -> Result<RawValue, Error> {
         let scaled = value / self.scale.unwrap_or(1.0);
         if !scaled.is_finite() {
@@ -763,7 +764,7 @@ pub enum ResetMode {
     HardwareImmediate,
     /// 0x01: controlled software reset.
     Software,
-    /// 0x02: controlled software reset of the GNSS part only. The USB port stays open.
+    /// 0x02: controlled software reset of the GNSS part only.
     SoftwareGnssOnly,
     /// 0x04: hardware reset (watchdog) after shutdown.
     HardwareAfterShutdown,
@@ -946,6 +947,101 @@ impl AckWaiter {
     /// [`SIGNAL_SETTLE`] time after a CFG-SIGNAL write is over.
     pub fn ready(&self, now: Duration) -> bool {
         self.pending.is_none() && now >= self.hold_until
+    }
+}
+
+/// The end of one UBX-CFG-VALGET poll, given by [`ValGetPoll::result`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValGetResult {
+    /// The answer of the receiver (3.10.25.2), or `None` when none was taken.
+    pub answer: Option<ValGet>,
+    /// How the wait for the UBX-ACK-ACK or UBX-ACK-NAK of the poll ended (3.9).
+    pub outcome: AckOutcome,
+}
+
+/// One open UBX-CFG-VALGET poll (3.10.25): it holds the answer and the outcome of the
+/// [`AckWaiter`] until the poll is complete.
+///
+/// The type does no input or output and reads no clock: the caller gives the time as a
+/// [`Duration`] since any fixed start, like for [`AckWaiter`]. The caller:
+///
+/// 1. sends the poll made by [`valget`], calls [`AckWaiter::sent`] and makes the poll
+///    with [`ValGetPoll::new`] at the same time, with the timeout of the waiter;
+/// 2. gives every received frame to [`ValGetPoll::on_frame`] and to the waiter, calls
+///    [`AckWaiter::poll`] from time to time, and gives each outcome of the waiter to
+///    [`ValGetPoll::on_outcome`];
+/// 3. sends no next frame until [`ValGetPoll::result`] gives `Some`, also after the
+///    UBX-ACK-ACK: the receiver may send the answer after its ACK, and 3.10.25 does
+///    not fix the order of the two.
+///
+/// The poll is complete when the answer and the UBX-ACK-ACK came, in either order; when
+/// the UBX-ACK-NAK came; when the waiter gave [`AckOutcome::NoAnswer`], with or without
+/// an answer; or when the UBX-ACK-ACK came without an answer and the deadline of the
+/// poll is over (the waiter gives no `NoAnswer` after an ACK, so this case ends the
+/// poll; the answer may be lost or may not exist).
+///
+/// An answer is taken when its layer and position are those of the poll. A late answer
+/// of an earlier poll with the same layer and position is taken too, so a caller marks
+/// the result as not certain when an earlier poll of the session ended without its
+/// answer, and its `outcome` is not certain when an earlier UBX-CFG-VALGET ended with
+/// [`AckOutcome::NoAnswer`]: its late ACK has the same class and id (3.9). Without an
+/// outcome the result stays `None`; a caller that never calls [`AckWaiter::poll`] never
+/// sees the end of a poll with no ACK.
+#[derive(Clone, Debug)]
+pub struct ValGetPoll {
+    layer: Layer,
+    position: u16,
+    deadline: Duration,
+    answer: Option<ValGet>,
+    outcome: Option<AckOutcome>,
+}
+
+impl ValGetPoll {
+    /// A poll of `layer` with `position`, sent at `now`. Give it the timeout of the
+    /// waiter; the poll then ends at the latest at `now + timeout`, when the caller
+    /// calls [`AckWaiter::poll`] and gives the poll its outcome.
+    pub fn new(layer: Layer, position: u16, now: Duration, timeout: Duration) -> ValGetPoll {
+        ValGetPoll {
+            layer,
+            position,
+            deadline: now.saturating_add(timeout),
+            answer: None,
+            outcome: None,
+        }
+    }
+
+    /// Takes a received frame. Returns true when it is the answer of this poll: a
+    /// CFG-VALGET of version 1 with the layer and the position of the poll, and no
+    /// answer was taken before. Every other frame is not taken.
+    pub fn on_frame(&mut self, frame: &Frame) -> bool {
+        if self.answer.is_some() {
+            return false;
+        }
+        match frame.decode::<ValGet>() {
+            Some(Ok(answer)) if answer.layer == self.layer && answer.position == self.position => {
+                self.answer = Some(answer);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Takes the outcome that [`AckWaiter`] gave for this poll.
+    pub fn on_outcome(&mut self, outcome: AckOutcome) {
+        self.outcome = Some(outcome);
+    }
+
+    /// The result when the poll is complete at `now`, else `None`.
+    pub fn result(&self, now: Duration) -> Option<ValGetResult> {
+        let outcome = self.outcome?;
+        let complete = match outcome {
+            AckOutcome::Rejected | AckOutcome::NoAnswer => true,
+            AckOutcome::Acked => self.answer.is_some() || now >= self.deadline,
+        };
+        complete.then(|| ValGetResult {
+            answer: self.answer.clone(),
+            outcome,
+        })
     }
 }
 
@@ -1468,7 +1564,7 @@ mod tests {
     // eight). The table is the doc text, the check is every key of `keys`.
     #[test]
     fn every_key_has_size_bits_that_fit_its_kind() {
-        assert!(keys::ALL.len() == 39);
+        assert_eq!(keys::ALL.len(), 41);
         for info in keys::ALL {
             assert_eq!(info.id.size(), Some(info.kind.size()), "{}", info.name);
         }
@@ -1891,5 +1987,264 @@ mod tests {
         assert_eq!(reader.next_frame().unwrap(), rate_write());
         assert_eq!(reader.next_frame().unwrap().id(), 0x04);
         assert_eq!(reader.stats().bad_checksums, 0);
+    }
+
+    // Source of the key tests: UBX-22008968 R01, 6.9.28 Table 51 (page 267): CFG-TMODE-MODE
+    // 0x20030001 E1; 6.9.8 Table 16 (page 232): CFG-ITFM-ENABLE 0x1041000d L.
+    #[test]
+    fn time_mode_and_jamming_monitor_keys() {
+        assert_eq!(keys::TMODE_MODE.name, "CFG-TMODE-MODE");
+        assert_eq!(keys::TMODE_MODE.id, KeyId::new(0x2003_0001));
+        assert_eq!(keys::TMODE_MODE.kind, ValueKind::E1);
+        assert_eq!(keys::ITFM_ENABLE.name, "CFG-ITFM-ENABLE");
+        assert_eq!(keys::ITFM_ENABLE.id, KeyId::new(0x1041_000d));
+        assert_eq!(keys::ITFM_ENABLE.kind, ValueKind::L);
+        assert!(keys::ALL.contains(&keys::TMODE_MODE));
+        assert!(keys::ALL.contains(&keys::ITFM_ENABLE));
+    }
+
+    // Source of the value names: the Constant and Value columns of Table 23 (DGNSSMODE,
+    // 6.9.13, page 256), Table 25 (FIXMODE, 6.9.14, page 258), Table 27 (DYNMODEL,
+    // 6.9.14, page 258) and Table 52 (TMODE-MODE, 6.9.28, page 268), written by hand.
+    // The page is the number in the footer "Page N of 305", which is also the number of
+    // the page in the PDF file.
+    type ValueName = (u64, &'static str);
+
+    #[test]
+    fn value_names_of_the_four_keys() {
+        let tables: [(KeyInfo, &[ValueName], u64); 4] = [
+            (
+                keys::NAVHPG_DGNSSMODE,
+                &[(2, "RTK_FLOAT"), (3, "RTK_FIXED")],
+                0,
+            ),
+            (
+                keys::NAVSPG_FIXMODE,
+                &[(1, "2DONLY"), (2, "3DONLY"), (3, "AUTO")],
+                0,
+            ),
+            (
+                keys::NAVSPG_DYNMODEL,
+                &[
+                    (0, "PORT"),
+                    (2, "STAT"),
+                    (3, "PED"),
+                    (4, "AUTOMOT"),
+                    (5, "SEA"),
+                    (6, "AIR1"),
+                    (7, "AIR2"),
+                    (8, "AIR4"),
+                    (9, "WRIST"),
+                    (10, "BIKE"),
+                    (11, "MOWER"),
+                    (12, "ESCOOTER"),
+                ],
+                1,
+            ),
+            (
+                keys::TMODE_MODE,
+                &[(0, "DISABLED"), (1, "SURVEY_IN"), (2, "FIXED")],
+                3,
+            ),
+        ];
+        for (info, pairs, unlisted) in tables {
+            assert_eq!(keys::value_names(info.id), pairs, "{}", info.name);
+            for (value, name) in pairs {
+                assert_eq!(
+                    keys::value_name(info.id, *value),
+                    Some(*name),
+                    "{}",
+                    info.name
+                );
+            }
+            assert_eq!(keys::value_name(info.id, unlisted), None, "{}", info.name);
+        }
+        assert!(keys::value_names(keys::RATE_MEAS.id).is_empty());
+        assert_eq!(keys::value_name(keys::RATE_MEAS.id, 0), None);
+        assert_eq!(keys::value_name(keys::SIGNAL_GPS_ENA.id, 1), None);
+    }
+
+    // Source: 6.9.23 (page 265: the signal enable items are governed by their
+    // constellation enable item) and Table 45 (page 265: the Key IDs), written by hand.
+    #[test]
+    fn constellation_of_each_signal_key() {
+        let pairs: [(u32, u32); 12] = [
+            (0x1031_0001, 0x1031_001f), // GPS_L1CA_ENA, GPS_ENA
+            (0x1031_0003, 0x1031_001f), // GPS_L2C_ENA, GPS_ENA
+            (0x1031_0005, 0x1031_0020), // SBAS_L1CA_ENA, SBAS_ENA
+            (0x1031_0007, 0x1031_0021), // GAL_E1_ENA, GAL_ENA
+            (0x1031_000a, 0x1031_0021), // GAL_E5B_ENA, GAL_ENA
+            (0x1031_000d, 0x1031_0022), // BDS_B1_ENA, BDS_ENA
+            (0x1031_000e, 0x1031_0022), // BDS_B2_ENA, BDS_ENA
+            (0x1031_0012, 0x1031_0024), // QZSS_L1CA_ENA, QZSS_ENA
+            (0x1031_0014, 0x1031_0024), // QZSS_L1S_ENA, QZSS_ENA
+            (0x1031_0015, 0x1031_0024), // QZSS_L2C_ENA, QZSS_ENA
+            (0x1031_0018, 0x1031_0025), // GLO_L1_ENA, GLO_ENA
+            (0x1031_001a, 0x1031_0025), // GLO_L2_ENA, GLO_ENA
+        ];
+        for (signal, constellation) in pairs {
+            assert_eq!(
+                keys::constellation_enable(KeyId::new(signal)),
+                Some(KeyId::new(constellation)),
+                "{signal:#x}"
+            );
+        }
+        for id in [
+            0x1031_001f,
+            0x1031_0020,
+            0x1031_0021,
+            0x1031_0022,
+            0x1031_0024,
+            0x1031_0025,
+        ] {
+            assert_eq!(keys::constellation_enable(KeyId::new(id)), None, "{id:#x}");
+        }
+        assert_eq!(keys::constellation_enable(keys::RATE_MEAS.id), None);
+    }
+
+    // Source of the poll tests: 3.10.25.2 (page 96; answer payload: version 1, layer U1,
+    // position U2, then cfgData, 6.5), 3.9.1 (page 62, ACK-ACK) and 3.9.2 (page 63,
+    // ACK-NAK) and the rule of the poll type. The answer holds
+    // CFG-TMODE-MODE (0x20030001, E1) = `mode`; the polls ask for RAM at position 0
+    // unless a test says otherwise, so that layer (byte) and position differ per case.
+    fn answer(layer: u8, position: u16, mode: u8) -> Frame {
+        let [low, high] = position.to_le_bytes();
+        let payload = vec![0x01, layer, low, high, 0x01, 0x00, 0x03, 0x20, mode];
+        Frame::new(0x06, 0x8b, payload).unwrap()
+    }
+
+    fn ram_poll() -> ValGetPoll {
+        // Sent at 100 ms with the timeout of 2000 ms: the deadline is 2100 ms.
+        ValGetPoll::new(Layer::Ram, 0, ms(100), TIMEOUT)
+    }
+
+    fn mode_answer(layer: Layer, position: u16, mode: u64) -> ValGet {
+        ValGet {
+            layer,
+            position,
+            items: vec![(keys::TMODE_MODE.id, raw(ValueSize::One, mode))],
+        }
+    }
+
+    #[test]
+    fn poll_answer_then_ack() {
+        let mut poll = ram_poll();
+        assert!(poll.on_frame(&answer(0, 0, 2)));
+        assert_eq!(poll.result(ms(150)), None);
+        poll.on_outcome(AckOutcome::Acked);
+        assert_eq!(
+            poll.result(ms(150)),
+            Some(ValGetResult {
+                answer: Some(mode_answer(Layer::Ram, 0, 2)),
+                outcome: AckOutcome::Acked,
+            })
+        );
+    }
+
+    #[test]
+    fn poll_ack_then_answer() {
+        let mut poll = ram_poll();
+        poll.on_outcome(AckOutcome::Acked);
+        // The ACK came first: the poll stays open before the deadline.
+        assert_eq!(poll.result(ms(150)), None);
+        assert!(poll.on_frame(&answer(0, 0, 1)));
+        assert_eq!(
+            poll.result(ms(160)),
+            Some(ValGetResult {
+                answer: Some(mode_answer(Layer::Ram, 0, 1)),
+                outcome: AckOutcome::Acked,
+            })
+        );
+    }
+
+    #[test]
+    fn poll_nak_ends_the_poll() {
+        let mut poll = ram_poll();
+        poll.on_outcome(AckOutcome::Rejected);
+        assert_eq!(
+            poll.result(ms(120)),
+            Some(ValGetResult {
+                answer: None,
+                outcome: AckOutcome::Rejected
+            })
+        );
+    }
+
+    #[test]
+    fn poll_no_answer_with_and_without_an_answer() {
+        let mut poll = ram_poll();
+        assert!(poll.on_frame(&answer(0, 0, 2)));
+        poll.on_outcome(AckOutcome::NoAnswer);
+        assert_eq!(
+            poll.result(ms(2100)),
+            Some(ValGetResult {
+                answer: Some(mode_answer(Layer::Ram, 0, 2)),
+                outcome: AckOutcome::NoAnswer,
+            })
+        );
+        let mut poll = ram_poll();
+        assert_eq!(poll.result(ms(2100)), None);
+        poll.on_outcome(AckOutcome::NoAnswer);
+        assert_eq!(
+            poll.result(ms(2100)),
+            Some(ValGetResult {
+                answer: None,
+                outcome: AckOutcome::NoAnswer
+            })
+        );
+    }
+
+    #[test]
+    fn poll_ignores_an_answer_of_another_layer_or_position() {
+        let mut poll = ram_poll();
+        assert!(!poll.on_frame(&answer(1, 0, 1))); // BBR, not RAM
+        assert!(!poll.on_frame(&answer(0, 1, 2))); // position 1, not 0
+        poll.on_outcome(AckOutcome::Acked);
+        assert_eq!(poll.result(ms(2099)), None);
+        // The poll with a position takes only that position.
+        let mut poll = ValGetPoll::new(Layer::Flash, 7, ms(0), TIMEOUT);
+        assert!(!poll.on_frame(&answer(0, 7, 1)));
+        assert!(!poll.on_frame(&answer(2, 0, 1)));
+        assert!(poll.on_frame(&answer(2, 7, 1)));
+    }
+
+    // The deadline rule: an ACK-ACK with no answer completes the poll at the deadline.
+    #[test]
+    fn poll_ack_without_answer_ends_at_the_deadline() {
+        let mut poll = ram_poll();
+        poll.on_outcome(AckOutcome::Acked);
+        assert_eq!(poll.result(ms(2099)), None);
+        let want = ValGetResult {
+            answer: None,
+            outcome: AckOutcome::Acked,
+        };
+        assert_eq!(poll.result(ms(2100)), Some(want.clone()));
+        assert_eq!(poll.result(ms(2101)), Some(want));
+    }
+
+    #[test]
+    fn poll_ignores_other_frames_and_a_second_answer() {
+        let mut poll = ram_poll();
+        // The poll itself (version 0), a payload that ends inside the value (CFG-RATE-MEAS,
+        // 0x30210001, has 2 bytes and 1 follows), a frame of another id and an ACK are not
+        // answers.
+        let own = valget(Layer::Ram, 0, &[keys::TMODE_MODE.id]).unwrap();
+        assert!(!poll.on_frame(&own));
+        let cut = Frame::new(
+            0x06,
+            0x8b,
+            vec![0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x21, 0x30, 0xc8],
+        )
+        .unwrap();
+        assert!(!poll.on_frame(&cut));
+        assert!(!poll.on_frame(&ack(0x06, 0x8b)));
+        assert!(!poll.on_frame(&Frame::new(0x06, 0x8a, vec![0x01, 0x00, 0x00, 0x00]).unwrap()));
+        assert!(poll.on_frame(&answer(0, 0, 1)));
+        assert!(!poll.on_frame(&answer(0, 0, 2)));
+        poll.on_outcome(AckOutcome::Acked);
+        assert_eq!(
+            poll.result(ms(200)).and_then(|result| result.answer),
+            Some(mode_answer(Layer::Ram, 0, 1))
+        );
     }
 }
