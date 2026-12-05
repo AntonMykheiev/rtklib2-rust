@@ -16,7 +16,8 @@
 //! not tell which one was answered.
 //!
 //! Layers (6.3): RAM acts at once and is lost at power off; BBR and Flash are loaded
-//! into RAM after a restart; Default is read only. The receiver builds the RAM layer
+//! into RAM after a restart; BBR is kept over a power cycle only while a battery
+//! backup supply is present during the off period; Default is read only. The receiver builds the RAM layer
 //! from the lower layers only when the processor leaves reset (6.7).
 //!
 //! ```
@@ -119,10 +120,20 @@ const KEY_ITEM_MASK: u32 = 0x0fff;
 /// keys of 6.9.23.
 const GROUP_SIGNAL: u8 = 0x31;
 
-/// Largest difference between the scaled value and the nearest raw integer that
-/// [`KeyInfo::raw_from_number`] accepts, in raw units. Own choice: it only has to be
-/// above the rounding error of `value / scale` and far below 0.5.
+/// Smallest value of the largest difference between the scaled value and the nearest
+/// raw integer that [`KeyInfo::raw_from_number`] accepts, in raw units. Own choice,
+/// `untested`: it only has to be above the rounding error of `value / scale` for small
+/// raw values and far below 0.5.
 const RAW_ROUND_TOLERANCE: f64 = 1e-6;
+
+/// Factor of the relative part of the tolerance, in units of `f64::EPSILON` times the
+/// size of the scaled value: the error of `value / scale` is about half of that unit
+/// per operation, so 4 covers the division with a margin. Own choice, `untested`.
+const RAW_ROUND_RELATIVE: f64 = 4.0;
+
+/// Size of a Key ID in bytes (6.2: a Key ID is a 32-bit integer; 6.5: the key comes
+/// before the value in a configuration data pair).
+const KEY_LEN: usize = 4;
 
 /// Bits in a byte, for the width of a value.
 const BITS_PER_BYTE: u32 = 8;
@@ -396,8 +407,11 @@ impl KeyInfo {
     /// The boolean of a raw value (type L). Returns [`Error::Ubx`] for another type or
     /// a value of another size.
     pub fn to_bool(&self, raw: RawValue) -> Result<bool, Error> {
-        if self.kind != ValueKind::L || raw.size != ValueSize::Bit {
+        if self.kind != ValueKind::L {
             return Err(error(ID_VALGET, "the key is not of type L"));
+        }
+        if raw.size != ValueSize::Bit {
+            return Err(error(ID_VALGET, "the value has another size than the type"));
         }
         Ok(raw.bits == 1)
     }
@@ -406,9 +420,14 @@ impl KeyInfo {
     /// nearest integer for an integer type.
     ///
     /// Returns [`Error::Ubx`] for type L, for a number that is not finite, for an
-    /// integer type when the scaled number is not an integer (more than a millionth of a
-    /// raw unit away from one) or does not fit the type, and for R4 when the result is
-    /// not a finite `f32`. A U8 or I8 value above 2^53 is not exact in an `f64`.
+    /// integer type when the scaled number is not an integer or does not fit the type,
+    /// and for R4 when the result is not a finite `f32`. "Is an integer" means: the
+    /// distance to the nearest integer is at most the larger of a millionth of a raw
+    /// unit and 4 times `f64::EPSILON` of the size of the scaled number (a start value,
+    /// `untested`), so that the error of `value / scale` of an 8-byte type does not
+    /// refuse a good value. The rounding is exact (a tie goes away from zero). Every
+    /// integer up to 2^53 is exact in an `f64`; above it only multiples of 2, 4, ...
+    /// can be given.
     pub fn raw_from_number(&self, value: f64) -> Result<RawValue, Error> {
         let scaled = value / self.scale.unwrap_or(1.0);
         if !scaled.is_finite() {
@@ -430,13 +449,14 @@ impl KeyInfo {
                 if scaled.abs() >= TWO_POW_64 {
                     return Err(error(ID_VALSET, "the number does not fit the type"));
                 }
-                // Round half away from zero; `as` cuts toward zero.
-                let nearest = if scaled >= 0.0 {
-                    (scaled + 0.5) as i128
-                } else {
-                    (scaled - 0.5) as i128
-                };
-                if (nearest as f64 - scaled).abs() > RAW_ROUND_TOLERANCE {
+                // Round half away from zero without an addition that could round: `as`
+                // cuts toward zero, and the fraction is exact (|scaled| < 2^64).
+                let cut = scaled as i128;
+                let frac = scaled - cut as f64;
+                let nearest = cut + i128::from(frac >= 0.5) - i128::from(frac <= -0.5);
+                let tolerance =
+                    RAW_ROUND_TOLERANCE.max(scaled.abs() * RAW_ROUND_RELATIVE * f64::EPSILON);
+                if (nearest as f64 - scaled).abs() > tolerance {
                     return Err(error(
                         ID_VALSET,
                         "the number is not a multiple of the scale",
@@ -460,7 +480,7 @@ impl KeyInfo {
     /// The number of a raw value, in the unit of the key: the raw value (signed for I
     /// types) times the scale. Returns [`Error::Ubx`] for type L and for a raw value
     /// whose size is not the size of the type. A U8 or I8 value above 2^53 is rounded
-    /// in an `f64`.
+    /// in an `f64` (every integer up to 2^53 is exact).
     pub fn to_number(&self, raw: RawValue) -> Result<f64, Error> {
         let size = self.kind.size();
         if raw.size != size {
@@ -487,7 +507,8 @@ impl KeyInfo {
 pub struct Layers {
     /// RAM: acts at once. VALDEL does not accept it.
     pub ram: bool,
-    /// BBR: acts after a restart.
+    /// BBR: acts after a restart; kept over a power cycle only while a battery backup
+    /// supply is present during the off period (6.3).
     pub bbr: bool,
     /// Flash: acts after a restart, when the module has a usable flash.
     pub flash: bool,
@@ -657,7 +678,7 @@ impl<'a> CfgData<'a> {
         let size = key
             .size()
             .ok_or_else(|| self.fields.error("key has no valid size bits"))?;
-        let value_at = self.offset + 4;
+        let value_at = self.offset + KEY_LEN;
         let value = RawValue::read(&self.fields, value_at, size)
             .map_err(|_| self.fields.error("cfgData ends inside a value"))?;
         Ok((key, value, value_at + size.bytes()))
@@ -809,9 +830,22 @@ struct Pending {
 ///
 /// One message is open at a time, because an ACK names only class and id. Frames of
 /// class CFG wait for an answer, except UBX-CFG-RST (3.10.19); a frame of another class
-/// does not wait. A VALGET poll that succeeds is answered with the [`ValGet`] frame;
-/// whether the receiver also sends an UBX-ACK-ACK for it is `untested`, so the caller
-/// can take the [`ValGet`] frame as the answer and drop the waiter.
+/// does not wait. The receiver answers every message of class CFG with an UBX-ACK-ACK
+/// or UBX-ACK-NAK (3.5.1), so the waiter waits for the ACK of a VALGET like for any
+/// other CFG message; that the real receiver sends it after a successful VALGET is
+/// `untested`. The caller keeps the waiter until [`on_frame`](AckWaiter::on_frame) or
+/// [`poll`](AckWaiter::poll) gives an outcome: a late ACK of a first VALGET would
+/// otherwise be taken as the answer of a second one (same class and id).
+///
+/// Facts for the caller:
+///
+/// - `on_frame` does not look at the deadline: a matching ACK that comes after it is
+///   still accepted when [`poll`](AckWaiter::poll) was not called first.
+/// - After [`AckOutcome::NoAnswer`] of a CFG-SIGNAL write there is no hold: the
+///   [`SIGNAL_SETTLE`] time starts only after an ACK-ACK.
+/// - [`sent`](AckWaiter::sent) does not look at the hold; the caller checks
+///   [`ready`](AckWaiter::ready) before it sends.
+/// - `sent` refuses every frame, of any class, while a message waits.
 ///
 /// After the UBX-ACK-ACK of a VALSET that has a CFG-SIGNAL key (6.9.23), the receiver
 /// resets its GNSS part, and [`ready`](AckWaiter::ready) stays false for
@@ -1353,6 +1387,7 @@ mod tests {
         }
     }
 
+    // Source: 6.2 (the entire 32-bit value is the unique Key ID).
     // The names and the Key IDs are all different.
     #[test]
     fn keys_are_unique() {
@@ -1449,6 +1484,38 @@ mod tests {
         assert_eq!(cno.to_number(raw(ValueSize::One, 0xfb)).unwrap(), 251.0);
     }
 
+    // Source: 6.2 (I2: signed little-endian 16-bit, two's complement): raw 0x8000 is
+    // -32768 and 0x7fff is 32767 (hand-written). A tie x.5 rounds away from zero in
+    // both signs. 2^52 + 1 is exact in an `f64` (hand-written) and must not change.
+    #[test]
+    fn i2_sign_extension_ties_and_wide_values() {
+        let info = |kind| KeyInfo {
+            name: "TEST",
+            id: KeyId::new(0x3000_0001),
+            kind,
+            scale: None,
+            unit: None,
+        };
+        let i2 = info(ValueKind::I2);
+        assert_eq!(i2.to_number(raw(ValueSize::Two, 0x8000)).unwrap(), -32768.0);
+        assert_eq!(i2.to_number(raw(ValueSize::Two, 0x7fff)).unwrap(), 32767.0);
+        // A tie is not a multiple of the scale: refused in both signs, never a panic.
+        assert!(i2.raw_from_number(2.5).is_err());
+        assert!(i2.raw_from_number(-2.5).is_err());
+        let u8 = info(ValueKind::U8);
+        let odd = 4_503_599_627_370_497u64; // 2^52 + 1
+        assert_eq!(u8.raw_from_number(odd as f64).unwrap().bits(), odd);
+        let i8 = info(ValueKind::I8);
+        assert_eq!(
+            i8.raw_from_number(-(odd as f64)).unwrap().bits(),
+            odd.wrapping_neg()
+        );
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(u8.raw_from_number(bad), Err(Error::Ubx { .. })));
+        }
+        assert!(matches!(u8.raw_from_number(1e300), Err(Error::Ubx { .. })));
+    }
+
     // Source: 6.2 (I4, R4, R8 and the wide types are stored little-endian; R4 and R8 are
     // IEEE 754). Synthetic keys of the sizes that `keys` does not hold.
     #[test]
@@ -1495,6 +1562,7 @@ mod tests {
         assert_eq!(u8.raw_from_number(4_294_967_296.0).unwrap().bits(), 1 << 32);
     }
 
+    // Source: 6.2 (type L: a single-bit boolean, stored as U1).
     #[test]
     fn booleans() {
         let info = keys::SIGNAL_GPS_ENA;
@@ -1506,6 +1574,9 @@ mod tests {
         assert!(keys::RATE_MEAS.raw_from_bool(true).is_err());
         assert!(keys::RATE_MEAS.to_bool(raw(ValueSize::Two, 1)).is_err());
         assert!(info.to_bool(raw(ValueSize::One, 1)).is_err());
+        // An L key with a value of another size is refused for its own reason.
+        let wrong_size = info.to_bool(raw(ValueSize::One, 1)).unwrap_err();
+        assert!(wrong_size.to_string().contains("another size"));
         assert!(info.raw_from_number(1.0).is_err());
         assert!(info.to_number(raw(ValueSize::Bit, 1)).is_err());
     }
@@ -1721,6 +1792,8 @@ mod tests {
         assert!(waiter.ready(ms(30)));
     }
 
+    // Source: 3.2 (frame layout) and 3.4 (checksum) read by the `FrameReader` of
+    // `frame.rs`.
     #[test]
     fn frame_bytes_survive_a_reader() {
         // The frames of this module are good frames for the reader of the module.
