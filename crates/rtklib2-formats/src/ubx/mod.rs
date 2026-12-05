@@ -57,6 +57,7 @@ pub fn message_name(class: u8, id: u8) -> Option<&'static str> {
     use mon::{MonRf, MonVer};
     use nav::{NavDop, NavHpPosLlh, NavPvt};
     use nav_sat::{NavSat, NavSig};
+    use rawx::Rawx;
     use sfrbx::Sfrbx;
 
     // One row per library type with `impl Message`. A task that adds such a type adds
@@ -72,6 +73,7 @@ pub fn message_name(class: u8, id: u8) -> Option<&'static str> {
         (NavDop::CLASS, NavDop::ID, NavDop::NAME),
         (NavSat::CLASS, NavSat::ID, NavSat::NAME),
         (NavSig::CLASS, NavSig::ID, NavSig::NAME),
+        (Rawx::CLASS, Rawx::ID, Rawx::NAME),
         (Sfrbx::CLASS, Sfrbx::ID, Sfrbx::NAME),
     ];
     names
@@ -88,10 +90,10 @@ mod tests {
     // ACK-ACK 05 01 (3.9.1), ACK-NAK 05 00 (3.9.2), CFG-VALGET 06 8b (3.10.25),
     // MON-RF 0a 38 (3.14.9), MON-VER 0a 04 (3.14.15), NAV-DOP 01 04 (3.15.3),
     // NAV-HPPOSLLH 01 14 (3.15.7), NAV-PVT 01 07 (3.15.13), NAV-SAT 01 35 (3.15.16),
-    // NAV-SIG 01 43 (3.15.18), RXM-SFRBX 02 13 (3.17.9).
+    // NAV-SIG 01 43 (3.15.18), RXM-RAWX 02 15 (3.17.6), RXM-SFRBX 02 13 (3.17.9).
     #[test]
     fn names_of_decoded_messages() {
-        let expected: [(u8, u8, &str); 11] = [
+        let expected: [(u8, u8, &str); 12] = [
             (0x05, 0x01, "ACK-ACK"),
             (0x05, 0x00, "ACK-NAK"),
             (0x06, 0x8b, "CFG-VALGET"),
@@ -102,6 +104,7 @@ mod tests {
             (0x01, 0x07, "NAV-PVT"),
             (0x01, 0x35, "NAV-SAT"),
             (0x01, 0x43, "NAV-SIG"),
+            (0x02, 0x15, "RXM-RAWX"),
             (0x02, 0x13, "RXM-SFRBX"),
         ];
         for (class, id, name) in expected {

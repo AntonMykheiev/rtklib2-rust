@@ -296,15 +296,6 @@ pub(crate) struct Fields<'a> {
     data: &'a [u8],
 }
 
-// Some methods are used only by the tasks of the later UBX messages (see `ubx/mod.rs`).
-// `allow`, not `expect`: an unfulfilled `expect` is an error with `-D warnings`, and the
-// set of unused methods changes with each of these tasks. The attribute is under
-// `cfg_attr(not(test), ...)`: the test build has no `allow`, so a test must use every
-// helper.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "used by the later UBX message tasks")
-)]
 impl<'a> Fields<'a> {
     /// Reader of the payload of message `class`, `id`.
     pub(crate) fn new(class: u8, id: u8, data: &'a [u8]) -> Fields<'a> {
@@ -424,15 +415,6 @@ pub(crate) struct PayloadWriter {
     data: Vec<u8>,
 }
 
-// Some methods are used only by tests and by the tasks of the later UBX messages.
-// `allow`, not `expect`: an unfulfilled `expect` is an error with `-D warnings`, and the
-// set of unused methods changes with each of these tasks. The attribute is under
-// `cfg_attr(not(test), ...)`: the test build has no `allow`, so a test must use every
-// helper.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "used by the later UBX message tasks")
-)]
 impl PayloadWriter {
     /// A writer with no bytes.
     pub(crate) fn new() -> PayloadWriter {
@@ -445,18 +427,8 @@ impl PayloadWriter {
         self
     }
 
-    /// I1.
-    pub(crate) fn put_i1(&mut self, value: i8) -> &mut Self {
-        self.put_bytes(&value.to_le_bytes())
-    }
-
     /// U2 or X2.
     pub(crate) fn put_u2(&mut self, value: u16) -> &mut Self {
-        self.put_bytes(&value.to_le_bytes())
-    }
-
-    /// I2.
-    pub(crate) fn put_i2(&mut self, value: i16) -> &mut Self {
         self.put_bytes(&value.to_le_bytes())
     }
 
@@ -465,23 +437,8 @@ impl PayloadWriter {
         self.put_bytes(&value.to_le_bytes())
     }
 
-    /// I4.
-    pub(crate) fn put_i4(&mut self, value: i32) -> &mut Self {
-        self.put_bytes(&value.to_le_bytes())
-    }
-
     /// U8.
     pub(crate) fn put_u8(&mut self, value: u64) -> &mut Self {
-        self.put_bytes(&value.to_le_bytes())
-    }
-
-    /// R4.
-    pub(crate) fn put_r4(&mut self, value: f32) -> &mut Self {
-        self.put_bytes(&value.to_le_bytes())
-    }
-
-    /// R8.
-    pub(crate) fn put_r8(&mut self, value: f64) -> &mut Self {
         self.put_bytes(&value.to_le_bytes())
     }
 
@@ -494,6 +451,35 @@ impl PayloadWriter {
     /// The payload written so far.
     pub(crate) fn finish(self) -> Vec<u8> {
         self.data
+    }
+}
+
+// Used only by tests.
+#[cfg(test)]
+impl PayloadWriter {
+    /// I1.
+    pub(crate) fn put_i1(&mut self, value: i8) -> &mut Self {
+        self.put_bytes(&value.to_le_bytes())
+    }
+
+    /// I2.
+    pub(crate) fn put_i2(&mut self, value: i16) -> &mut Self {
+        self.put_bytes(&value.to_le_bytes())
+    }
+
+    /// I4.
+    pub(crate) fn put_i4(&mut self, value: i32) -> &mut Self {
+        self.put_bytes(&value.to_le_bytes())
+    }
+
+    /// R4.
+    pub(crate) fn put_r4(&mut self, value: f32) -> &mut Self {
+        self.put_bytes(&value.to_le_bytes())
+    }
+
+    /// R8.
+    pub(crate) fn put_r8(&mut self, value: f64) -> &mut Self {
+        self.put_bytes(&value.to_le_bytes())
     }
 }
 
