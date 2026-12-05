@@ -206,17 +206,33 @@ Station STR1 (IGS name STR100AUS), Mount Stromlo, Canberra, Australia. Receiver
 SEPT POLARX5, firmware 5.7.0, antenna ASH701945C_M NONE (from the RINEX header).
 Day 2026-10-27, day of year 300.
 
-Attribution (Creative Commons Attribution 4.0 International):
-  (c) Commonwealth of Australia (Geoscience Australia) 2026
-  License: https://creativecommons.org/licenses/by/4.0/
-  The terms page https://www.ga.gov.au/copyright (read on 2026-12-05) says: "All
-  material on this website is licensed under the Creative Commons Attribution 4.0
-  International Licence", and "If copying the licensed material, you must give
-  attribution to" the text above. The page of the GNSS data archive
-  (https://www.ga.gov.au/scientific-topics/positioning-navigation/positioning-australia/geodesy/gnss-networks/data-and-site-logs)
-  says that the data of the archive is available under the Creative Commons
-  Attribution 3.0 Australia Licence. Both licenses allow copying and redistribution
-  with attribution. This project uses the 4.0 license.
+Attribution and license:
+  © Commonwealth of Australia (Geoscience Australia) 2026
+  The two pages of Geoscience Australia that were read again on 2026-12-05 say:
+  - https://www.ga.gov.au/copyright: "All material on this website is licensed under
+    the Creative Commons Attribution 4.0 International Licence, with the exception
+    of: the Commonwealth Coat of Arms this entity's logo products or content with
+    specific copyright or other statements content the copyright in which belongs to
+    third parties." and "If copying the licensed material, you must give attribution
+    to: © Commonwealth of Australia (Geoscience Australia) 2026 observing and
+    retaining any copyright or related notices that may accompany this material as
+    part of the attribution."
+  - https://www.ga.gov.au/scientific-topics/positioning-navigation/positioning-australia/geodesy/gnss-networks/data-and-site-logs:
+    "All data in the Geoscience Australia GNSS data archive is available to the
+    public under the Creative Commons Attribution 3.0 Australia Licence."
+  The second page is a specific statement for the data of the archive, so the copyright
+  page may not be the one that rules for these files. For this reason this record
+  meets the attribution terms of both licenses, and the credit line above, the source
+  URLs of this section and the note of changes below are kept for both:
+  - Creative Commons Attribution 4.0 International, https://creativecommons.org/licenses/by/4.0/
+  - Creative Commons Attribution 3.0 Australia, https://creativecommons.org/licenses/by/3.0/au/
+  (the GA page names the 3.0 Australia license without a link; the address is the
+  one of the Creative Commons site). Neither license has a non-commercial or a
+  share-alike term, and both allow copying and redistribution with attribution. The
+  RINEX files have no copyright or license statement of their own: a search for
+  "copyright", "licen" and the copyright sign in both files finds 0 lines. The
+  observation header has three COMMENT lines: a receiver tag "Septentrio
+  proprietary" and two lines about aligned carrier phases.
 Citation of the IGS: the data comes from the network of the International GNSS
   Service (IGS). The IGS "Data and Product Disclaimer and Terms of Use" of 5 August
   2020 (https://igs.org/wp-content/uploads/2020/09/IGS-Data-and-Product-Disclaimer-and-Terms-of-Use-200805.pdf)
@@ -257,8 +273,15 @@ testdata/rinex/STR100AUS_R_20263000000_01H_30S_MO.rnx
   Header:  RINEX version 3.04, OBSERVATION DATA, mixed (M). Program ssrcrin-16.3.0x.
            Time system of the epochs: GPS (TIME OF FIRST OBS 2026 10 27 0 0 0.0
            GPS). Systems with observation types: G, E, R, C, J and I (GPS, Galileo,
-           GLONASS, BeiDou, QZSS, NavIC). Interval 30 s; 120 epochs, the first at
-           2026-10-27 00:00:00 and the last at 00:59:30 (GPST).
+           GLONASS, BeiDou, QZSS, NavIC). The header has no INTERVAL line and no
+           TIME OF LAST OBS line (grep count 0). The interval of 30 s, the 120
+           epochs and the last epoch come from the 120 epoch lines (lines that
+           start with ">"): the first at 2026-10-27 00:00:00 and the last at
+           00:59:30 (GPST).
+           The header line GLONASS SLOT / FRQ # lists 8 slots (R01, R02, R14, R15,
+           R16, R17, R18, R24). The data has 11 GLONASS satellites (R01, R02, R03,
+           R09, R14, R15, R16, R17, R18, R19, R24), so R03, R09 and R19 have no
+           entry in that line.
   Records (one per satellite and epoch, 6398 in all): G 1345, R 1127, E 920, J 720,
            C 2166, I 120. QZSS has the satellites J02, J03, J04, J07, J08, J09 in
            every epoch. BeiDou has the satellite C56 in every epoch.
@@ -267,11 +290,24 @@ testdata/rinex/STR100AUS_R_20263000000_01D_MN.rnx
   Size:    1901070 bytes, 25940 lines, line ends LF
   SHA-256: f3c38e63e75ee58abdaf0b27eea80267d085864b1a4333042b4a250158ef31a8
   Header:  RINEX version 3.04, N: GNSS NAV DATA, M: MIXED. Program ssrcrin-16.3.0x.
-           Leap seconds 18. The header has no time system line.
+           Leap seconds 18. The header has 4 lines. It has no IONOSPHERIC CORR line
+           and no TIME SYSTEM CORR line (grep count 0), so the C program has no
+           broadcast ionosphere parameters from this file. The reader of these two
+           lines is in src/rinex.c (lines 546 and 577). The parameters stay 0, and
+           ionmodel in src/rtkcmn.c takes its default Klobuchar values
+           (ion_default, lines 3678 to 3681) because of the test at line 3686
+           (norm(ion,8)<=0.0). pntpos.c calls ionmodel with nav->ion_gps in
+           ionocorr (lines 231 to 233).
   Records (first lines of a record): G 185, R 450, E 2230, C 458, J 132, I 12.
            The first record is G13 with the time of clock 2026-10-27 02:00:00 and
-           the last is R03 with 23:45:00 (the time system of each record is the one
-           of its satellite system, as the RINEX 3.04 standard says).
+           the last is R03 with 23:45:00. The time system of the clock time (toc)
+           is not the same for all systems: the C reader (src/rinex.c) takes the
+           toc of GPS, Galileo and QZSS as GPS time without a conversion, it
+           converts the toc and toe of BeiDou with bdt2gpst (lines 1272 and 1277:
+           BDT to GPST) and the GLONASS toc and tof with utc2gpst (lines 1335 and
+           1336: UTC to GPST). The text of the RINEX 3.04 standard was not read for
+           this record. The Galileo times in the list of (b) below are the toc of the
+           file.
 
 testdata/rinex/brdc0910.09g
   Source:  test/data/rinex/brdc0910.09g at the reference commit
@@ -331,7 +367,12 @@ Run spp_multi_str1
               at the defaults of rnx2rtkp.
   Command:    <bin>/rnx2rtkp -p 0 -sys G,R,E,J,C -o <out>/spp_multi_str1.pos OBS NAV
   Stored:     testdata/reference/spp_multi_str1.pos, 120 solution lines (one per
-              epoch), all with Q=5, ns from 33 to 37.
+              epoch), all with Q=5, ns from 33 to 37. ns counts only the satellites
+              that were used in the solution (vsat is set; src/pntpos.c lines 387 to
+              391 count them and line 455 stores the count in sol->ns). The extract
+              has no line that shows which satellites were used, so ns cannot be
+              derived from the "4 satposs" lines: in the first epoch n is 50, the
+              extract has 46 "4 satposs" lines and ns is 34.
               SHA-256 06ee9467e985e9097c2b3e2023dc9978aca10e5faf402834f0fff492fafcb427
   Not stored: <out>/spp_multi_str1_events.pos (header lines only, as in section 6).
 
@@ -367,8 +408,9 @@ Run spp_multi_str1_trace
 
   Satellite numbers of the program in the "4 satposs" lines (src/rtkcmn.c, function
   satno, with the defines of the build): GPS 1 to 32 is the PRN. GLONASS is 32 plus the
-  slot number (33 to 59). Galileo is 59 plus the PRN (60 to 95). QZSS is the PRN minus
-  97 (PRN 193 is 96; 96 to 105). BeiDou is 105 plus the PRN (106 to 155). NavIC is 155
+  slot number (33 to 59). Galileo is 59 plus the PRN (60 to 95). QZSS Jnn is the PRN 192+nn
+  and its number is 95+nn (rtkcmn.c line 493: prn+=MINPRNQZS-1, with MINPRNQZS 193;
+  line 413: NSATGPS+NSATGLO+NSATGAL+prn-MINPRNQZS+1; so J01 is 96 and J10 is 105). BeiDou is 105 plus the PRN (106 to 155). NavIC is 155
   plus the PRN. The data of this set has no SBAS satellite.
 
   Kept line kinds. The kinds (b) to (e) are as in section 6; the changes are named.
@@ -387,22 +429,38 @@ Run spp_multi_str1_trace
               records that are gone (3017 - 3010), and no record is dropped by the
               reader.
               The rule of uniqeph (src/rtkcmn.c, cmpeph from line 2958 and uniqeph
-              from line 2972): sort by the time of transmission ttr, then toe, then
-              satellite number, then (Galileo only) a set flag. Then a record is
-              dropped when it has the same satellite, the same toe and the same iode
-              as the last record that was kept (lines 2981 to 2984). For Galileo it
-              is dropped only when also the set flag is the same (lines 2988 to
-              2991). The set flag is 1 when bit 1 or bit 8 of the data source is set
-              (F/NAV), else 0 (I/NAV); a pair of an I/NAV and an F/NAV record with
-              the same iode and toe is kept, both records. The iode of Galileo is
-              the IODnav (decode_eph, line 1247). Of two equal records the one with
-              the earlier ttr stays (it is sorted first).
+              from line 2972) has two steps:
+              1. qsort sorts the records of ALL satellites together by cmpeph (lines
+                 2961 to 2969): first the transmission time ttr, then toe, then the
+                 satellite number, then (Galileo only) a set flag. The set flag is 1
+                 when bit 1 or bit 8 of the data source (code) is set (F/NAV), else
+                 0 (I/NAV).
+              2. One pass (lines 2980 to 2992) compares each record only with the
+                 LAST KEPT record of this one list, not with all records of the same
+                 satellite. The record is dropped when it has the same satellite,
+                 the same toe and the same iode as the last kept record (lines 2982
+                 to 2984); for Galileo it is also dropped only when its set flag is
+                 equal to that of the last kept record (lines 2988 to 2991). A
+                 record of another satellite or another key that sorts between two
+                 equal records keeps both. The iode of Galileo is the IODnav
+                 (decode_eph, src/rinex.c line 1247).
+              A removal of doubles by key (satellite, toe, iode, set flag) would give
+              3002 records. The rule above gives 3010 (checked with a script, not
+              stored, that applies steps 1 and 2 to the records of the file: 3017
+              records, 3010 kept, 7 dropped; the same n as the trace). The script
+              found no two records of the file with equal sort keys (ttr, toe,
+              satellite, set flag), so the result does not depend on how qsort orders
+              equal records.
               The 7 dropped records are all Galileo I/NAV records (data source 517).
-              Each has a twin with the same satellite, the same toc, the same toe and
-              the same IODnav, one second later in ttr; the twin with the earlier ttr
-              stays. The lines are lines of testdata/rinex/STR100AUS_R_20263000000_01D_MN.rnx
-              (the first line of the record). The time of clock (toc) is in
-              Galileo system time:
+              Each one has a twin with the same satellite, the same toc, the same toe
+              and the same IODnav, and a ttr that is 1 s earlier. The twin stays, the
+              dropped record is the one with the later ttr. The two are next to each
+              other in the sorted list because no record of another satellite has a
+              ttr between them (the 7 pairs are at the list positions 522-523,
+              579-580, 610-611, 1793-1794, 1852-1853, 1890-1891 and 1894-1895, counted
+              from 0). The lines are the first lines of the records in
+              testdata/rinex/STR100AUS_R_20263000000_01D_MN.rnx. The date of all
+              records is 2026-10-27, and toc is the time of the file:
                   dropped E14 toc 00:30:00 line 745   stays line 737    IODnav  37
                   dropped E12 toc 01:00:00 line 1393  stays line 1385   IODnav  40
                   dropped E21 toc 01:20:00 line 1673  stays line 1665   IODnav  42
@@ -410,16 +468,80 @@ Run spp_multi_str1_trace
                   dropped E09 toc 12:50:00 line 14385 stays line 14377  IODnav 111
                   dropped E15 toc 13:10:00 line 14689 stays line 14681  IODnav 113
                   dropped E36 toc 13:10:00 line 14749 stays line 14741  IODnav 113
-              The date of all seven is 2026-10-27. The pairs are equal in the first
-              six lines of the record (clock, orbit, IODnav, toe, week). They differ
-              in the last two lines: the transmission time (data field 27) is 1 s
-              later in the dropped record, and the group delays (BGD E5a/E1 and
-              E5b/E1) differ by 1E-9 s or less (for example -2.79E-09 and -3.03E-09 s
-              in the first pair). So uniqeph
-              also drops a record whose group delay is not byte equal to the one that
-              stays. How the 7 were found: the records of the file were sorted and
-              compared with the rule above in a script (not stored); it gives 3010
-              kept and 7 dropped, the same n as the trace.
+              The 7 pairs are equal in the first six lines of the record (clock,
+              orbit, IODnav, toe, week). They differ in the last two lines: the
+              transmission time (data field 27) is 1 s later in the dropped record,
+              and the group delays (BGD E5a/E1 and E5b/E1) differ by 1E-9 s or less
+              (for example -2.79E-09 and -3.03E-09 s in the first pair).
+              There are 8 more pairs of Galileo I/NAV records with the same
+              satellite, the same toc, the same toe, the same IODnav and a ttr that is
+              1 s apart, and BOTH stay, because records of other satellites sort
+              between them. Lines are the first lines of the records:
+                  E23 toc 00:30:00 lines 689 and 713   IODnav  37  (positions 515, 519)
+                  E26 toc 00:30:00 lines 697 and 729   IODnav  37  (positions 516, 520)
+                  E33 toc 00:30:00 lines 681 and 721   IODnav  37  (positions 518, 521)
+                  E16 toc 12:20:00 lines 13657 and 13697  IODnav 108  (positions 1784, 1789)
+                  E34 toc 12:20:00 lines 13665 and 13705  IODnav 108  (positions 1786, 1791)
+                  E06 toc 12:20:00 lines 13673 and 13713  IODnav 108  (positions 1783, 1788)
+                  E25 toc 12:20:00 lines 13681 and 13721  IODnav 108  (positions 1785, 1790)
+                  E03 toc 12:20:00 lines 13689 and 13729  IODnav 108  (positions 1782, 1787)
+              Example, the sorted list from position 515 (the number after "ttr" is
+              the transmission time as seconds since the start of GPS week 0; all
+              have the same toe): 515 E23 (line 689, ttr 1477096865), 516 E26, 517
+              E31, 518 E33 (all four with ttr 1477096865), then 519 E23 (line 713,
+              ttr 1477096866). The record at 519 is compared with the last kept
+              record, E33 at 518, so it is kept, although E23 at 515 has the same
+              toe and IODnav.
+              Of the 3010 records, 2223 are Galileo (the file has 2230, and 7 are
+              dropped). The 12 NavIC records are part of the 3010 (none of them is
+              dropped); uniqeph does not look at the systems of -sys.
+              Facts for the use of these records (C source lines printed from the
+              reference commit; the facts are not a judgment of the rules):
+              - Galileo records by (satellite, toe) in the 2223 kept records: 1156
+                groups. 1059 groups have one I/NAV and one F/NAV record (data source
+                517 and 258), 8 groups have two I/NAV records (the 8 pairs above),
+                89 groups have one record. seleph (src/ephemeris.c) uses the
+                switch getseleph(SYS_GAL) (lines 455 to 457): the default of the
+                selection is 0 (eph_sel, lines 109 to 111), so there is no choice
+                between I/NAV and F/NAV. Line 458 skips a Galileo record whose toe is
+                not before the time (timediff(toe,time)>=0.0); line 460 skips a
+                record with |toe-time| above MAXDTOE_GAL 14400 s (src/rtklib.h line
+                264). Line 462 (if (t<=tmin) {j=i; tmin=t;}) keeps the LAST record of
+                the list among the records with the smallest |toe-time|, so of two
+                records with the same toe the one that sorts later (the later ttr,
+                and for equal ttr the F/NAV record) wins.
+              - gettgd (src/pntpos.c lines 78 to 94) takes the group delay from the
+                FIRST record of the satellite in the sorted list (lines 89 to 92:
+                the loop stops at the first record with the satellite number, and
+                nav->eph[i].tgd[type] is used); for GLONASS it takes the first
+                geph and dtaun. It does not use seleph. In the file, 68 of the 105
+                satellites of G, E, J, C and I have more than one distinct pair of
+                group delays in their records, among them all 30 Galileo satellites.
+              - Health. The reader stores svh = data[24] (decode_eph; for GPS, QZSS,
+                Galileo, BeiDou, NavIC) and for GLONASS svh = data[6] (decode_geph,
+                src/rinex.c line 1348; the RINEX version is 3.04, so line 1356 is
+                not used). satexclude (src/rtkcmn.c lines 531 to 556) excludes a
+                satellite when svh is not 0 (lines 548 to 551); before that, QZSS
+                does svh&=0xFE (line 542) and GLONASS uses the test (svh&9)!=0 ||
+                (svh&6)==4 (lines 543 to 547). Values of svh in the file, with the
+                number of records (all records of the file, before uniqeph):
+                    G: 0 in 184, 63 in 1
+                    E: 0 in 2087, 16 in 68, 130 in 75
+                    J: 1 in 72, 16 in 48, 55 in 12
+                    C: 0 in 458
+                    I: 0 in 12
+                    R: 0 in 431, 2 in 8, 4 in 11
+                By the tests above, J records with svh 1 are healthy (1 and 0xFE is
+                0), and J 16 and J 55 are unhealthy. R records with svh 2 are healthy
+                (2&9 is 0 and 2&6 is 2), and R records with svh 4 are unhealthy
+                ((4&6)==4). The 11 records with svh 4 are of R27, and the 8 records
+                with svh 2 are of R22.
+                In the full trace of the run, satexclude wrote "unhealthy satellite"
+                1682 times: sat 73 (E14) 236 times with svh 10 (hex), sat 99 (J04)
+                482 times with svh 10, sat 103 (J08) 482 times with svh 10 and sat
+                104 (J09) 482 times with svh 36 (hex). R22 and R27 are not in the
+                observation file. The "4 satposs" lines of these satellites are
+                still in the extract (satposs does not test the health).
               Source: uniqeph in src/rtkcmn.c, caller uniqnav in src/rtkcmn.c
               (lines 3087 to 3095).
   (b2) 4 uniqgeph: ng=<int>
@@ -427,17 +549,22 @@ Run spp_multi_str1_trace
               removal of doubles. Here 450: the file has 450 R records, the full
               trace has 450 lines "4 decode_geph: ver=3.04", so the reader keeps all
               and uniqgeph drops none. The rule of uniqgeph (src/rtkcmn.c, cmpgeph
-              from line 3009 and uniqgeph with the test at lines 3026 to 3030):
+              from line 3008 and uniqgeph with the test at lines 3026 to 3030):
               sort by the time of frame tof, then toe, then satellite number; a
               record is dropped when it has the same satellite, the same toe and the
               same health svh as the last record that was kept. The 450 records have
               450 different pairs of satellite and time of clock (checked in the file),
-              so no two can be doubles.
+              so no two can be doubles. The reader rounds the toc to a step of 15
+              minutes and takes it as toe (decode_geph, src/rinex.c lines 1325 to
+              1327 and 1335); every toc of the 450 records of the file is already on
+              a 15 minute step (checked), so the rounding changes nothing here.
               Source: uniqgeph in src/rtkcmn.c.
   (c) 3 satposs : teph=<yyyy/mm/dd hh:mm:ss.sss> n=<int> ephopt=<int>
               As in section 6. teph is GPS time. n is the number of satellite records
               of the epoch after the program kept only the systems of -sys (the
-              filter on navsys in the function that calls pntpos, src/postpos.c).
+              filter on navsys is in procpos, src/postpos.c lines 457 to 460;
+              procpos calls rtkpos at line 467, and rtkpos calls pntpos at line
+              2374 of src/rtkpos.c).
               So n is 50 for the first epoch, which has 52 records: the NavIC
               record and the record of C56 are not in it. The sum of n over the 120
               epochs is 6158 (6278 minus the 120 NavIC records).
@@ -476,12 +603,36 @@ Run spp_vel_str1
               SHA-256 174f924c9bbfa78eece4ad005a338059f4e668149f50947320edc383d1ce8cb6
   Not stored: <out>/spp_vel_str1_events.pos (header lines only).
   Difference to spp_multi_str1.pos: the first 132 characters of every solution line
-              (the 15 fields of section 6) are byte equal to the line of
+              (the 15 fields, see the list below) are byte equal to the line of
               spp_multi_str1.pos, line by line (checked: cut -c1-132 of the solution
               lines without CR, then cmp). The header differs: the line "% program"
               says "RTKLIB ver.EX 2.5.1" and not "rnx2rtkp ver.EX 2.5.1" (after -k
-              the program name of the options is empty, src/postpos.c), and the
-              column legend has the 9 names of the velocity columns at its end.
+              the program name of the options is empty: app/consapp/rnx2rtkp/
+              rnx2rtkp.c lines 120 to 122 reset the options, the default
+              solution options have an empty program name (solopt_default,
+              src/rtkcmn.c line 232), and src/postpos.c lines 150 and 151 write the
+              line "RTKLIB ver..." when the name is empty), and the column legend
+              has the 9 names of the velocity columns at its end.
+  The 15 fields of a solution line (src/solution.c, outsols from line 1725 for the
+              time and outpos, lines 1257 to 1263, for the others; the separator
+              is one space; the position is in degrees, the time is GPS time):
+              week    GPS week, %4d
+              tow     second of the week, %10.3f (timeu 3, rtkcmn.c line 228)
+              lat     latitude, deg, %14.9f
+              lon     longitude, deg, %14.9f
+              height  ellipsoidal height, m, %10.4f
+              Q       quality (5 is single point), %3d
+              ns      number of satellites used, %3d
+              sdn     standard deviation north, m, %8.4f
+              sde     standard deviation east, m, %8.4f
+              sdu     standard deviation up, m, %8.4f
+              sdne    signed square root of the covariance north-east, m, %8.4f
+              sdeu    the same for east and up, m, %8.4f
+              sdun    the same for up and north, m, %8.4f
+              age     age of differential, s, %6.2f
+              ratio   ratio factor, %6.1f
+              With the separators the 15 fields have 4+1+10 (week, tow) +
+              1+14 + 1+14 + 1+10 + 4 + 4 + 6*9 + 7 + 7 = 132 characters.
   Velocity columns, after the 15 fields (src/solution.c, function outpos; all in the
               local frame east-north-up at the position of the epoch; they are
               separated by one space, and each has a fixed width):
@@ -491,8 +642,9 @@ Run spp_vel_str1
               sdvn   standard deviation of the north velocity, m/s, %9.5f
               sdve   standard deviation of the east velocity, m/s, %8.5f
               sdvu   standard deviation of the up velocity, m/s, %8.5f
-              sdvne  covariance of north and east velocity, m2/s2, %8.5f. It is a
-                     signed square root: sign(c)*sqrt(|c|), so the unit is m/s.
+              sdvne  the printed value is the signed square root of the covariance of
+                     the north and the east velocity: sign(c)*sqrt(|c|), in m/s,
+                     %8.5f (sqvar, src/solution.c lines 132 to 135)
               sdveu  the same for east and up
               sdvun  the same for up and north
               The velocity is estimated from the Doppler observations by estvel in
@@ -513,7 +665,9 @@ Run glo2_count
               of this run has 912 lines "4 decode_geph:", so the reader keeps all,
               and uniqgeph drops none by the same rule as in (b2). The 912 records
               have 912 different pairs of PRN and time of clock (checked in the
-              file).
+              file). Every toc of the 912 records is on a 15 minute step (the
+              minutes are 15 and 45, 456 records each), so the rounding of
+              src/rinex.c lines 1325 to 1327 changes nothing.
               SHA-256 2b21e3738ab95bcb0b66f64e58e954c887b68802ff7ca04790d84b5c96947c29
   Not stored: <out>/glo2.pos (header lines only, no solution line), its events file,
               the full trace and rnx2rtkp.trace in the working folder (delete it).
