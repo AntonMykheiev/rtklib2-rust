@@ -123,16 +123,25 @@ fn parse_sat(line: &str) -> TraceSat {
 
 fn parse_point_error(line: &str, after_epoch: usize) -> TracePointError {
     // 2 00:57:30.00: point pos error (gdop error nv=10 gdop=31.7)
-    let rest = line.strip_prefix("2 ").expect("level 2");
-    let (time, _) = rest
-        .split_once(": point pos error")
-        .expect("point pos error");
+    let (time, message) = split_point_error(line);
+    let PointErrorMessage::GdopError { nv, gdop } = parse_point_error_message(message) else {
+        panic!("not a gdop error: {line:?}");
+    };
     TracePointError {
         after_epoch,
         time: time.to_string(),
-        nv: number(value_after(line, " nv=")),
-        gdop: number(value_after(line, " gdop=").trim_end_matches(')')),
+        nv,
+        gdop,
     }
+}
+
+/// The time text and the message of a line `2 hh:mm:ss.ss: point pos error (<message>)`.
+fn split_point_error(line: &str) -> (&str, &str) {
+    let rest = line.strip_prefix("2 ").expect("level 2");
+    let (time, message) = rest
+        .split_once(": point pos error (")
+        .unwrap_or_else(|| panic!("no point pos error in {line:?}"));
+    (time, message.trim_end().trim_end_matches(')'))
 }
 
 /// Parses the text of the extract (`testdata/reference/spp_gps_0759_trace.txt`).
@@ -192,7 +201,7 @@ pub fn read_trace_extract() -> TraceExtract {
 
 /// One solution line of a `.pos` file in the default format of `rnx2rtkp` (latitude,
 /// longitude, height): the 15 columns of `outsols` and `outpos`
-/// (`src/solution.c:1745` and `:1234`).
+/// (`src/solution.c:1725` and `:1234`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PosLine {
     /// GPS week.
@@ -569,3 +578,248 @@ pub const NANO: f64 = 1e9;
 /// decimals, so the rounding error is at most 0.0005; 1e-9 is a float margin. `untested`:
 /// the measured difference is printed by the test.
 pub const SATPOSS_PSEUDORANGE_BOUND: f64 = 0.0005 + 1e-9;
+
+// Helpers of the comparison of a run with a stored `.pos` file (moved here from
+// `spp_reference.rs` and `spp_multi_reference.rs`, task RR-55) and of the trace of a run with
+// RAIM. The format of the RAIM lines is in `testdata/reference/commands.txt`, section 11.
+
+/// Time of day (s) of a trace time text `hh:mm:ss.ss`.
+pub fn trace_seconds(text: &str) -> f64 {
+    let parts: Vec<f64> = text
+        .split(':')
+        .map(|p| p.parse().expect("number in the time text"))
+        .collect();
+    parts[0] * 3600.0 + parts[1] * 60.0 + parts[2]
+}
+
+/// Largest difference of each column, for the print.
+#[derive(Default)]
+pub struct Largest {
+    pub time: f64,
+    pub position: [f64; 3],
+    pub deviations: [f64; 6],
+}
+
+impl Largest {
+    pub fn add(&mut self, d: &PosDifference) {
+        self.time = self.time.max(d.time);
+        for (m, v) in self.position.iter_mut().zip(&d.position) {
+            *m = m.max(*v);
+        }
+        for (m, v) in self.deviations.iter_mut().zip(&d.deviations) {
+            *m = m.max(*v);
+        }
+    }
+}
+
+/// The asserts for one solution and its line of the `.pos` file: the same week, time, position,
+/// Q, ns, deviations, and `age` and `ratio` as in the file, within the bounds above (R16).
+/// `context` is written before `epoch` in each message; the difference is added to `largest`.
+pub fn assert_pos_line(
+    context: &str,
+    index: usize,
+    solution: &Solution,
+    line: &PosLine,
+    largest: &mut Largest,
+) {
+    let d = compare_pos_line(solution, line);
+    largest.add(&d);
+    assert!(d.same_week, "{context}epoch {index}: week");
+    assert!(
+        d.time <= TIME_BOUND,
+        "{context}epoch {index}: time {}",
+        d.time
+    );
+    for (axis, value) in d.position.iter().enumerate() {
+        assert!(
+            *value <= POSITION_BOUND,
+            "{context}epoch {index}: position axis {axis} differs by {value}"
+        );
+    }
+    assert!(d.same_q, "{context}epoch {index}: Q {:?}", solution.status);
+    assert!(
+        d.same_satellites,
+        "{context}epoch {index}: ns {} against {}",
+        solution.satellites, line.ns
+    );
+    for (column, value) in d.deviations.iter().enumerate() {
+        assert!(
+            *value <= DEVIATION_BOUND,
+            "{context}epoch {index}: deviation {column} differs by {value}"
+        );
+    }
+    assert!(d.age_ratio_none, "{context}epoch {index}: age and ratio");
+}
+
+/// Prints the largest differences of a comparison.
+pub fn print_largest(largest: &Largest) {
+    println!("largest time of week difference: {:.3e} s", largest.time);
+    println!(
+        "largest position difference north, east, up: {:.3e} {:.3e} {:.3e} m",
+        largest.position[0], largest.position[1], largest.position[2]
+    );
+    println!(
+        "largest deviation difference sdn, sde, sdu, sdne, sdeu, sdun: \
+         {:.3e} {:.3e} {:.3e} {:.3e} {:.3e} {:.3e} m",
+        largest.deviations[0],
+        largest.deviations[1],
+        largest.deviations[2],
+        largest.deviations[3],
+        largest.deviations[4],
+        largest.deviations[5]
+    );
+}
+
+/// The message of a line `2 <time>: point pos error (<message>)` of C `rtkpos`
+/// (`src/rtkpos.c:2375`) after a failed `pntpos`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PointErrorMessage {
+    /// `lack of valid sats ns=<nv>` (`src/pntpos.c:422`).
+    LackOfValidSats { nv: usize },
+    /// `iteration divergent i=<i>` (`src/pntpos.c:466`).
+    IterationDivergent { iterations: usize },
+    /// `lsq error info=<info>` (`src/pntpos.c:433`).
+    LsqError { info: i32 },
+    /// `gdop error nv=<nv> gdop=<gdop>` (`src/pntpos.c:395`).
+    GdopError { nv: usize, gdop: f64 },
+}
+
+/// Parses the text of the message in the brackets of a line `point pos error`.
+pub fn parse_point_error_message(message: &str) -> PointErrorMessage {
+    if message.starts_with("lack of valid sats") {
+        PointErrorMessage::LackOfValidSats {
+            nv: number(value_after(message, "ns=")),
+        }
+    } else if message.starts_with("iteration divergent") {
+        PointErrorMessage::IterationDivergent {
+            iterations: number(value_after(message, "i=")),
+        }
+    } else if message.starts_with("lsq error") {
+        PointErrorMessage::LsqError {
+            info: number(value_after(message, "info=")),
+        }
+    } else if message.starts_with("gdop error") {
+        PointErrorMessage::GdopError {
+            nv: number(value_after(message, " nv=")),
+            gdop: number(value_after(message, " gdop=")),
+        }
+    } else {
+        panic!("unknown point pos error message {message:?}")
+    }
+}
+
+/// What one RAIM trial printed: the line (r2), (r3) or (r4) of the section 11 of
+/// `testdata/reference/commands.txt`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RaimTrialOutcome {
+    /// (r2): the `estpos` of the trial failed.
+    Failed,
+    /// (r3): fewer than 5 used satellites; the number that C printed.
+    TooFewSatellites { nvsat: usize },
+    /// (r4): the rms of the residuals (m).
+    Rms(f64),
+}
+
+/// One line (r2), (r3) or (r4): the trial that left out the record of the satellite
+/// `exsat` (the C number, R17).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RaimTrial {
+    pub exsat: u8,
+    pub outcome: RaimTrialOutcome,
+}
+
+/// The block of one epoch of a trace extract of a run with RAIM options: the line
+/// `3 satposs :`, and the lines after it up to the next one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RaimEpochBlock {
+    /// `teph` of the line `3 satposs :`, `yyyy/mm/dd hh:mm:ss.sss`.
+    pub teph: String,
+    /// `n` of the line `3 satposs :`.
+    pub records: usize,
+    /// (r1): the records `n` of the line `3 raim_fde:` with the time; `None` when RAIM did not
+    /// run.
+    pub raim_records: Option<usize>,
+    /// The time text of the line (r1), `yyyy/mm/dd hh:mm:ss`.
+    pub raim_time: Option<String>,
+    /// The lines (r2), (r3) and (r4) in the order of the file.
+    pub trials: Vec<RaimTrial>,
+    /// (r5): the time text `hh:mm:ss.ss` and the satellite of the line `excluded by raim`.
+    pub excluded: Option<(String, rtklib2_core::sat::Satellite)>,
+    /// (e): the time text `hh:mm:ss.ss` and the message of the line `point pos error`.
+    pub error: Option<(String, PointErrorMessage)>,
+}
+
+/// Parses a trace extract of a run with the filter of section 11 of
+/// `testdata/reference/commands.txt`: the lines `3 satposs :`, `3 raim_fde: `, `2 ...:
+/// excluded by raim` and `2 ...: point pos error`.
+pub fn parse_raim_trace_extract(text: &str) -> Vec<RaimEpochBlock> {
+    let mut blocks: Vec<RaimEpochBlock> = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("3 satposs :") {
+            blocks.push(RaimEpochBlock {
+                teph: line
+                    .split_once("teph=")
+                    .and_then(|(_, rest)| rest.split_once(" n="))
+                    .expect("teph")
+                    .0
+                    .to_string(),
+                records: number(value_after(line, " n=")),
+                raim_records: None,
+                raim_time: None,
+                trials: Vec::new(),
+                excluded: None,
+                error: None,
+            });
+            continue;
+        }
+        let block = blocks.last_mut().expect("a block line first");
+        if let Some(rest) = line.strip_prefix("3 raim_fde: ") {
+            if rest.starts_with("exsat=") {
+                let exsat = number(value_after(rest, "exsat="));
+                let outcome = if rest.contains(" rms=") {
+                    RaimTrialOutcome::Rms(number(value_after(rest, " rms=")))
+                } else if rest.contains("lack of satellites nvsat=") {
+                    RaimTrialOutcome::TooFewSatellites {
+                        nvsat: number(value_after(rest, "nvsat=")),
+                    }
+                } else {
+                    assert!(rest.contains('('), "{line:?}");
+                    RaimTrialOutcome::Failed
+                };
+                block.trials.push(RaimTrial { exsat, outcome });
+            } else {
+                // (r1): `yyyy/mm/dd hh:mm:ss n=<%2d>`
+                assert!(block.raim_records.is_none(), "two lines (r1): {line:?}");
+                let (time, _) = rest.split_once(" n=").expect("n=");
+                block.raim_time = Some(time.to_string());
+                block.raim_records = Some(number(value_after(rest, " n=")));
+            }
+        } else if let Some(rest) = line.strip_prefix("2 ") {
+            if let Some((time, id)) = rest.split_once(": ").and_then(|(time, tail)| {
+                tail.strip_suffix(" excluded by raim").map(|id| (time, id))
+            }) {
+                assert!(block.excluded.is_none(), "two lines (r5): {line:?}");
+                let satellite = id
+                    .parse()
+                    .unwrap_or_else(|_| panic!("not a satellite id: {line:?}"));
+                block.excluded = Some((time.to_string(), satellite));
+            } else {
+                assert!(block.error.is_none(), "two lines (e): {line:?}");
+                let (time, message) = split_point_error(line);
+                block.error = Some((time.to_string(), parse_point_error_message(message)));
+            }
+        } else {
+            panic!("unknown line in the trace extract: {line:?}");
+        }
+    }
+    blocks
+}
+
+/// Reads a trace extract of a run with RAIM options from the folder `testdata/reference/`
+/// and parses it.
+pub fn read_raim_trace_extract(name: &str) -> Vec<RaimEpochBlock> {
+    let path = testdata("reference").join(name);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    parse_raim_trace_extract(&text)
+}
