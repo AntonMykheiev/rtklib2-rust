@@ -10,7 +10,7 @@ use rtklib2_core::sat::System;
 use rtklib2_formats::ubx::Message;
 use rtklib2_formats::ubx::nav_sat::{NavSat, SatInfo};
 
-use super::{STALE_COLOR, quality_text, satellite_label, system_color, system_name};
+use super::{STALE_COLOR, quality_text, satellite_label, system_color, system_name, system_of};
 use crate::message::Latest;
 
 /// Elevation of the zenith in degrees.
@@ -23,6 +23,17 @@ const MARK_RADIUS: f32 = 6.0;
 const HOVER_DISTANCE: f32 = 10.0;
 /// Space between the horizon ring and the edge of the view, for the compass letters.
 const MARGIN: f32 = 22.0;
+/// The width of the lines of the rings and the cross, in points.
+const GRID_LINE_WIDTH: f32 = 1.0;
+/// The width of the ring of a satellite that is not used, in points.
+const UNUSED_RING_WIDTH: f32 = 1.5;
+/// The size of the font of the letters and labels, in points.
+const FONT_SIZE: f32 = 13.0;
+/// The space between a mark and its label, in points.
+const LABEL_GAP: f32 = 2.0;
+/// The rows below the disc (the legend and the note) that the disc leaves free, in
+/// heights of a row.
+const ROWS_BELOW: f32 = 2.0;
 /// The smallest side of the sky view in points.
 const MIN_SIDE: f32 = 160.0;
 
@@ -91,7 +102,7 @@ pub(crate) fn marks(satellites: &[SatInfo], radius: f32) -> (Vec<Mark>, usize) {
             label,
             x,
             y,
-            system: sat.satellite.map(|s| s.system()),
+            system: system_of(sat.satellite, sat.gnss_id),
             used: sat.used,
         });
     }
@@ -119,12 +130,12 @@ pub(crate) fn show(ui: &mut egui::Ui, sat: Option<&Latest<NavSat>>, now: Instant
     let stale = sat.is_stale(now);
     let side = ui
         .available_width()
-        .min(ui.available_height() - ui.spacing().interact_size.y * 2.0)
+        .min(ui.available_height() - ui.spacing().interact_size.y * ROWS_BELOW)
         .max(MIN_SIDE);
     let (response, painter) = ui.allocate_painter(egui::vec2(side, side), egui::Sense::hover());
     let centre = response.rect.center();
     let radius = side / 2.0 - MARGIN;
-    let line = egui::Stroke::new(1.0, ui.visuals().weak_text_color());
+    let line = egui::Stroke::new(GRID_LINE_WIDTH, ui.visuals().weak_text_color());
     for elevation in RING_ELEVATIONS_DEG {
         // The ring of an elevation is the distance of a satellite at azimuth 0 there.
         if let Some((_, y)) = sky_point(0.0, elevation, radius) {
@@ -145,7 +156,7 @@ pub(crate) fn show(ui: &mut egui::Ui, sat: Option<&Latest<NavSat>>, now: Instant
         ],
         line,
     );
-    let font = egui::FontId::proportional(13.0);
+    let font = egui::FontId::proportional(FONT_SIZE);
     let text_color = ui.visuals().text_color();
     for (letter, azimuth) in [("N", 0.0), ("E", 90.0), ("S", 180.0), ("W", 270.0)] {
         if let Some((x, y)) = sky_point(azimuth, 0.0, radius + MARGIN / 2.0) {
@@ -171,10 +182,14 @@ pub(crate) fn show(ui: &mut egui::Ui, sat: Option<&Latest<NavSat>>, now: Instant
         if mark.used {
             painter.circle_filled(place, MARK_RADIUS, color);
         } else {
-            painter.circle_stroke(place, MARK_RADIUS, egui::Stroke::new(1.5, color));
+            painter.circle_stroke(
+                place,
+                MARK_RADIUS,
+                egui::Stroke::new(UNUSED_RING_WIDTH, color),
+            );
         }
         painter.text(
-            place + egui::vec2(MARK_RADIUS + 2.0, -MARK_RADIUS),
+            place + egui::vec2(MARK_RADIUS + LABEL_GAP, -MARK_RADIUS),
             egui::Align2::LEFT_BOTTOM,
             &mark.label,
             font.clone(),
@@ -288,6 +303,15 @@ mod tests {
             marks[0].hover,
             "G05\nelevation 0 deg\nazimuth 90 deg\nC/N0 41 dB-Hz\nquality code locked"
         );
+    }
+
+    // BeiDou svId 60 (1.5.3) has no library satellite; its mark has the system of
+    // gnssId 3 (1.5.2), so its colour and legend entry are BeiDou.
+    #[test]
+    fn a_dropped_satellite_has_its_system_on_the_sky() {
+        let (marks, _) = marks(&[sat(3, 60, Some(10), Some(10), true)], 50.0);
+        assert_eq!(marks[0].label, "?3/60");
+        assert_eq!(marks[0].system, Some(System::BeiDou));
     }
 
     #[test]

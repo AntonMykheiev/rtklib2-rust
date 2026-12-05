@@ -9,13 +9,22 @@ use rtklib2_core::sat::System;
 use rtklib2_formats::ubx::Message;
 use rtklib2_formats::ubx::nav_sat::{CorrectionSource, IonoModel, NavSig, SignalInfo};
 
-use super::{STALE_COLOR, health_text, quality_text, satellite_label, system_color, value_label};
+use super::{
+    STALE_COLOR, health_text, not_listed_text, quality_text, satellite_label, system_color,
+    system_of, value_label, yes_no,
+};
 use crate::message::Latest;
 
 /// Height of the chart in points (start value of RR-23, `untested`).
 const CHART_HEIGHT: f32 = 220.0;
 /// Width of one bar on the argument axis.
 const BAR_WIDTH: f64 = 0.8;
+/// The distance of two bars on the argument axis.
+const BAR_SPACING: f64 = 1.0;
+/// The width of the outline of a bar in points.
+const BAR_OUTLINE_WIDTH: f32 = 1.0;
+/// The title of the value axis and of the C/N0 column.
+const CNO_AXIS_LABEL: &str = "C/N0 (dB-Hz)";
 /// The empty space between the bars of two satellites, on the argument axis.
 const SATELLITE_GAP: f64 = 1.0;
 /// The top of the chart in dB-Hz; the strongest signals are below it (start value).
@@ -49,11 +58,18 @@ fn code_text(signal: &SignalInfo) -> String {
     }
 }
 
-/// The bars of the chart: the signals sorted by `gnssId`, `svId` and `sigId`, one bar
-/// each, `1.0` apart; a gap of [`SATELLITE_GAP`] stands between two satellites.
-pub(crate) fn bar_specs(signals: &[SignalInfo]) -> Vec<BarSpec> {
+/// The signals sorted by `gnssId`, `svId` and `sigId`: the order of the bars and of the
+/// rows of the table.
+fn sorted_signals(signals: &[SignalInfo]) -> Vec<&SignalInfo> {
     let mut sorted: Vec<&SignalInfo> = signals.iter().collect();
     sorted.sort_by_key(|s| (s.gnss_id, s.sv_id, s.sig_id));
+    sorted
+}
+
+/// The bars of the chart, in the order of [`sorted_signals`], one bar each,
+/// [`BAR_SPACING`] apart; a gap of [`SATELLITE_GAP`] stands between two satellites.
+pub(crate) fn bar_specs(signals: &[SignalInfo]) -> Vec<BarSpec> {
+    let sorted = sorted_signals(signals);
     let mut specs = Vec::with_capacity(sorted.len());
     let mut x = 0.0;
     let mut previous: Option<(u8, u8)> = None;
@@ -72,9 +88,9 @@ pub(crate) fn bar_specs(signals: &[SignalInfo]) -> Vec<BarSpec> {
             ),
             cno_dbhz: f64::from(signal.cno_dbhz),
             used: signal.pr_used,
-            system: signal.satellite.map(|s| s.system()),
+            system: system_of(signal.satellite, signal.gnss_id),
         });
-        x += 1.0;
+        x += BAR_SPACING;
     }
     specs
 }
@@ -100,7 +116,7 @@ pub(crate) fn correction_source_text(source: CorrectionSource) -> String {
         CorrectionSource::Slas => "QZSS SLAS".to_owned(),
         CorrectionSource::Spartn => "SPARTN".to_owned(),
         CorrectionSource::Clas => "CLAS".to_owned(),
-        CorrectionSource::Other(raw) => format!("unknown ({raw})"),
+        CorrectionSource::Other(raw) => not_listed_text(raw),
     }
 }
 
@@ -112,13 +128,8 @@ pub(crate) fn iono_model_text(model: IonoModel) -> String {
         IonoModel::Sbas => "SBAS".to_owned(),
         IonoModel::KlobucharBeiDou => "Klobuchar (BeiDou)".to_owned(),
         IonoModel::DualFrequency => "dual frequency".to_owned(),
-        IonoModel::Other(raw) => format!("unknown ({raw})"),
+        IonoModel::Other(raw) => not_listed_text(raw),
     }
-}
-
-/// "yes" or "no".
-fn yes_no(flag: bool) -> &'static str {
-    if flag { "yes" } else { "no" }
 }
 
 /// Draws the chart.
@@ -138,7 +149,7 @@ fn chart(ui: &mut egui::Ui, specs: &[BarSpec], stale: bool) {
                 .name(&spec.label)
                 .width(BAR_WIDTH)
                 .fill(color)
-                .stroke(egui::Stroke::new(1.0, color))
+                .stroke(egui::Stroke::new(BAR_OUTLINE_WIDTH, color))
         })
         .collect();
     let labels = specs.to_vec();
@@ -151,7 +162,7 @@ fn chart(ui: &mut egui::Ui, specs: &[BarSpec], stale: bool) {
         .show_grid([false, true])
         .include_y(0.0)
         .include_y(CHART_TOP_DBHZ)
-        .y_axis_label("C/N0 (dB-Hz)")
+        .y_axis_label(CNO_AXIS_LABEL)
         .x_axis_formatter(move |mark, _| axis_label(&labels, mark.value))
         .show(ui, |plot_ui| {
             plot_ui.bar_chart(BarChart::new("C/N0", bars));
@@ -160,8 +171,6 @@ fn chart(ui: &mut egui::Ui, specs: &[BarSpec], stale: bool) {
 
 /// Draws the table of the signals.
 fn table(ui: &mut egui::Ui, signals: &[SignalInfo], stale: bool) {
-    let mut sorted: Vec<&SignalInfo> = signals.iter().collect();
-    sorted.sort_by_key(|s| (s.gnss_id, s.sv_id, s.sig_id));
     egui::ScrollArea::both()
         .auto_shrink([false, true])
         .show(ui, |ui| {
@@ -173,7 +182,7 @@ fn table(ui: &mut egui::Ui, signals: &[SignalInfo], stale: bool) {
                         "Sat",
                         "Signal",
                         "freqId",
-                        "C/N0",
+                        CNO_AXIS_LABEL,
                         "Quality",
                         "Health",
                         "prRes (m)",
@@ -186,7 +195,7 @@ fn table(ui: &mut egui::Ui, signals: &[SignalInfo], stale: bool) {
                         ui.strong(title);
                     }
                     ui.end_row();
-                    for s in sorted {
+                    for s in sorted_signals(signals) {
                         let cells = [
                             satellite_label(s.satellite, s.gnss_id, s.sv_id),
                             code_text(s),
@@ -281,6 +290,31 @@ mod tests {
         assert_eq!(specs[3].system, Some(System::Galileo));
     }
 
+    // BeiDou svId 60 has no library satellite (1.5.3); its bar still has the BeiDou
+    // system (1.5.2: gnssId 3).
+    #[test]
+    fn a_dropped_satellite_has_its_system_in_the_chart() {
+        let specs = bar_specs(&[signal(3, 60, 0, 30, true)]);
+        assert!(specs[0].label.starts_with("?3/60 "), "{}", specs[0].label);
+        assert_eq!(specs[0].system, Some(System::BeiDou));
+    }
+
+    // Rows and bars come from the same sort, whatever the order of the message.
+    #[test]
+    fn the_sort_orders_by_gnss_sv_and_sig() {
+        let signals = [
+            signal(2, 1, 0, 1, false),
+            signal(0, 7, 3, 2, false),
+            signal(0, 7, 0, 3, false),
+            signal(0, 5, 9, 4, false),
+        ];
+        let order: Vec<_> = sorted_signals(&signals)
+            .iter()
+            .map(|s| (s.gnss_id, s.sv_id, s.sig_id))
+            .collect();
+        assert_eq!(order, [(0, 5, 9), (0, 7, 0), (0, 7, 3), (2, 1, 0)]);
+    }
+
     #[test]
     fn a_signal_without_a_code_shows_its_raw_id() {
         // sigId 99 is not in table 4 of 1.5.4.
@@ -310,7 +344,7 @@ mod tests {
             (CorrectionSource::Slas, "QZSS SLAS"),
             (CorrectionSource::Spartn, "SPARTN"),
             (CorrectionSource::Clas, "CLAS"),
-            (CorrectionSource::Other(42), "unknown (42)"),
+            (CorrectionSource::Other(42), "not listed (42)"),
         ];
         for (source, text) in sources {
             assert_eq!(correction_source_text(source), text);
@@ -321,7 +355,7 @@ mod tests {
             (IonoModel::Sbas, "SBAS"),
             (IonoModel::KlobucharBeiDou, "Klobuchar (BeiDou)"),
             (IonoModel::DualFrequency, "dual frequency"),
-            (IonoModel::Other(5), "unknown (5)"),
+            (IonoModel::Other(5), "not listed (5)"),
         ];
         for (model, text) in models {
             assert_eq!(iono_model_text(model), text);

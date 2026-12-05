@@ -4,13 +4,14 @@
 use std::time::Instant;
 
 use eframe::egui;
+use rtklib2_core::time::Time;
 use rtklib2_formats::ubx::Message;
 use rtklib2_formats::ubx::nav::{
     CarrierSolution, FixType, NavDop, NavHpPosLlh, NavPvt, UtcDate, UtcTime,
 };
 
-use super::value_label;
-use crate::message::LiveData;
+use super::{not_listed_text, value_label, yes_no};
+use crate::message::{Latest, LiveData};
 
 /// Decimals of the degrees of a high precision position: `lon` and `lat` have the unit
 /// 1e-7 deg and `lonHp`, `latHp` 1e-9 deg (UBX-22008968 R01, 3.15.7).
@@ -21,6 +22,8 @@ const PVT_DEGREE_DECIMALS: usize = 7;
 const HP_METRE_DECIMALS: usize = 4;
 /// Decimals of a NAV-PVT length in metres: the unit is 1 mm (3.15.13).
 const PVT_METRE_DECIMALS: usize = 3;
+/// Milliseconds in a second.
+const MS_PER_SECOND: f64 = 1000.0;
 /// Milliseconds in a day.
 const DAY_MS: i64 = 86_400_000;
 /// Milliseconds in an hour and in a minute.
@@ -28,6 +31,11 @@ const HOUR_MS: i64 = 3_600_000;
 const MINUTE_MS: i64 = 60_000;
 /// The value of `sec` during a leap second (3.15.13: "0..60").
 const LEAP_SECOND: u8 = 60;
+/// The last value that the text shows in the leap second, so that it never reads 61 s.
+const LEAP_SECOND_LAST_S: f64 = 60.999;
+/// The separator of the date in `Time::format`, and the one that this panel shows.
+const LIBRARY_DATE_SEPARATOR: char = '/';
+const DATE_SEPARATOR: &str = "-";
 /// Kilometres per hour for one metre per second.
 const KMH_PER_MPS: f64 = 3.6;
 
@@ -40,7 +48,7 @@ pub(crate) fn fix_type_text(fix: FixType) -> String {
         FixType::Fix3D => "3D fix".to_owned(),
         FixType::GnssDeadReckoning => "GNSS and dead reckoning".to_owned(),
         FixType::TimeOnly => "time only".to_owned(),
-        FixType::Other(raw) => format!("unknown ({raw})"),
+        FixType::Other(raw) => not_listed_text(raw),
     }
 }
 
@@ -50,7 +58,7 @@ pub(crate) fn carrier_text(carrier: CarrierSolution) -> String {
         CarrierSolution::None => "none".to_owned(),
         CarrierSolution::Float => "float".to_owned(),
         CarrierSolution::Fixed => "fixed".to_owned(),
-        CarrierSolution::Other(raw) => format!("unknown ({raw})"),
+        CarrierSolution::Other(raw) => not_listed_text(raw),
     }
 }
 
@@ -80,16 +88,21 @@ pub(crate) struct PositionText {
     pub(crate) v_acc: String,
     /// The message that gave the values.
     pub(crate) source: PositionSource,
+    /// The message that gave the values is older than the stale limit.
+    pub(crate) stale: bool,
 }
 
 /// The position text: 9 decimals of the degrees from NAV-HPPOSLLH when its position is
-/// valid, else 7 decimals from NAV-PVT when its position is valid, else `None`.
+/// valid and the message is not stale, else 7 decimals from NAV-PVT when its position is
+/// valid, else `None`. A stale NAV-HPPOSLLH does not hide a live NAV-PVT.
 pub(crate) fn position_text(
-    pvt: Option<&NavPvt>,
-    hp: Option<&NavHpPosLlh>,
+    pvt: Option<&Latest<NavPvt>>,
+    hp: Option<&Latest<NavHpPosLlh>>,
+    now: Instant,
 ) -> Option<PositionText> {
     if let Some(hp) = hp
-        && let Some(position) = &hp.position
+        && !hp.is_stale(now)
+        && let Some(position) = &hp.value.position
     {
         let (d, m) = (HP_DEGREE_DECIMALS, HP_METRE_DECIMALS);
         return Some(PositionText {
@@ -97,60 +110,94 @@ pub(crate) fn position_text(
             longitude: format!("{:.d$}", position.lon_deg),
             height: format!("{:.m$}", position.height_m),
             height_msl: format!("{:.m$}", position.hmsl_m),
-            h_acc: format!("{:.m$}", hp.h_acc_m),
-            v_acc: format!("{:.m$}", hp.v_acc_m),
+            h_acc: format!("{:.m$}", hp.value.h_acc_m),
+            v_acc: format!("{:.m$}", hp.value.v_acc_m),
             source: PositionSource::HpPosLlh,
+            stale: false,
         });
     }
     let pvt = pvt?;
-    let position = pvt.position.as_ref()?;
+    let position = pvt.value.position.as_ref()?;
     let (d, m) = (PVT_DEGREE_DECIMALS, PVT_METRE_DECIMALS);
     Some(PositionText {
         latitude: format!("{:.d$}", position.lat_deg),
         longitude: format!("{:.d$}", position.lon_deg),
         height: format!("{:.m$}", position.height_m),
         height_msl: format!("{:.m$}", position.hmsl_m),
-        h_acc: format!("{:.m$}", pvt.h_acc_m),
-        v_acc: format!("{:.m$}", pvt.v_acc_m),
+        h_acc: format!("{:.m$}", pvt.value.h_acc_m),
+        v_acc: format!("{:.m$}", pvt.value.v_acc_m),
         source: PositionSource::Pvt,
+        stale: pvt.is_stale(now),
     })
 }
 
-/// The time of day as text, to the millisecond: `sec` plus `nano` (3.15.13). A
-/// negative sum or one of 60 s or more moves into the next or the last minute, and
-/// past midnight the day wraps; only a leap second (`sec` 60) keeps its own seconds.
-fn time_of_day_text(time: &UtcTime) -> String {
+/// The time of day as text, to the millisecond, with no date: `sec` plus `nano`
+/// (3.15.13). It does not wrap past midnight, because without a date the day is not
+/// known: the value stays between 00:00:00.000 and 23:59:59.999. During a leap second
+/// (`sec` 60) the text keeps its own seconds and never reads 61 s.
+fn clock_text(time: &UtcTime) -> String {
     let seconds = f64::from(time.second) + time.fraction_s;
     if time.second == LEAP_SECOND {
-        return format!("{:02}:{:02}:{:06.3}", time.hour, time.minute, seconds);
+        let shown = seconds.min(LEAP_SECOND_LAST_S);
+        return format!("{:02}:{:02}:{:06.3}", time.hour, time.minute, shown);
     }
     let base_ms = i64::from(time.hour) * HOUR_MS + i64::from(time.minute) * MINUTE_MS;
     // The sum is below a day plus a minute, so it fits `i64` with no loss.
-    let total_ms = (base_ms + (seconds * 1000.0).round() as i64).rem_euclid(DAY_MS);
+    let total_ms = (base_ms + (seconds * MS_PER_SECOND).round() as i64).clamp(0, DAY_MS - 1);
     format!(
         "{:02}:{:02}:{:06.3}",
         total_ms / HOUR_MS,
         total_ms % HOUR_MS / MINUTE_MS,
-        (total_ms % MINUTE_MS) as f64 / 1000.0
+        (total_ms % MINUTE_MS) as f64 / MS_PER_SECOND
     )
+}
+
+/// The date and the time of day as text, to the millisecond, when both are valid.
+///
+/// The fraction can carry over a second, a minute or midnight, so the text is made by
+/// `Time` of `rtklib2_core` (`from_calendar`, `format(3)`), which also moves the date.
+/// `Time` counts seconds without leap seconds, so a leap second (`sec` 60) is not given
+/// to it: its text keeps the given date and its own seconds (`clock_text`). A date that
+/// `Time` does not take (outside 1970 to 2099) is shown as the receiver gave it.
+fn date_time_text(date: UtcDate, time: &UtcTime) -> String {
+    let given = format!(
+        "{:04}-{:02}-{:02} {}",
+        date.year,
+        date.month,
+        date.day,
+        clock_text(time)
+    );
+    if time.second == LEAP_SECOND {
+        return given;
+    }
+    let calendar = [
+        f64::from(date.year),
+        f64::from(date.month),
+        f64::from(date.day),
+        f64::from(time.hour),
+        f64::from(time.minute),
+        f64::from(time.second) + time.fraction_s,
+    ];
+    match Time::from_calendar(calendar) {
+        Ok(moment) => moment
+            .format(3)
+            .replace(LIBRARY_DATE_SEPARATOR, DATE_SEPARATOR),
+        Err(_) => given,
+    }
 }
 
 /// The UTC date and time as text; a part that the receiver marks as not valid reads
 /// "not valid".
 pub(crate) fn utc_text(date: Option<UtcDate>, time: Option<UtcTime>) -> String {
-    let date = date.map(|d| format!("{:04}-{:02}-{:02}", d.year, d.month, d.day));
-    let time = time.map(|t| time_of_day_text(&t));
     match (date, time) {
-        (Some(date), Some(time)) => format!("{date} {time} UTC"),
-        (Some(date), None) => format!("{date}, time not valid"),
-        (None, Some(time)) => format!("{time} UTC, date not valid"),
+        (Some(date), Some(time)) => format!("{} UTC", date_time_text(date, &time)),
+        (Some(date), None) => format!(
+            "{:04}-{:02}-{:02}, time not valid",
+            date.year, date.month, date.day
+        ),
+        (None, Some(time)) => format!("{} UTC, date not valid", clock_text(&time)),
         (None, None) => "not valid".to_owned(),
     }
-}
-
-/// "yes" or "no".
-fn yes_no(flag: bool) -> &'static str {
-    if flag { "yes" } else { "no" }
 }
 
 /// The DOP values as one line (3.15.3: values are 0.01 steps).
@@ -212,12 +259,8 @@ pub(crate) fn show(ui: &mut egui::Ui, live: &LiveData, now: Instant) {
                 from_pvt(&|p| p.num_sv.to_string()),
                 pvt_stale,
             );
-            let hp_value = hp.map(|h| &h.value);
-            let position = position_text(pvt.map(|p| &p.value), hp_value);
-            let position_stale = match position.as_ref().map(|p| p.source) {
-                Some(PositionSource::HpPosLlh) => hp.is_some_and(|h| h.is_stale(now)),
-                _ => pvt_stale,
-            };
+            let position = position_text(pvt, hp, now);
+            let position_stale = position.as_ref().is_some_and(|p| p.stale);
             let part = |f: &dyn Fn(&PositionText) -> String| position.as_ref().map(f);
             row(
                 ui,
@@ -288,6 +331,7 @@ pub(crate) fn show(ui: &mut egui::Ui, live: &LiveData, now: Instant) {
 mod tests {
     use super::*;
     use rtklib2_formats::ubx::nav::{HpPosition, Position};
+    use std::time::Duration;
 
     #[test]
     fn every_fix_type_has_its_label() {
@@ -301,7 +345,7 @@ mod tests {
             "GNSS and dead reckoning"
         );
         assert_eq!(fix_type_text(FixType::TimeOnly), "time only");
-        assert_eq!(fix_type_text(FixType::Other(7)), "unknown (7)");
+        assert_eq!(fix_type_text(FixType::Other(7)), "not listed (7)");
     }
 
     #[test]
@@ -310,12 +354,11 @@ mod tests {
         assert_eq!(carrier_text(CarrierSolution::None), "none");
         assert_eq!(carrier_text(CarrierSolution::Float), "float");
         assert_eq!(carrier_text(CarrierSolution::Fixed), "fixed");
-        assert_eq!(carrier_text(CarrierSolution::Other(3)), "unknown (3)");
+        assert_eq!(carrier_text(CarrierSolution::Other(3)), "not listed (3)");
     }
 
     fn pvt_with(position: Option<Position>) -> NavPvt {
         let mut payload = vec![0u8; 92];
-        // Unscaled test values are set below on the decoded message.
         payload[20] = 3;
         let mut pvt = NavPvt::from_payload(&payload).unwrap();
         pvt.position = position;
@@ -332,24 +375,38 @@ mod tests {
         hp
     }
 
-    // Hand calculation: 9 decimals of 50.123456789 and 7 decimals of 50.1234568
-    // (rounded half up at the 8th decimal: ...6789 -> ...68).
-    #[test]
-    fn position_uses_the_high_precision_message_when_it_is_valid() {
-        let pvt = pvt_with(Some(Position {
+    fn latest<T>(value: T, at: Instant) -> Latest<T> {
+        Latest { value, at }
+    }
+
+    fn sample_position() -> Position {
+        Position {
             lon_deg: 8.987654321,
             lat_deg: 50.123456789,
             height_m: 120.5,
             hmsl_m: 80.25,
-        }));
-        let hp = hp_with(Some(HpPosition {
+        }
+    }
+
+    fn sample_hp() -> HpPosition {
+        HpPosition {
             lon_deg: 8.987654321,
             lat_deg: 50.123456789,
             height_m: 120.5001,
             hmsl_m: 80.2501,
-        }));
-        let text = position_text(Some(&pvt), Some(&hp)).unwrap();
+        }
+    }
+
+    // Hand calculation: 9 decimals of 50.123456789, and 7 decimals of the same value:
+    // 50.1234567|89 rounds to 50.1234568.
+    #[test]
+    fn position_uses_the_high_precision_message_when_it_is_valid_and_fresh() {
+        let now = Instant::now();
+        let pvt = latest(pvt_with(Some(sample_position())), now);
+        let hp = latest(hp_with(Some(sample_hp())), now);
+        let text = position_text(Some(&pvt), Some(&hp), now).unwrap();
         assert_eq!(text.source, PositionSource::HpPosLlh);
+        assert!(!text.stale);
         assert_eq!(text.latitude, "50.123456789");
         assert_eq!(text.longitude, "8.987654321");
         assert_eq!(text.height, "120.5001");
@@ -360,15 +417,11 @@ mod tests {
 
     #[test]
     fn position_falls_back_to_pvt_with_seven_decimals() {
-        let pvt = pvt_with(Some(Position {
-            lon_deg: 8.987654321,
-            lat_deg: 50.123456789,
-            height_m: 120.5,
-            hmsl_m: 80.25,
-        }));
-        let invalid_hp = hp_with(None);
+        let now = Instant::now();
+        let pvt = latest(pvt_with(Some(sample_position())), now);
+        let invalid_hp = latest(hp_with(None), now);
         for hp in [None, Some(&invalid_hp)] {
-            let text = position_text(Some(&pvt), hp).unwrap();
+            let text = position_text(Some(&pvt), hp, now).unwrap();
             assert_eq!(text.source, PositionSource::Pvt);
             assert_eq!(text.latitude, "50.1234568");
             assert_eq!(text.longitude, "8.9876543");
@@ -379,11 +432,32 @@ mod tests {
         }
     }
 
+    // A valid NAV-HPPOSLLH that is 4 s old (limit 3 s) does not hide a NAV-PVT that
+    // arrived now.
+    #[test]
+    fn a_stale_high_precision_message_does_not_hide_a_live_pvt() {
+        let now = Instant::now();
+        let old = now - Duration::from_secs(4);
+        let pvt = latest(pvt_with(Some(sample_position())), now);
+        let hp = latest(hp_with(Some(sample_hp())), old);
+        let text = position_text(Some(&pvt), Some(&hp), now).unwrap();
+        assert_eq!(text.source, PositionSource::Pvt);
+        assert_eq!(text.latitude, "50.1234568");
+        assert!(!text.stale);
+        // With no live NAV-PVT, the stale PVT is shown and marked.
+        let old_pvt = latest(pvt_with(Some(sample_position())), old);
+        let text = position_text(Some(&old_pvt), Some(&hp), now).unwrap();
+        assert_eq!(text.source, PositionSource::Pvt);
+        assert!(text.stale);
+    }
+
     #[test]
     fn no_valid_position_gives_none() {
-        assert_eq!(position_text(None, None), None);
-        let pvt = pvt_with(None);
-        assert_eq!(position_text(Some(&pvt), Some(&hp_with(None))), None);
+        let now = Instant::now();
+        assert_eq!(position_text(None, None, now), None);
+        let pvt = latest(pvt_with(None), now);
+        let hp = latest(hp_with(None), now);
+        assert_eq!(position_text(Some(&pvt), Some(&hp), now), None);
     }
 
     fn time(hour: u8, minute: u8, second: u8, fraction_s: f64) -> UtcTime {
@@ -395,29 +469,91 @@ mod tests {
         }
     }
 
+    fn date(year: u16, month: u8, day: u8) -> UtcDate {
+        UtcDate { year, month, day }
+    }
+
     // Hand calculations: 21 s + 0.25 s = 21.250 s; 21 s - 0.25 s = 20.750 s;
-    // 00:00:00 - 0.25 s = 23:59:59.750 of the day before (the date is not changed);
-    // 59 s + 0.75 s = 59.75 s; a leap second keeps `sec` 60: 60 s + 0.5 s = 60.500 s.
+    // 00:00:00 - 0.25 s is 23:59:59.750 of the day before: the date moves back.
     #[test]
-    fn time_of_day_is_rounded_to_the_millisecond() {
-        assert_eq!(time_of_day_text(&time(18, 3, 21, 0.25)), "18:03:21.250");
-        assert_eq!(time_of_day_text(&time(18, 3, 21, -0.25)), "18:03:20.750");
-        assert_eq!(time_of_day_text(&time(0, 0, 0, -0.25)), "23:59:59.750");
-        assert_eq!(time_of_day_text(&time(7, 8, 59, 0.75)), "07:08:59.750");
-        assert_eq!(time_of_day_text(&time(23, 59, 60, 0.5)), "23:59:60.500");
+    fn the_fraction_moves_the_time_and_the_date() {
+        let day = date(2026, 12, 5);
+        assert_eq!(
+            utc_text(Some(day), Some(time(18, 3, 21, 0.25))),
+            "2026-12-05 18:03:21.250 UTC"
+        );
+        assert_eq!(
+            utc_text(Some(day), Some(time(18, 3, 21, -0.25))),
+            "2026-12-05 18:03:20.750 UTC"
+        );
+        assert_eq!(
+            utc_text(Some(date(2026, 12, 6)), Some(time(0, 0, 0, -0.25))),
+            "2026-12-05 23:59:59.750 UTC"
+        );
+        // 59 s + 0.9996 s = 59.9996 s rounds to 60.000 s: the next minute, and at the
+        // end of the day the next date.
+        assert_eq!(
+            utc_text(Some(date(2026, 12, 5)), Some(time(23, 59, 59, 0.9996))),
+            "2026-12-06 00:00:00.000 UTC"
+        );
+        assert_eq!(
+            utc_text(Some(date(2026, 12, 31)), Some(time(23, 59, 59, 0.9996))),
+            "2027-01-01 00:00:00.000 UTC"
+        );
+    }
+
+    // `sec` 60 (a leap second) keeps its date and its seconds; the text never reads 61.
+    #[test]
+    fn a_leap_second_stays_readable() {
+        let day = date(2016, 12, 31);
+        assert_eq!(
+            utc_text(Some(day), Some(time(23, 59, 60, 0.5))),
+            "2016-12-31 23:59:60.500 UTC"
+        );
+        assert_eq!(
+            utc_text(Some(day), Some(time(23, 59, 60, 1.0))),
+            "2016-12-31 23:59:60.999 UTC"
+        );
+        assert_eq!(
+            utc_text(Some(day), Some(time(23, 59, 60, 0.0))),
+            "2016-12-31 23:59:60.000 UTC"
+        );
+    }
+
+    // With no valid date the day is not known: the time does not wrap past midnight.
+    #[test]
+    fn without_a_date_the_time_does_not_wrap() {
+        assert_eq!(
+            utc_text(None, Some(time(0, 0, 0, -0.25))),
+            "00:00:00.000 UTC, date not valid"
+        );
+        assert_eq!(
+            utc_text(None, Some(time(23, 59, 59, 0.9996))),
+            "23:59:59.999 UTC, date not valid"
+        );
+        assert_eq!(
+            utc_text(None, Some(time(18, 3, 21, 0.25))),
+            "18:03:21.250 UTC, date not valid"
+        );
     }
 
     #[test]
     fn utc_text_tells_what_is_not_valid() {
-        let date = UtcDate {
-            year: 2026,
-            month: 12,
-            day: 5,
-        };
-        let t = time(18, 3, 21, 0.0);
-        assert_eq!(utc_text(Some(date), Some(t)), "2026-12-05 18:03:21.000 UTC");
-        assert_eq!(utc_text(Some(date), None), "2026-12-05, time not valid");
-        assert_eq!(utc_text(None, Some(t)), "18:03:21.000 UTC, date not valid");
+        let day = date(2026, 12, 5);
+        assert_eq!(
+            utc_text(Some(day), Some(time(18, 3, 21, 0.0))),
+            "2026-12-05 18:03:21.000 UTC"
+        );
+        assert_eq!(utc_text(Some(day), None), "2026-12-05, time not valid");
         assert_eq!(utc_text(None, None), "not valid");
+    }
+
+    // A year that `Time` does not take (before 1970) is shown as the receiver gave it.
+    #[test]
+    fn a_date_outside_the_library_range_is_shown_as_given() {
+        assert_eq!(
+            utc_text(Some(date(1969, 1, 1)), Some(time(1, 2, 3, 0.5))),
+            "1969-01-01 01:02:03.500 UTC"
+        );
     }
 }
