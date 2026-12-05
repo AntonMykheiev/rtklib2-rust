@@ -3,24 +3,25 @@
 //! `App::logic` drains the events of the I/O thread and updates the state; `App::ui`
 //! draws from the state and sends commands. Neither of them blocks.
 
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use rtklib2_formats::ubx::Frame;
-use rtklib2_formats::ubx::cfg::{AckOutcome, DEFAULT_ACK_TIMEOUT};
+use rtklib2_formats::ubx::cfg::{AckOutcome, DEFAULT_ACK_TIMEOUT, KeyId, Layer};
 use rtklib2_formats::ubx::mon::MonVer;
 
+use crate::config_model::ConfigModel;
 use crate::history::{History, Reference};
 use crate::message::{Decoded, LiveData, MessageCounts, version_text};
+use crate::panels::config::{self, ConfigButton};
 use crate::panels::connection::{Action, ConnectionPanel, ConnectionView};
 use crate::panels::dashboard::{self, START_REFERENCE};
 use crate::panels::{device, fix, messages, signals, sky};
 use crate::session::{
-    AckReport, Command, Event, SessionHandle, StreamStats, gui_messages_frame,
-    raw_measurements_frame,
+    Command, Event, GUI_MESSAGE_ITEMS, MessageSet, RAW_MESSAGE_ITEMS, ReadRequest, Request,
+    RequestOutcome, RequestReport, SessionHandle, StreamStats, Tag, TagIssuer, UNCERTAIN_CLAUSE,
 };
 
 /// Text of the status bar while no receiver is connected.
@@ -32,8 +33,11 @@ const PURPOSE_GUI_MESSAGES: &str = "GUI messages in RAM";
 /// What the status bar calls the write of the raw measurements.
 const PURPOSE_RAW_MEASUREMENTS: &str = "Raw measurements in RAM";
 
-/// Added to the status text of an answer that may belong to an earlier write.
-const UNCERTAIN_CLAUSE: &str = " (not certain: an earlier write of the same kind had no answer)";
+/// What the status bar calls the poll of the version. It has no status text of its own.
+const PURPOSE_VERSION_POLL: &str = "Version poll";
+
+/// What the status bar calls the read of the message outputs at connect.
+const PURPOSE_CONNECT_READ: &str = "Read at connect";
 
 /// Said on both switches: the program writes to RAM only and never turns off.
 const OUTPUTS_STAY_TEXT: &str = "The receiver keeps these outputs until it restarts or loses power. The program does not turn them off.";
@@ -65,9 +69,15 @@ pub(crate) struct Model {
     pub(crate) history: History,
     /// When the connection ended; `None` while it lives or before the first one.
     ended_at: Option<Instant>,
-    /// What each queued CFG frame is for, in the order of the send queue. Every CFG
-    /// frame of the program gets one answer, so each `Event::Ack` takes the first.
-    queued_writes: VecDeque<&'static str>,
+    /// The tags of this connection.
+    tags: TagIssuer,
+    /// What each request of the program itself is for, by tag. The configuration model
+    /// keeps the tags of its own requests.
+    purposes: HashMap<Tag, &'static str>,
+    /// The configuration screen.
+    pub(crate) config: ConfigModel,
+    /// Requests that a report asked for (the read-backs); the program queues them.
+    outbox: Vec<(Tag, Request)>,
 }
 
 impl Model {
@@ -84,41 +94,82 @@ impl Model {
             live: LiveData::default(),
             history: History::default(),
             ended_at: None,
-            queued_writes: VecDeque::new(),
+            tags: TagIssuer::default(),
+            purposes: HashMap::new(),
+            config: ConfigModel::new(),
+            outbox: Vec::new(),
         }
     }
 
-    /// Notes that a CFG frame was queued, for this purpose.
-    pub(crate) fn expect_ack(&mut self, purpose: &'static str) {
-        self.queued_writes.push_back(purpose);
+    /// Gives a new tag to a request of the program itself and notes what it is for.
+    /// A read is the read at connect: its report fills the data of preset P4. A
+    /// request of a user action is never made here: the configuration model makes its
+    /// own tags.
+    pub(crate) fn note_request(&mut self, tag: Tag, request: &Request) {
+        match request {
+            Request::VersionPoll => {
+                self.purposes.insert(tag, PURPOSE_VERSION_POLL);
+            }
+            Request::MessagesOn(MessageSet::Gui) => {
+                self.purposes.insert(tag, PURPOSE_GUI_MESSAGES);
+            }
+            Request::MessagesOn(MessageSet::Raw) => {
+                self.purposes.insert(tag, PURPOSE_RAW_MEASUREMENTS);
+            }
+            Request::Read(read) => {
+                self.purposes.insert(tag, PURPOSE_CONNECT_READ);
+                self.config.expect_connect_read(tag, read.keys.clone());
+            }
+            Request::User(_) => (),
+        }
     }
 
-    /// The status text of the answer to a CFG frame. An answer that may belong to an
-    /// earlier frame of the same kind (`uncertain`, see `AckReport`) gets a clause that
-    /// says so. "No answer" says only that no answer came in time.
-    fn ack_status(&mut self, report: AckReport) -> String {
-        let what = self.queued_writes.pop_front().map_or_else(
-            || format!("Message 0x{:02x} 0x{:02x}", report.class, report.id),
+    /// A new tag for a request of the program itself.
+    pub(crate) fn issue_tag(&mut self) -> Tag {
+        self.tags.issue()
+    }
+
+    /// Takes the requests that reports asked for.
+    pub(crate) fn take_outbox(&mut self) -> Vec<(Tag, Request)> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    /// Takes the report of a request: the status text, and the data of the
+    /// configuration screen.
+    fn on_report(&mut self, report: &RequestReport) {
+        if let Some(effect) = self.config.on_report(&mut self.tags, report) {
+            self.outbox.extend(effect.follow_up);
+            self.status = report_status(&effect.what, report);
+            return;
+        }
+        let purpose = self.purposes.remove(&report.tag);
+        // A write of the frame is no news; the version poll has no other report.
+        if report.outcome == RequestOutcome::Sent || purpose == Some(PURPOSE_VERSION_POLL) {
+            return;
+        }
+        let what = purpose.map_or_else(
+            || match report.class_id {
+                Some((class, id)) => format!("Message 0x{class:02x} 0x{id:02x}"),
+                None => "Message".to_owned(),
+            },
             str::to_owned,
         );
-        let clause = if report.uncertain {
-            UNCERTAIN_CLAUSE
-        } else {
-            ""
-        };
-        match report.outcome {
-            AckOutcome::Acked => format!("{what}: acknowledged by the receiver{clause}"),
-            AckOutcome::Rejected => format!("{what}: rejected by the receiver{clause}"),
-            AckOutcome::NoAnswer => format!(
-                "{what}: no answer from the receiver within {} s",
-                DEFAULT_ACK_TIMEOUT.as_secs()
-            ),
-        }
+        self.status = report_status(&what, report);
     }
 
     /// Clears the data of the last connection and shows that a port is opening.
-    pub(crate) fn begin_connect(&mut self, path: &str) {
+    /// `tags` is the issuer that made the tags of the `startup` requests.
+    pub(crate) fn begin_connect(
+        &mut self,
+        path: &str,
+        tags: TagIssuer,
+        startup: &[(Tag, Request)],
+    ) {
         *self = Model::new();
+        self.tags = tags;
+        for (tag, request) in startup {
+            self.note_request(*tag, request);
+        }
         self.connected = true;
         self.status = format!("Opening {path} ...");
     }
@@ -141,6 +192,7 @@ impl Model {
 
     /// The connection thread ended without a last event.
     pub(crate) fn thread_ended(&mut self) {
+        self.config.on_disconnect(&mut self.tags);
         self.connected = false;
         self.recording = None;
         self.status = "Disconnected: the connection thread ended".to_owned();
@@ -168,7 +220,7 @@ impl Model {
                     _ => (),
                 }
             }
-            Event::Ack(report) => self.status = self.ack_status(report),
+            Event::Report(report) => self.on_report(&report),
             Event::SendFailed(text) => self.status = format!("Cannot send a frame: {text}"),
             Event::Stats(stats) => {
                 self.recorded_bytes = stats.recorded_bytes;
@@ -189,6 +241,7 @@ impl Model {
                 self.recording = None;
             }
             Event::Disconnected(text) => {
+                self.config.on_disconnect(&mut self.tags);
                 self.status = text;
                 self.connected = false;
                 self.recording = None;
@@ -199,13 +252,42 @@ impl Model {
     }
 }
 
+/// The status text of the end of a request. An answer that may belong to an earlier
+/// message of the same kind (`uncertain`, see `RequestReport`) gets a clause that says
+/// so. "No answer" says only that no answer came in time.
+pub(crate) fn report_status(what: &str, report: &RequestReport) -> String {
+    let clause = if report.uncertain {
+        UNCERTAIN_CLAUSE
+    } else {
+        ""
+    };
+    let ended = |outcome: AckOutcome| match outcome {
+        AckOutcome::Acked => format!("acknowledged by the receiver{clause}"),
+        AckOutcome::Rejected => format!("rejected by the receiver{clause}"),
+        AckOutcome::NoAnswer => format!(
+            "no answer from the receiver within {} s",
+            DEFAULT_ACK_TIMEOUT.as_secs()
+        ),
+    };
+    match &report.outcome {
+        RequestOutcome::Sent => format!("{what}: sent"),
+        RequestOutcome::Ack(outcome) => format!("{what}: {}", ended(*outcome)),
+        RequestOutcome::Read(result) => {
+            let no_values = result.outcome == AckOutcome::Acked && result.answer.is_none();
+            let tail = if no_values { " (no values came)" } else { "" };
+            format!("{what}: {}{tail}", ended(result.outcome))
+        }
+        RequestOutcome::NotSent(reason) => format!("{what}: not sent: {reason}"),
+    }
+}
+
 /// The two switches of the left panel (decision 3 of RR-23). Both start on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DeviceOptions {
+pub(crate) struct DeviceOptions {
     /// Turn on the messages of the panels, in RAM, when the port is open.
-    gui_messages: bool,
+    pub(crate) gui_messages: bool,
     /// Turn on RXM-RAWX and RXM-SFRBX, in RAM, when a recording starts.
-    raw_measurements: bool,
+    pub(crate) raw_measurements: bool,
 }
 
 impl Default for DeviceOptions {
@@ -217,21 +299,52 @@ impl Default for DeviceOptions {
     }
 }
 
-/// The frame that the program writes when the port opens: the GUI messages, only when
-/// their switch is on.
-fn startup_frame(options: DeviceOptions) -> Option<Result<Frame, rtklib2_formats::Error>> {
-    options.gui_messages.then(gui_messages_frame)
+/// The keys of the read at connect: the eight message outputs that the program turns
+/// on (RR-25, D4). The read keeps their RAM values from before the program changed them,
+/// for preset P4.
+fn connect_read_keys() -> Vec<KeyId> {
+    GUI_MESSAGE_ITEMS
+        .iter()
+        .chain(RAW_MESSAGE_ITEMS.iter())
+        .map(|info| info.id)
+        .collect()
 }
 
-/// The frame that the program queues after `event`: the raw measurements, only after a
-/// recording has started and only when their switch is on. A failed recording starts
-/// nothing.
-fn frame_after_event(
-    event: &Event,
-    options: DeviceOptions,
-) -> Option<Result<Frame, rtklib2_formats::Error>> {
+/// The requests that the program makes when the port opens (RR-25, D4). With the GUI
+/// messages on: the read of the message outputs of RAM (a poll, it writes nothing), the
+/// VALSET of the GUI messages (RAM only) and the version poll. With them off: the
+/// version poll. None of them is a request of a user action.
+pub(crate) fn startup_requests(options: DeviceOptions) -> Vec<Request> {
+    if options.gui_messages {
+        vec![
+            Request::Read(ReadRequest {
+                layer: Layer::Ram,
+                keys: connect_read_keys(),
+            }),
+            Request::MessagesOn(MessageSet::Gui),
+            Request::VersionPoll,
+        ]
+    } else {
+        vec![Request::VersionPoll]
+    }
+}
+
+/// The request that the program makes after `event`: the raw measurements (RAM only),
+/// only after a recording has started and only when their switch is on. A failed
+/// recording starts nothing.
+pub(crate) fn request_after_event(event: &Event, options: DeviceOptions) -> Option<Request> {
     (options.raw_measurements && matches!(event, Event::RecordingStarted(_)))
-        .then(raw_measurements_frame)
+        .then_some(Request::MessagesOn(MessageSet::Raw))
+}
+
+/// Gives each request its own tag.
+pub(crate) fn tag_requests(requests: Vec<Request>) -> (TagIssuer, Vec<(Tag, Request)>) {
+    let mut issuer = TagIssuer::default();
+    let tagged = requests
+        .into_iter()
+        .map(|request| (issuer.issue(), request))
+        .collect();
+    (issuer, tagged)
 }
 
 /// True when the window must be painted again without input: a session lives (its
@@ -253,16 +366,19 @@ enum View {
     Dashboard,
     /// The version and the RF part.
     Device,
+    /// The configuration of the receiver.
+    Configuration,
     /// The message table.
     Messages,
 }
 
 impl View {
-    const ALL: [(View, &'static str); 5] = [
+    const ALL: [(View, &'static str); 6] = [
         (View::Receiver, "Fix and sky"),
         (View::Signals, "Signals"),
         (View::Dashboard, "Dashboard"),
         (View::Device, "Device"),
+        (View::Configuration, "Configuration"),
         (View::Messages, "Messages"),
     ];
 }
@@ -294,28 +410,15 @@ impl App {
 
     fn connect(&mut self, path: String, baud_rate: u32) {
         let ctx = self.ctx.clone();
-        let mut startup = Vec::new();
-        let mut note = None;
-        match startup_frame(self.options) {
-            Some(Ok(frame)) => startup.push(frame),
-            Some(Err(error)) => note = Some(format!("Cannot make the message switch: {error}")),
-            None => (),
-        }
-        let wrote = !startup.is_empty();
+        let (issuer, startup) = tag_requests(startup_requests(self.options));
         match SessionHandle::spawn(
             path.clone(),
             baud_rate,
-            startup,
+            startup.clone(),
             Box::new(move || ctx.request_repaint()),
         ) {
             Ok(handle) => {
-                self.model.begin_connect(&path);
-                if wrote {
-                    self.model.expect_ack(PURPOSE_GUI_MESSAGES);
-                }
-                if let Some(note) = note {
-                    self.model.status = note;
-                }
+                self.model.begin_connect(&path, issuer, &startup);
                 self.session = Some(handle);
             }
             Err(error) => {
@@ -332,22 +435,36 @@ impl App {
         }
     }
 
-    /// Queues the VALSET that turns on RXM-RAWX and RXM-SFRBX, in RAM.
-    fn queue_raw_measurements(&mut self, frame: Result<Frame, rtklib2_formats::Error>) {
-        match frame {
-            Ok(frame) => self.queue_write(frame, PURPOSE_RAW_MEASUREMENTS),
-            Err(error) => {
-                self.model.status = format!("Cannot make the raw measurement switch: {error}");
-            }
+    /// Queues requests that the model made, in order.
+    fn queue_all(&mut self, requests: Vec<(Tag, Request)>) {
+        for (tag, request) in requests {
+            self.send(Command::Queue(tag, request));
         }
     }
 
-    /// Queues a CFG frame and notes what it is for.
-    fn queue_write(&mut self, frame: Frame, purpose: &'static str) {
+    /// Queues a request of the program itself (not of a user action) and notes what it
+    /// is for.
+    fn queue_automatic(&mut self, request: Request) {
         if self.session.is_some() {
-            self.model.expect_ack(purpose);
-            self.send(Command::SendUbx(frame));
+            let tag = self.model.issue_tag();
+            self.model.note_request(tag, &request);
+            self.send(Command::Queue(tag, request));
         }
+    }
+
+    /// A button of the configuration screen that needs tags. The model builds the
+    /// requests; only these three buttons can, with the confirm of a dialog.
+    fn do_config_button(&mut self, button: ConfigButton) {
+        if self.session.is_none() {
+            return;
+        }
+        let model = &mut self.model;
+        let requests = match button {
+            ConfigButton::Read => model.config.press_read(&mut model.tags),
+            ConfigButton::Write => model.config.press_write(&mut model.tags),
+            ConfigButton::ConfirmOk => model.config.confirm_ok(&mut model.tags),
+        };
+        self.queue_all(requests);
     }
 
     fn do_action(&mut self, action: Action) {
@@ -382,11 +499,13 @@ impl eframe::App for App {
             }
         }
         for event in events {
-            let raw_frame = frame_after_event(&event, self.options);
+            let automatic = request_after_event(&event, self.options);
             ended |= self.model.apply(event);
-            if let Some(frame) = raw_frame {
-                self.queue_raw_measurements(frame);
+            if let Some(request) = automatic {
+                self.queue_automatic(request);
             }
+            let follow_up = self.model.take_outbox();
+            self.queue_all(follow_up);
         }
         if thread_gone {
             if self.model.connected {
@@ -405,6 +524,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let mut action = None;
+        let mut config_button = None;
         egui::Panel::bottom("status_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(&self.model.status);
@@ -469,6 +589,9 @@ impl eframe::App for App {
                     ended,
                     now,
                 ),
+                View::Configuration => {
+                    config_button = config::show(ui, &mut self.model.config, self.model.connected);
+                }
                 View::Messages => {
                     messages::show(
                         ui,
@@ -483,6 +606,9 @@ impl eframe::App for App {
         if let Some(action) = action {
             self.do_action(action);
         }
+        if let Some(button) = config_button {
+            self.do_config_button(button);
+        }
     }
 }
 
@@ -491,6 +617,7 @@ mod tests {
     use super::*;
     use crate::session::StreamStats;
     use rtklib2_formats::ubx::ack::AckNak;
+    use rtklib2_formats::ubx::cfg::ValGetResult;
     use rtklib2_formats::ubx::{Frame, Message, ReaderStats};
 
     fn ver_decoded() -> Decoded {
@@ -511,7 +638,7 @@ mod tests {
     fn events_update_the_model() {
         let mut model = Model::new();
         assert_eq!(model.status, STATUS_NOT_CONNECTED);
-        model.begin_connect("/dev/x");
+        model.begin_connect("/dev/x", TagIssuer::default(), &[]);
         assert!(model.connected);
         assert!(!model.apply(Event::Opened));
         assert_eq!(model.status, "Connected");
@@ -559,32 +686,43 @@ mod tests {
         assert_eq!(model.status, "Cannot write a.ubx: full");
     }
 
-    // The answer to a CFG frame takes the purpose that was queued first. A late answer
-    // that no purpose waits for still gets a text.
-    #[test]
-    fn ack_events_give_the_status_of_the_queued_write() {
+    /// A model that is connected, with the startup requests of `requests` (tags 0, 1, ..).
+    fn connected_model(requests: Vec<Request>) -> Model {
+        let (issuer, startup) = tag_requests(requests);
         let mut model = Model::new();
-        model.expect_ack(PURPOSE_GUI_MESSAGES);
-        model.expect_ack(PURPOSE_RAW_MEASUREMENTS);
-        let report = |outcome| {
-            Event::Ack(AckReport {
-                class: 0x06,
-                id: 0x8a,
-                outcome,
-                uncertain: false,
-            })
-        };
-        model.apply(report(AckOutcome::Acked));
+        model.begin_connect("/dev/x", issuer, &startup);
+        model
+    }
+
+    fn ack_event(tag: u64, outcome: AckOutcome, uncertain: bool) -> Event {
+        Event::Report(RequestReport {
+            tag: Tag::test(tag),
+            class_id: Some((0x06, 0x8a)),
+            outcome: RequestOutcome::Ack(outcome),
+            uncertain,
+        })
+    }
+
+    // The report of a request takes the purpose of its tag, not the place in a queue. A
+    // report of an unknown tag still gets a text.
+    #[test]
+    fn report_events_give_the_status_of_the_request_with_that_tag() {
+        let mut model = connected_model(vec![
+            Request::MessagesOn(MessageSet::Gui),
+            Request::MessagesOn(MessageSet::Raw),
+        ]);
+        // The second request is answered first: the text follows the tag.
+        model.apply(ack_event(1, AckOutcome::Acked, false));
         assert_eq!(
             model.status,
-            "GUI messages in RAM: acknowledged by the receiver"
+            "Raw measurements in RAM: acknowledged by the receiver"
         );
-        model.apply(report(AckOutcome::Rejected));
+        model.apply(ack_event(0, AckOutcome::Rejected, false));
         assert_eq!(
             model.status,
-            "Raw measurements in RAM: rejected by the receiver"
+            "GUI messages in RAM: rejected by the receiver"
         );
-        model.apply(report(AckOutcome::NoAnswer));
+        model.apply(ack_event(9, AckOutcome::NoAnswer, false));
         assert_eq!(
             model.status,
             "Message 0x06 0x8a: no answer from the receiver within 2 s"
@@ -593,25 +731,47 @@ mod tests {
         assert_eq!(model.status, "Cannot send a frame: busy");
     }
 
-    // The NAK message and the outcome event come in this order from the session; the
-    // outcome event gives the last status text.
+    // The NAK message and the report come in this order from the session; the report
+    // gives the last status text.
     #[test]
-    fn the_outcome_text_follows_the_nak_message() {
-        let mut model = Model::new();
-        model.expect_ack(PURPOSE_GUI_MESSAGES);
+    fn the_report_text_follows_the_nak_message() {
+        let mut model = connected_model(vec![Request::MessagesOn(MessageSet::Gui)]);
         model.apply(Event::Message(
             Decoded::AckNak(AckNak { class: 6, id: 0x8a }),
             Instant::now(),
         ));
-        model.apply(Event::Ack(AckReport {
-            class: 6,
-            id: 0x8a,
-            outcome: AckOutcome::Rejected,
+        model.apply(ack_event(0, AckOutcome::Rejected, false));
+        assert_eq!(
+            model.status,
+            "GUI messages in RAM: rejected by the receiver"
+        );
+    }
+
+    // The version poll gives no status text of its own, and the write of a frame that
+    // does not wait is no news; a request that was not sent says why.
+    #[test]
+    fn sent_and_version_poll_reports_do_not_change_the_status_and_not_sent_does() {
+        let mut model = connected_model(vec![
+            Request::VersionPoll,
+            Request::MessagesOn(MessageSet::Gui),
+        ]);
+        model.status = "before".to_owned();
+        model.apply(Event::Report(RequestReport {
+            tag: Tag::test(0),
+            class_id: Some((0x0a, 0x04)),
+            outcome: RequestOutcome::Sent,
+            uncertain: false,
+        }));
+        assert_eq!(model.status, "before");
+        model.apply(Event::Report(RequestReport {
+            tag: Tag::test(1),
+            class_id: None,
+            outcome: RequestOutcome::NotSent("more than 64 items".to_owned()),
             uncertain: false,
         }));
         assert_eq!(
             model.status,
-            "GUI messages in RAM: rejected by the receiver"
+            "GUI messages in RAM: not sent: more than 64 items"
         );
     }
 
@@ -623,7 +783,7 @@ mod tests {
         model.apply(Event::Message(Decoded::from_frame(&dop), now));
         assert!(model.live.dop.is_some());
         assert_eq!(model.counts.total(), 1);
-        model.begin_connect("/dev/x");
+        model.begin_connect("/dev/x", TagIssuer::default(), &[]);
         assert!(model.live.dop.is_none(), "a new connection clears the data");
     }
 
@@ -634,51 +794,156 @@ mod tests {
         assert!(options.raw_measurements);
     }
 
-    // An uncertain answer says so; "no answer" has no clause.
+    // An uncertain answer says so; "no answer" has no clause. The clause names a message,
+    // not a write (a VALGET is a read), RR-25 D9.
     #[test]
     fn an_uncertain_answer_has_the_clause() {
-        let mut model = Model::new();
-        let uncertain = |outcome| {
-            Event::Ack(AckReport {
-                class: 0x06,
-                id: 0x8a,
+        let mut model = connected_model(vec![
+            Request::MessagesOn(MessageSet::Raw),
+            Request::MessagesOn(MessageSet::Raw),
+        ]);
+        model.apply(ack_event(0, AckOutcome::Acked, true));
+        assert_eq!(
+            model.status,
+            "Raw measurements in RAM: acknowledged by the receiver (not certain: an earlier message of the same kind had no answer)"
+        );
+        model.apply(ack_event(1, AckOutcome::Rejected, true));
+        assert_eq!(
+            model.status,
+            "Raw measurements in RAM: rejected by the receiver (not certain: an earlier message of the same kind had no answer)"
+        );
+    }
+
+    fn hand_made_options() -> [DeviceOptions; 4] {
+        let option = |gui_messages, raw_measurements| DeviceOptions {
+            gui_messages,
+            raw_measurements,
+        };
+        [
+            option(true, true),
+            option(true, false),
+            option(false, true),
+            option(false, false),
+        ]
+    }
+
+    // S2 (RR-25, D7), part 1: for the four values of the switches the startup requests
+    // are exactly the list of D4. The eight keys are the Key IDs of 6.9.11, written by
+    // hand: the six of the GUI, then RXM-RAWX and RXM-SFRBX.
+    #[test]
+    fn s2_the_startup_requests_are_the_list_of_the_record() {
+        let msgout_keys: Vec<KeyId> = [
+            0x2091_0009,
+            0x2091_0036,
+            0x2091_003b,
+            0x2091_0018,
+            0x2091_0348,
+            0x2091_035c,
+            0x2091_02a7,
+            0x2091_0234,
+        ]
+        .into_iter()
+        .map(KeyId::new)
+        .collect();
+        for options in hand_made_options() {
+            let expected = if options.gui_messages {
+                vec![
+                    Request::Read(ReadRequest {
+                        layer: Layer::Ram,
+                        keys: msgout_keys.clone(),
+                    }),
+                    Request::MessagesOn(MessageSet::Gui),
+                    Request::VersionPoll,
+                ]
+            } else {
+                vec![Request::VersionPoll]
+            };
+            assert_eq!(startup_requests(options), expected, "{options:?}");
+        }
+    }
+
+    /// The name of an event kind. The `match` has no catch-all arm: a new kind of event
+    /// does not compile until this test knows it (S2).
+    fn event_kind(event: &Event) -> &'static str {
+        match event {
+            Event::Opened => "opened",
+            Event::Message(..) => "message",
+            Event::Stats(_) => "stats",
+            Event::Report(_) => "report",
+            Event::SendFailed(_) => "send failed",
+            Event::RecordingStarted(_) => "recording started",
+            Event::RecordingStopped { .. } => "recording stopped",
+            Event::RecordingFailed(_) => "recording failed",
+            Event::Disconnected(_) => "disconnected",
+        }
+    }
+
+    /// One event of each kind, and a report of each outcome.
+    fn all_events() -> Vec<Event> {
+        let report = |outcome| {
+            Event::Report(RequestReport {
+                tag: Tag::test(0),
+                class_id: Some((0x06, 0x8b)),
                 outcome,
-                uncertain: true,
+                uncertain: false,
             })
         };
-        model.expect_ack(PURPOSE_RAW_MEASUREMENTS);
-        model.apply(uncertain(AckOutcome::Acked));
-        assert_eq!(
-            model.status,
-            "Raw measurements in RAM: acknowledged by the receiver (not certain: an earlier write of the same kind had no answer)"
-        );
-        model.expect_ack(PURPOSE_RAW_MEASUREMENTS);
-        model.apply(uncertain(AckOutcome::Rejected));
-        assert_eq!(
-            model.status,
-            "Raw measurements in RAM: rejected by the receiver (not certain: an earlier write of the same kind had no answer)"
-        );
+        let stats = StreamStats {
+            bytes_read: 0,
+            reader: ReaderStats::default(),
+            dropped_events: 0,
+            recorded_bytes: 0,
+        };
+        vec![
+            Event::Opened,
+            Event::Message(ver_decoded(), Instant::now()),
+            Event::Stats(stats),
+            report(RequestOutcome::Sent),
+            report(RequestOutcome::Ack(AckOutcome::Acked)),
+            report(RequestOutcome::Ack(AckOutcome::Rejected)),
+            report(RequestOutcome::Ack(AckOutcome::NoAnswer)),
+            report(RequestOutcome::Read(ValGetResult {
+                answer: None,
+                outcome: AckOutcome::Acked,
+            })),
+            report(RequestOutcome::NotSent("x".to_owned())),
+            Event::SendFailed("x".to_owned()),
+            Event::RecordingStarted(PathBuf::from("a.ubx")),
+            Event::RecordingStopped {
+                path: PathBuf::from("a.ubx"),
+                bytes: 0,
+            },
+            Event::RecordingFailed("x".to_owned()),
+            Event::Disconnected("x".to_owned()),
+        ]
     }
 
-    // MT1: which frames the program queues, as pure functions of the switches and the
-    // event. The frames themselves are the two builders of the session.
+    // S2, part 2: for every kind of event and every value of the switches the request
+    // after the event is none, or the RAM-only raw message switch after a started
+    // recording with its switch on. No result is a request of a user action.
     #[test]
-    fn the_gui_valset_is_a_startup_frame_only_when_its_switch_is_on() {
-        let on = DeviceOptions {
-            gui_messages: true,
-            raw_measurements: false,
-        };
-        let off = DeviceOptions {
-            gui_messages: false,
-            raw_measurements: true,
-        };
-        assert_eq!(
-            startup_frame(on).unwrap().unwrap(),
-            gui_messages_frame().unwrap()
-        );
-        assert!(startup_frame(off).is_none());
+    fn s2_no_event_makes_a_user_request() {
+        let events = all_events();
+        let mut kinds: Vec<&str> = events.iter().map(event_kind).collect();
+        kinds.dedup();
+        assert_eq!(kinds.len(), 9, "every kind of event is in the list");
+        for options in hand_made_options() {
+            for event in &events {
+                let request = request_after_event(event, options);
+                let started = matches!(event, Event::RecordingStarted(_));
+                match request {
+                    None => assert!(!(started && options.raw_measurements), "{event:?}"),
+                    Some(request) => {
+                        assert!(started && options.raw_measurements, "{event:?}");
+                        assert_eq!(request, Request::MessagesOn(MessageSet::Raw));
+                    }
+                }
+            }
+        }
     }
 
+    // MT1: the raw VALSET follows a started recording only when its switch is on; no
+    // other event makes it, in particular not a failed recording.
     #[test]
     fn the_raw_valset_follows_a_started_recording_only_when_its_switch_is_on() {
         let on = DeviceOptions {
@@ -691,23 +956,33 @@ mod tests {
         };
         let started = Event::RecordingStarted(PathBuf::from("a.ubx"));
         assert_eq!(
-            frame_after_event(&started, on).unwrap().unwrap(),
-            raw_measurements_frame().unwrap()
+            request_after_event(&started, on),
+            Some(Request::MessagesOn(MessageSet::Raw))
         );
-        assert!(frame_after_event(&started, off).is_none());
-        // No other event queues it, in particular not a failed recording.
-        let others = [
-            Event::RecordingFailed("Cannot create a.ubx".to_owned()),
-            Event::RecordingStopped {
-                path: PathBuf::from("a.ubx"),
-                bytes: 0,
-            },
-            Event::Opened,
-            Event::Disconnected("gone".to_owned()),
-        ];
-        for event in &others {
-            assert!(frame_after_event(event, on).is_none(), "{event:?}");
-        }
+        assert!(request_after_event(&started, off).is_none());
+        let failed = Event::RecordingFailed("Cannot create a.ubx".to_owned());
+        assert!(request_after_event(&failed, on).is_none());
+    }
+
+    // The model sends only polls after a report: a read-back is a `Read` by its type, and
+    // a connect read of the program has no follow-up.
+    #[test]
+    fn the_model_follow_ups_after_a_report_are_reads_only() {
+        let mut model = connected_model(startup_requests(DeviceOptions::default()));
+        model.apply(Event::Report(RequestReport {
+            tag: Tag::test(0),
+            class_id: Some((0x06, 0x8b)),
+            outcome: RequestOutcome::Read(ValGetResult {
+                answer: None,
+                outcome: AckOutcome::NoAnswer,
+            }),
+            uncertain: false,
+        }));
+        assert!(model.take_outbox().is_empty());
+        assert_eq!(
+            model.status,
+            "Read at connect: no answer from the receiver within 2 s"
+        );
     }
 
     // B3: with no session, a repaint is asked for while a value is younger than 3 s.
@@ -762,7 +1037,7 @@ mod tests {
         model.mark_ended(now);
         assert!(model.mon_ver.is_some());
         assert_eq!(model.history.epochs(now).count(), 1);
-        model.begin_connect("/dev/x");
+        model.begin_connect("/dev/x", TagIssuer::default(), &[]);
         assert!(!model.has_ended());
         assert!(model.mon_ver.is_none());
         assert_eq!(model.history.epochs(now).count(), 0);
@@ -814,7 +1089,7 @@ mod tests {
     #[test]
     fn thread_end_without_event_is_shown() {
         let mut model = Model::new();
-        model.begin_connect("/dev/x");
+        model.begin_connect("/dev/x", TagIssuer::default(), &[]);
         model.thread_ended();
         assert!(!model.connected);
         assert!(model.status.starts_with("Disconnected"));

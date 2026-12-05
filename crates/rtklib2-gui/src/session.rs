@@ -12,12 +12,17 @@
 //! any `Err` means the port is gone, so the session stops at the first `Err`. A failed
 //! write is not sent again.
 //!
-//! Every UBX frame that the session writes goes through the queue of [`SessionCore`]
-//! (RR-23, planner comment 19116): the next frame goes out only when the waiter is
-//! ready, so a CFG frame blocks the frames behind it until its UBX-ACK-ACK, its
-//! UBX-ACK-NAK or the timeout. The raw bytes of [`Command::Send`] do not use the queue.
-//! On disconnect the queue and the waiter are dropped with the session; a new
+//! Every UBX frame that the session writes is made by [`request_frame`] from one typed
+//! [`Request`] and goes through the queue of [`SessionCore`] (RR-23, planner comment
+//! 19116): the next frame goes out only when the waiter is ready and no VALGET poll is
+//! open, so a CFG frame blocks the frames behind it until its UBX-ACK-ACK, its
+//! UBX-ACK-NAK or the timeout. Each request gets exactly one [`RequestReport`] with its
+//! [`Tag`]. On disconnect the queue and the waiter are dropped with the session; a new
 //! connection starts with an empty queue.
+//!
+//! Safety rule (RR-25): a frame that writes the BBR or Flash layer, deletes
+//! configuration or resets the receiver can be made only from [`UserRequest`], which
+//! the screen model builds only from a button or a confirm dialog.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -26,7 +31,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rtklib2_formats::ubx::cfg::{
-    self, AckOutcome, AckWaiter, DEFAULT_ACK_TIMEOUT, KeyInfo, Layers, keys,
+    self, AckOutcome, AckWaiter, DEFAULT_ACK_TIMEOUT, KeyId, KeyInfo, Layer, Layers, RawValue,
+    ResetMode, ValGetPoll, ValGetResult, keys,
 };
 use rtklib2_formats::ubx::mon::MonVer;
 use rtklib2_formats::ubx::{Frame, FrameReader, Message, ReaderStats};
@@ -57,13 +63,13 @@ const THREAD_NAME: &str = "rtklib2-io";
 /// The value of a `CFG-MSGOUT` item that turns a message on: it is sent once for every
 /// navigation solution (UBX-22008968 R01, 6.9.11: "output rate of the message", 1
 /// means every epoch).
-const MSGOUT_ON: f64 = 1.0;
+pub(crate) const MSGOUT_ON: f64 = 1.0;
 
 /// The `CFG-MSGOUT-*_USB` items that the panels need: NAV-PVT, NAV-HPPOSLLH, NAV-DOP,
 /// NAV-SAT and NAV-SIG (decision 3 of RR-23), and MON-RF for the device panel (decision
 /// D1 of RR-24; 3.14.9: MON-RF is periodic or polled, 6.9.11: the value 1 gives one
 /// message for each navigation solution).
-const GUI_MESSAGE_ITEMS: [KeyInfo; 6] = [
+pub(crate) const GUI_MESSAGE_ITEMS: [KeyInfo; 6] = [
     keys::MSGOUT_UBX_NAV_PVT_USB,
     keys::MSGOUT_UBX_NAV_HPPOSLLH_USB,
     keys::MSGOUT_UBX_NAV_DOP_USB,
@@ -74,10 +80,136 @@ const GUI_MESSAGE_ITEMS: [KeyInfo; 6] = [
 
 /// The `CFG-MSGOUT-*_USB` items of the raw measurements: RXM-RAWX and RXM-SFRBX
 /// (decision 3 of RR-23).
-const RAW_MESSAGE_ITEMS: [KeyInfo; 2] = [
+pub(crate) const RAW_MESSAGE_ITEMS: [KeyInfo; 2] = [
     keys::MSGOUT_UBX_RXM_RAWX_USB,
     keys::MSGOUT_UBX_RXM_SFRBX_USB,
 ];
+
+/// The position of every VALGET poll of the program: the answer starts at the first
+/// pair (3.10.25.1). A key list of at most [`cfg::MAX_ITEMS`] keys needs no other.
+const READ_POSITION: u16 = 0;
+
+/// Names a request in a [`RequestReport`]; the model gives each request a new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct Tag(u64);
+
+/// Gives each request of a connection its own [`Tag`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TagIssuer {
+    next: u64,
+}
+
+impl Tag {
+    /// A tag with this number, for tests.
+    #[cfg(test)]
+    pub(crate) fn test(number: u64) -> Tag {
+        Tag(number)
+    }
+}
+
+impl TagIssuer {
+    /// A new tag, different from every tag of this issuer.
+    pub(crate) fn issue(&mut self) -> Tag {
+        let tag = Tag(self.next);
+        self.next += 1;
+        tag
+    }
+}
+
+/// The messages that the program turns on in RAM without a user action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MessageSet {
+    /// The messages of the panels ([`GUI_MESSAGE_ITEMS`]).
+    Gui,
+    /// RXM-RAWX and RXM-SFRBX ([`RAW_MESSAGE_ITEMS`]).
+    Raw,
+}
+
+impl MessageSet {
+    /// The items of the set.
+    fn items(self) -> &'static [KeyInfo] {
+        match self {
+            MessageSet::Gui => &GUI_MESSAGE_ITEMS,
+            MessageSet::Raw => &RAW_MESSAGE_ITEMS,
+        }
+    }
+}
+
+/// A poll of the values of some keys in one layer (3.10.25).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReadRequest {
+    /// The layer to read.
+    pub(crate) layer: Layer,
+    /// The keys, at most [`cfg::MAX_ITEMS`].
+    pub(crate) keys: Vec<KeyId>,
+}
+
+/// The kinds of reset that the screen offers (3.10.19).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResetKind {
+    /// Hot start of the GNSS part (`navBbrMask` 0x0000, `resetMode` 0x02).
+    Hot,
+    /// Warm start of the GNSS part (`navBbrMask` 0x0001, `resetMode` 0x02).
+    Warm,
+    /// Cold start of the GNSS part (`navBbrMask` 0xffff, `resetMode` 0x02).
+    Cold,
+    /// Controlled software reset that keeps the navigation data of BBR (`navBbrMask`
+    /// 0x0000, `resetMode` 0x01).
+    Restart,
+}
+
+impl ResetKind {
+    /// The `navBbrMask` and the reset mode of the kind (3.10.19).
+    pub(crate) fn parameters(self) -> (u16, ResetMode) {
+        match self {
+            ResetKind::Hot => (cfg::HOT_START, ResetMode::SoftwareGnssOnly),
+            ResetKind::Warm => (cfg::WARM_START, ResetMode::SoftwareGnssOnly),
+            ResetKind::Cold => (cfg::COLD_START, ResetMode::SoftwareGnssOnly),
+            ResetKind::Restart => (cfg::HOT_START, ResetMode::Software),
+        }
+    }
+}
+
+/// A request that exists only after a user action (a button or a confirm dialog). It
+/// is the only way to write the BBR or Flash layer, to delete configuration and to
+/// reset the receiver.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UserRequest {
+    /// UBX-CFG-VALSET; the RAM layer is always set (3.10.26: the receiver checks a
+    /// configuration only when RAM is written).
+    Write {
+        /// Also write the BBR layer.
+        also_bbr: bool,
+        /// Also write the Flash layer.
+        also_flash: bool,
+        /// The items, 1 to [`cfg::MAX_ITEMS`].
+        items: Vec<(KeyId, RawValue)>,
+    },
+    /// UBX-CFG-VALDEL; never the RAM layer (3.10.24).
+    Delete {
+        /// Delete from the BBR layer.
+        bbr: bool,
+        /// Delete from the Flash layer.
+        flash: bool,
+        /// The keys, 1 to [`cfg::MAX_ITEMS`].
+        keys: Vec<KeyId>,
+    },
+    /// UBX-CFG-RST.
+    Reset(ResetKind),
+}
+
+/// Everything that the program can ask the session to send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Request {
+    /// The poll of UBX-MON-VER (3.14.15).
+    VersionPoll,
+    /// A VALSET to the RAM layer only, that turns on the messages of the set.
+    MessagesOn(MessageSet),
+    /// A VALGET poll; it changes nothing in the receiver.
+    Read(ReadRequest),
+    /// A request that needs a user action.
+    User(UserRequest),
+}
 
 /// One UBX-CFG-VALSET to the RAM layer only, that sets every item to [`MSGOUT_ON`].
 /// The program never writes BBR or Flash on its own.
@@ -94,19 +226,49 @@ fn msgout_frame(items: &[KeyInfo]) -> Result<Frame, rtklib2_formats::Error> {
     cfg::valset(ram_only, &values)
 }
 
-/// The VALSET that turns on the messages of the panels, in RAM.
-pub(crate) fn gui_messages_frame() -> Result<Frame, rtklib2_formats::Error> {
-    msgout_frame(&GUI_MESSAGE_ITEMS)
-}
-
-/// The VALSET that turns on RXM-RAWX and RXM-SFRBX, in RAM.
-pub(crate) fn raw_measurements_frame() -> Result<Frame, rtklib2_formats::Error> {
-    msgout_frame(&RAW_MESSAGE_ITEMS)
-}
-
 /// The poll of UBX-MON-VER (`B5 62 0A 04 00 00 0E 34`, 3.14.15).
-pub(crate) fn mon_ver_poll() -> Frame {
+fn mon_ver_poll() -> Frame {
     Frame::poll(MonVer::CLASS, MonVer::ID)
+}
+
+/// The frame of a request of a user action.
+fn user_frame(request: &UserRequest) -> Result<Frame, rtklib2_formats::Error> {
+    match request {
+        UserRequest::Write {
+            also_bbr,
+            also_flash,
+            items,
+        } => cfg::valset(
+            Layers {
+                ram: true,
+                bbr: *also_bbr,
+                flash: *also_flash,
+            },
+            items,
+        ),
+        UserRequest::Delete { bbr, flash, keys } => cfg::valdel(
+            Layers {
+                ram: false,
+                bbr: *bbr,
+                flash: *flash,
+            },
+            keys,
+        ),
+        UserRequest::Reset(kind) => {
+            let (mask, mode) = kind.parameters();
+            Ok(cfg::reset(mask, mode))
+        }
+    }
+}
+
+/// The frame of a request. This is the only function that makes a frame for the link.
+pub(crate) fn request_frame(request: &Request) -> Result<Frame, rtklib2_formats::Error> {
+    match request {
+        Request::VersionPoll => Ok(mon_ver_poll()),
+        Request::MessagesOn(set) => msgout_frame(set.items()),
+        Request::Read(read) => cfg::valget(read.layer, READ_POSITION, &read.keys),
+        Request::User(user) => user_frame(user),
+    }
 }
 
 /// Counts the fast empty reads in a row.
@@ -156,32 +318,54 @@ pub(crate) struct StreamStats {
     pub(crate) recorded_bytes: u64,
 }
 
-/// The outcome of one CFG frame, with the class and id of the frame that waited.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AckReport {
-    /// Class of the frame that waited.
-    pub(crate) class: u8,
-    /// Id of the frame that waited.
-    pub(crate) id: u8,
-    /// How the wait ended.
-    pub(crate) outcome: AckOutcome,
-    /// The outcome is `Acked` or `Rejected`, but an earlier frame of the same class and
-    /// id of this session had no answer. An UBX-ACK names only class and id (3.9), so
-    /// it may be the late answer of the earlier frame: the outcome is not certain.
+/// Added to the status text of an answer that may belong to an earlier message of the
+/// same kind (RR-23, rule B2; a VALGET is a read, so the text says "message").
+pub(crate) const UNCERTAIN_CLAUSE: &str =
+    " (not certain: an earlier message of the same kind had no answer)";
+
+/// How the session ended a request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RequestOutcome {
+    /// The frame was written. Only for a frame that does not wait for an answer: the
+    /// version poll and CFG-RST ("Do not expect this message to be acknowledged",
+    /// 3.10.19).
+    Sent,
+    /// The answer of the receiver to a VALSET or VALDEL: UBX-ACK-ACK, UBX-ACK-NAK or
+    /// the timeout.
+    Ack(AckOutcome),
+    /// The end of a VALGET poll (answer and ACK).
+    Read(ValGetResult),
+    /// The frame was not written. The text says why.
+    NotSent(String),
+}
+
+/// The one report of a request (RR-25, D3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RequestReport {
+    /// The tag of the request.
+    pub(crate) tag: Tag,
+    /// Class and id of the frame; `None` when no frame could be made.
+    pub(crate) class_id: Option<(u8, u8)>,
+    /// How the request ended.
+    pub(crate) outcome: RequestOutcome,
+    /// The outcome is `Acked`, `Rejected` or an answer, but an earlier frame of the same
+    /// class and id of this session had no answer. An UBX-ACK names only class and id
+    /// (3.9), so it may be the late answer of the earlier frame: the outcome is not
+    /// certain.
     pub(crate) uncertain: bool,
 }
 
 /// What the I/O thread tells the user interface.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Event {
-    /// The port is open and the version poll is queued.
+    /// The port is open and the startup requests are queued.
     Opened,
     /// A frame came in, at the given time.
     Message(Decoded, Instant),
     /// New counters.
     Stats(StreamStats),
-    /// The answer to a CFG frame: UBX-ACK-ACK, UBX-ACK-NAK or the timeout.
-    Ack(AckReport),
+    /// The end of a request: written, answered, read or not sent.
+    Report(RequestReport),
     /// A queued frame could not be sent; it stays first in the queue.
     SendFailed(String),
     /// The recording to this file started.
@@ -199,15 +383,12 @@ pub(crate) enum Event {
     Disconnected(String),
 }
 
-/// What the user interface tells the I/O thread.
+/// What the user interface tells the I/O thread. No command carries a frame or bytes:
+/// [`request_frame`] makes every frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Command {
-    /// Write these raw bytes to the port at once. They do not use the send queue or
-    /// the waiter; this is for the RTCM 3 forward (task P4.5).
-    #[allow(dead_code, reason = "task P4.5 adds the code that sends this command")]
-    Send(Vec<u8>),
-    /// Put this UBX frame at the end of the send queue.
-    SendUbx(Frame),
+    /// Put this request at the end of the send queue.
+    Queue(Tag, Request),
     /// Record every byte that is read to this file.
     StartRecording(PathBuf),
     /// Stop the recording and flush the file.
@@ -239,9 +420,44 @@ impl ByteLink for SerialPort {
 pub(crate) struct Received {
     /// The frames that are complete now, decoded.
     pub(crate) decoded: Vec<Decoded>,
-    /// The CFG frames that were answered by these bytes.
-    pub(crate) reports: Vec<AckReport>,
+    /// The requests that these bytes ended.
+    pub(crate) reports: Vec<RequestReport>,
 }
+
+/// A frame in the send queue.
+struct Queued {
+    tag: Tag,
+    frame: Frame,
+    /// The layer of a VALGET poll; `None` for every other frame.
+    read_layer: Option<Layer>,
+}
+
+/// The frame that the waiter waits for.
+#[derive(Clone, Copy)]
+struct Waiting {
+    tag: Tag,
+    class: u8,
+    id: u8,
+}
+
+/// The open VALGET poll and the tag of its request.
+struct OpenPoll {
+    tag: Tag,
+    poll: ValGetPoll,
+}
+
+/// A frame that the caller writes now.
+#[derive(Debug)]
+pub(crate) struct Outgoing {
+    /// The frame to write.
+    pub(crate) frame: Frame,
+    /// The tag of a frame that does not wait for an answer; the caller reports it as
+    /// [`RequestOutcome::Sent`] after the write. `None` for a frame that waits.
+    pub(crate) sent_tag: Option<Tag>,
+}
+
+/// Class and id of UBX-CFG-VALGET, the frame of a poll (3.10.25).
+const VALGET_KIND: (u8, u8) = (cfg::ValGet::CLASS, cfg::ValGet::ID);
 
 /// The part of the session that needs no port and no thread.
 pub(crate) struct SessionCore {
@@ -249,10 +465,13 @@ pub(crate) struct SessionCore {
     bytes_read: u64,
     fast_empty: FastEmptyReads,
     waiter: AckWaiter,
-    queue: VecDeque<Frame>,
-    /// Class and id of the frame that the waiter waits for.
-    waiting: Option<(u8, u8)>,
-    /// Class and id of every frame of this session whose wait ended with `NoAnswer`.
+    queue: VecDeque<Queued>,
+    /// The frame that the waiter waits for.
+    waiting: Option<Waiting>,
+    /// The open VALGET poll. While it is open no frame goes out (RR-59, A4 rule 4).
+    open_poll: Option<OpenPoll>,
+    /// Class and id of every frame of this session whose wait ended with `NoAnswer`, or
+    /// whose VALGET poll ended without its answer.
     unanswered: Vec<(u8, u8)>,
 }
 
@@ -266,13 +485,29 @@ impl SessionCore {
             waiter: AckWaiter::new(DEFAULT_ACK_TIMEOUT),
             queue: VecDeque::new(),
             waiting: None,
+            open_poll: None,
             unanswered: Vec::new(),
         }
     }
 
-    /// Puts a frame at the end of the send queue.
-    pub(crate) fn queue_frame(&mut self, frame: Frame) {
-        self.queue.push_back(frame);
+    /// Makes the frame of `request` and puts it at the end of the send queue. Returns
+    /// the error of [`request_frame`]; then nothing is queued.
+    pub(crate) fn queue_request(
+        &mut self,
+        tag: Tag,
+        request: &Request,
+    ) -> Result<(), rtklib2_formats::Error> {
+        let frame = request_frame(request)?;
+        let read_layer = match request {
+            Request::Read(read) => Some(read.layer),
+            _ => None,
+        };
+        self.queue.push_back(Queued {
+            tag,
+            frame,
+            read_layer,
+        });
+        Ok(())
     }
 
     /// The number of frames in the queue.
@@ -281,29 +516,69 @@ impl SessionCore {
         self.queue.len()
     }
 
-    /// The report of an outcome of the waiter: the frame that waited ends its wait.
-    fn report(&mut self, outcome: AckOutcome) -> Option<AckReport> {
-        let (class, id) = self.waiting.take()?;
+    /// Notes that a frame of `kind` had no answer: a later answer of this kind is not
+    /// certain.
+    fn note_unanswered(&mut self, kind: (u8, u8)) {
+        if !self.unanswered.contains(&kind) {
+            self.unanswered.push(kind);
+        }
+    }
+
+    /// The outcome of the waiter: the frame that waited ends its wait. A VALGET goes to
+    /// its open poll and gives a report only when the poll is complete.
+    fn on_outcome(&mut self, outcome: AckOutcome) -> Option<RequestReport> {
+        let waiting = self.waiting.take()?;
+        if let Some(open) = self.open_poll.as_mut()
+            && open.tag == waiting.tag
+        {
+            open.poll.on_outcome(outcome);
+            return None;
+        }
+        let kind = (waiting.class, waiting.id);
         let uncertain = match outcome {
             AckOutcome::NoAnswer => {
-                if !self.unanswered.contains(&(class, id)) {
-                    self.unanswered.push((class, id));
-                }
+                self.note_unanswered(kind);
                 false
             }
-            AckOutcome::Acked | AckOutcome::Rejected => self.unanswered.contains(&(class, id)),
+            AckOutcome::Acked | AckOutcome::Rejected => self.unanswered.contains(&kind),
         };
-        Some(AckReport {
-            class,
-            id,
-            outcome,
+        Some(RequestReport {
+            tag: waiting.tag,
+            class_id: Some(kind),
+            outcome: RequestOutcome::Ack(outcome),
+            uncertain,
+        })
+    }
+
+    /// The report of the open poll when it is complete at `now`; the poll is closed.
+    fn finish_poll(&mut self, now: Duration) -> Option<RequestReport> {
+        let result = self.open_poll.as_ref()?.poll.result(now)?;
+        let open = self.open_poll.take()?;
+        let uncertain = match result.outcome {
+            AckOutcome::NoAnswer => false,
+            AckOutcome::Acked | AckOutcome::Rejected => self.unanswered.contains(&VALGET_KIND),
+        };
+        // A poll that ends without its answer may still get it later: every later
+        // VALGET report of the session is then not certain (rule B2 of RR-23).
+        let lost_answer = match result.outcome {
+            AckOutcome::NoAnswer => true,
+            AckOutcome::Acked => result.answer.is_none(),
+            AckOutcome::Rejected => false,
+        };
+        if lost_answer {
+            self.note_unanswered(VALGET_KIND);
+        }
+        Some(RequestReport {
+            tag: open.tag,
+            class_id: Some(VALGET_KIND),
+            outcome: RequestOutcome::Read(result),
             uncertain,
         })
     }
 
     /// Takes bytes from the port that arrived at `now` (time since the connect) and
-    /// returns the frames that are complete now. Each frame goes to the waiter first
-    /// and then to the decoder (planner comment 19116, step (a)).
+    /// returns the frames that are complete now. Each frame goes to the open poll and
+    /// to the waiter first and then to the decoder (planner comment 19116, step (a)).
     pub(crate) fn push_bytes(&mut self, bytes: &[u8], now: Duration) -> Received {
         self.bytes_read += bytes.len() as u64;
         self.reader.push(bytes);
@@ -312,43 +587,67 @@ impl SessionCore {
             reports: Vec::new(),
         };
         while let Some(frame) = self.reader.next_frame() {
-            if let Some(outcome) = self.waiter.on_frame(&frame, now)
-                && let Some(report) = self.report(outcome)
-            {
-                received.reports.push(report);
+            if let Some(open) = self.open_poll.as_mut() {
+                open.poll.on_frame(&frame);
             }
+            if let Some(outcome) = self.waiter.on_frame(&frame, now) {
+                received.reports.extend(self.on_outcome(outcome));
+            }
+            received.reports.extend(self.finish_poll(now));
             received.decoded.push(Decoded::from_frame(&frame));
         }
         received
     }
 
-    /// Step (b): ends the wait when the timeout has come.
-    pub(crate) fn poll(&mut self, now: Duration) -> Option<AckReport> {
-        let outcome = self.waiter.poll(now)?;
-        self.report(outcome)
+    /// Step (b): ends the wait when the timeout has come, and the poll when its
+    /// deadline has come.
+    pub(crate) fn poll(&mut self, now: Duration) -> Vec<RequestReport> {
+        let mut reports = Vec::new();
+        if let Some(outcome) = self.waiter.poll(now) {
+            reports.extend(self.on_outcome(outcome));
+        }
+        reports.extend(self.finish_poll(now));
+        reports
     }
 
-    /// Step (c): gives the first frame of the queue when the waiter is ready, and tells
-    /// the waiter that it is sent. The caller writes the frame. Returns `Ok(None)` when
-    /// the queue is empty or the waiter is not ready. When the waiter refuses the
-    /// frame, it stays first in the queue; this cannot happen after `ready` was true.
+    /// Step (c): gives the first frame of the queue when the waiter is ready and no
+    /// poll is open, and tells the waiter that it is sent. The caller writes the frame.
+    /// Returns `Ok(None)` when the queue is empty or nothing may go out. When the waiter
+    /// refuses the frame, it stays first in the queue; this cannot happen after `ready`
+    /// was true.
     pub(crate) fn next_to_send(
         &mut self,
         now: Duration,
-    ) -> Result<Option<Frame>, rtklib2_formats::Error> {
-        if !self.waiter.ready(now) {
+    ) -> Result<Option<Outgoing>, rtklib2_formats::Error> {
+        if self.open_poll.is_some() || !self.waiter.ready(now) {
             return Ok(None);
         }
-        let Some(frame) = self.queue.front() else {
+        let Some(front) = self.queue.front() else {
             return Ok(None);
         };
-        self.waiter.sent(frame, now)?;
+        self.waiter.sent(&front.frame, now)?;
         // `ready` was true before `sent`, so it is false now only when the frame waits.
-        let (class, id) = (frame.class(), frame.id());
-        if !self.waiter.ready(now) {
-            self.waiting = Some((class, id));
+        let waits = !self.waiter.ready(now);
+        let Some(queued) = self.queue.pop_front() else {
+            return Ok(None);
+        };
+        if waits {
+            self.waiting = Some(Waiting {
+                tag: queued.tag,
+                class: queued.frame.class(),
+                id: queued.frame.id(),
+            });
+            if let Some(layer) = queued.read_layer {
+                self.open_poll = Some(OpenPoll {
+                    tag: queued.tag,
+                    poll: ValGetPoll::new(layer, READ_POSITION, now, DEFAULT_ACK_TIMEOUT),
+                });
+            }
         }
-        Ok(self.queue.pop_front())
+        Ok(Some(Outgoing {
+            frame: queued.frame,
+            sent_tag: (!waits).then_some(queued.tag),
+        }))
     }
 
     /// Notes the result of one read; returns the reason to disconnect, if any.
@@ -437,19 +736,19 @@ pub(crate) struct Session<L: ByteLink> {
     read_timeout: Duration,
     /// The time of the connect: the clock of the waiter counts from here.
     started: Instant,
-    /// Frames that go out first, before the version poll.
-    startup: Vec<Frame>,
+    /// The requests that go out first, in this order.
+    startup: Vec<(Tag, Request)>,
 }
 
 impl<L: ByteLink> Session<L> {
     /// A session over `link`; `read_timeout` is the read timeout of the open port.
-    /// `startup` frames are queued before the version poll.
+    /// `startup` requests are queued first, in order.
     pub(crate) fn new(
         link: L,
         sink: EventSink,
         commands: Receiver<Command>,
         read_timeout: Duration,
-        startup: Vec<Frame>,
+        startup: Vec<(Tag, Request)>,
     ) -> Session<L> {
         Session {
             link,
@@ -463,34 +762,53 @@ impl<L: ByteLink> Session<L> {
         }
     }
 
-    /// Queues the startup frames and the version poll, sends what the queue lets out
-    /// and tells the user interface that the port is open.
+    /// Queues the startup requests, sends what the queue lets out and tells the user
+    /// interface that the port is open.
     pub(crate) fn start(&mut self) -> Flow {
         let started = self.started;
         self.start_with(&|| started.elapsed())
     }
 
     fn start_with(&mut self, clock: &dyn Fn() -> Duration) -> Flow {
-        for frame in std::mem::take(&mut self.startup) {
-            self.core.queue_frame(frame);
-        }
-        self.core.queue_frame(mon_ver_poll());
-        if let Flow::Stop(reason) = self.send_queued(clock()) {
-            return Flow::Stop(reason);
-        }
+        // `Opened` comes first, so that no report of a startup request is overwritten by
+        // its status text.
         if !self.sink.send_reliable(Event::Opened) {
             return Flow::Stop("Disconnected: the program closed the connection".to_owned());
         }
-        Flow::Continue
+        for (tag, request) in std::mem::take(&mut self.startup) {
+            self.queue_request(tag, &request);
+        }
+        self.send_queued(clock())
+    }
+
+    /// Makes the frame of a request and queues it. When the frame cannot be made, the
+    /// request gets a report with the error and nothing is queued.
+    fn queue_request(&mut self, tag: Tag, request: &Request) {
+        if let Err(error) = self.core.queue_request(tag, request) {
+            self.sink.send_reliable(Event::Report(RequestReport {
+                tag,
+                class_id: None,
+                outcome: RequestOutcome::NotSent(error.to_string()),
+                uncertain: false,
+            }));
+        }
     }
 
     /// Step (c): writes the frames that the queue lets out.
     fn send_queued(&mut self, now: Duration) -> Flow {
         loop {
             match self.core.next_to_send(now) {
-                Ok(Some(frame)) => {
-                    if let Err(error) = self.link.write_all(&frame.to_bytes()) {
+                Ok(Some(outgoing)) => {
+                    if let Err(error) = self.link.write_all(&outgoing.frame.to_bytes()) {
                         return Flow::Stop(format!("Disconnected: the write failed: {error}"));
+                    }
+                    if let Some(tag) = outgoing.sent_tag {
+                        self.sink.send_reliable(Event::Report(RequestReport {
+                            tag,
+                            class_id: Some((outgoing.frame.class(), outgoing.frame.id())),
+                            outcome: RequestOutcome::Sent,
+                            uncertain: false,
+                        }));
                     }
                 }
                 Ok(None) => return Flow::Continue,
@@ -535,8 +853,8 @@ impl<L: ByteLink> Session<L> {
                 if count > 0 {
                     self.handle_data(&buffer[..count], now);
                 }
-                if let Some(report) = self.core.poll(now) {
-                    self.sink.send_reliable(Event::Ack(report));
+                for report in self.core.poll(now) {
+                    self.sink.send_reliable(Event::Report(report));
                 }
                 if let Flow::Stop(reason) = self.send_queued(now) {
                     return Flow::Stop(reason);
@@ -573,12 +891,7 @@ impl<L: ByteLink> Session<L> {
 
     fn handle_command(&mut self, command: Command) -> Flow {
         match command {
-            Command::Send(bytes) => {
-                if let Err(error) = self.link.write_all(&bytes) {
-                    return Flow::Stop(format!("Disconnected: the write failed: {error}"));
-                }
-            }
-            Command::SendUbx(frame) => self.core.queue_frame(frame),
+            Command::Queue(tag, request) => self.queue_request(tag, &request),
             Command::StartRecording(path) => {
                 self.stop_recording();
                 match Recorder::create(&path) {
@@ -633,9 +946,9 @@ impl<L: ByteLink> Session<L> {
         for decoded in received.decoded {
             self.sink.send_lossy(Event::Message(decoded, arrived));
         }
-        // The outcome of a CFG frame must arrive, and after the message that gave it.
+        // The end of a request must arrive, and after the message that gave it.
         for report in received.reports {
-            self.sink.send_reliable(Event::Ack(report));
+            self.sink.send_reliable(Event::Report(report));
         }
         let (bytes_read, reader) = self.core.counters();
         let stats = StreamStats {
@@ -657,12 +970,12 @@ pub(crate) struct SessionHandle {
 
 impl SessionHandle {
     /// Starts the I/O thread. The thread opens the port at `path`, so the caller does
-    /// not wait for the port. `startup` frames go out before the version poll.
+    /// not wait for the port. The `startup` requests go out first, in order.
     /// `repaint` wakes the user interface.
     pub(crate) fn spawn(
         path: String,
         baud_rate: u32,
-        startup: Vec<Frame>,
+        startup: Vec<(Tag, Request)>,
         repaint: Box<dyn Fn() + Send>,
     ) -> std::io::Result<SessionHandle> {
         let (command_sender, command_receiver) = mpsc::channel();
@@ -707,7 +1020,7 @@ impl Drop for SessionHandle {
 fn io_thread(
     path: &str,
     baud_rate: u32,
-    startup: Vec<Frame>,
+    startup: Vec<(Tag, Request)>,
     mut sink: EventSink,
     commands: Receiver<Command>,
 ) {
@@ -732,6 +1045,7 @@ mod tests {
     use super::*;
     use crate::recorder::{Recorder, test_support::SharedSink};
     use rtklib2_formats::ubx::ack::AckAck;
+    use rtklib2_formats::ubx::cfg::MAX_ITEMS;
 
     /// Long timeout, so that a fake read that returns at once is a fast empty read
     /// whatever the load of the machine.
@@ -797,7 +1111,7 @@ mod tests {
     fn make_session_with(
         link: FakeLink,
         capacity: usize,
-        startup: Vec<Frame>,
+        startup: Vec<(Tag, Request)>,
     ) -> (Session<FakeLink>, Receiver<Event>, Sender<Command>) {
         let (event_sender, event_receiver) = mpsc::sync_channel(capacity);
         let (command_sender, command_receiver) = mpsc::channel();
@@ -887,7 +1201,8 @@ mod tests {
     #[test]
     fn start_writes_the_poll_and_sends_opened() {
         let (link, written) = FakeLink::new(vec![]);
-        let (mut session, events, _commands) = make_session(link, 8);
+        let (mut session, events, _commands) =
+            make_session_with(link, 8, vec![(Tag(0), Request::VersionPoll)]);
         assert_eq!(session.start(), Flow::Continue);
         assert_eq!(
             *written.lock().unwrap(),
@@ -900,7 +1215,8 @@ mod tests {
     fn failed_poll_write_stops_the_session() {
         let (mut link, _) = FakeLink::new(vec![]);
         link.fail_writes = true;
-        let (mut session, _events, _commands) = make_session(link, 8);
+        let (mut session, _events, _commands) =
+            make_session_with(link, 8, vec![(Tag(0), Request::VersionPoll)]);
         assert!(matches!(session.start(), Flow::Stop(_)));
     }
 
@@ -970,18 +1286,6 @@ mod tests {
             assert!(!counter.observe(0, fast, timeout));
         }
         assert!(counter.observe(0, fast, timeout));
-    }
-
-    #[test]
-    fn send_command_writes_to_the_link_and_a_failed_write_stops() {
-        let (link, written) = FakeLink::new(vec![]);
-        let (mut session, _events, commands) = make_session(link, 8);
-        commands.send(Command::Send(vec![9, 8, 7])).unwrap();
-        assert_eq!(session.step(), Flow::Continue);
-        assert_eq!(*written.lock().unwrap(), [9, 8, 7]);
-        session.link.fail_writes = true;
-        commands.send(Command::Send(vec![1])).unwrap();
-        assert!(matches!(session.step(), Flow::Stop(_)));
     }
 
     #[test]
@@ -1155,9 +1459,90 @@ mod tests {
     /// Class and id of UBX-CFG-VALSET (3.10.26).
     const VALSET: (u8, u8) = (0x06, 0x8a);
 
+    /// Class and id of UBX-CFG-VALGET (3.10.25).
+    const VALGET: (u8, u8) = (0x06, 0x8b);
+
     /// All the events that are waiting, in order.
     fn drain(events: &Receiver<Event>) -> Vec<Event> {
         std::iter::from_fn(|| events.try_recv().ok()).collect()
+    }
+
+    /// The reports among some events, in order.
+    fn reports_of(events: Vec<Event>) -> Vec<RequestReport> {
+        events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Report(report) => Some(report),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The request of the GUI messages and its frame.
+    fn gui_request() -> Request {
+        Request::MessagesOn(MessageSet::Gui)
+    }
+
+    fn gui_frame() -> Frame {
+        request_frame(&gui_request()).unwrap()
+    }
+
+    fn raw_request() -> Request {
+        Request::MessagesOn(MessageSet::Raw)
+    }
+
+    /// A VALGET poll of RAM for two keys.
+    fn read_request() -> Request {
+        Request::Read(ReadRequest {
+            layer: Layer::Ram,
+            keys: vec![keys::NAVSPG_DYNMODEL.id, keys::RATE_MEAS.id],
+        })
+    }
+
+    /// An UBX-CFG-VALGET answer of the RAM layer, position 0, with CFG-NAVSPG-DYNMODEL = 0
+    /// and CFG-RATE-MEAS = 1000, written by hand (3.10.25.2: version 1, layer U1,
+    /// position U2, then key U4 and value; 3.4: frame and checksum). The checksum 37 30
+    /// of the document's Fletcher sum was worked out with a separate script.
+    const VALGET_ANSWER_BYTES: [u8; 23] = [
+        0xb5, 0x62, 0x06, 0x8b, 0x0f, 0x00, // header, class, id, length 15
+        0x01, 0x00, 0x00, 0x00, // version 1, layer RAM, position 0
+        0x21, 0x00, 0x11, 0x20, 0x00, // CFG-NAVSPG-DYNMODEL = 0
+        0x01, 0x00, 0x21, 0x30, 0xe8, 0x03, // CFG-RATE-MEAS = 1000
+        0x30, 0x37, // checksum
+    ];
+
+    fn ack_valget() -> Vec<u8> {
+        ack_bytes(true, VALGET.0, VALGET.1)
+    }
+
+    /// Runs one step at time `ms` milliseconds.
+    fn step_at(session: &mut Session<FakeLink>, now: &Cell<Duration>, ms: u64) {
+        now.set(Duration::from_millis(ms));
+        session.step_with(&|| now.get());
+    }
+
+    /// A started session with its events, its commands, the written bytes and the clock.
+    type Started = (
+        Session<FakeLink>,
+        Receiver<Event>,
+        Sender<Command>,
+        Arc<Mutex<Vec<u8>>>,
+        Cell<Duration>,
+    );
+
+    /// A session with a fake link whose reads are `reads`, started at time 0 with the
+    /// startup requests, tags 0, 1, ...
+    fn started_session(reads: Vec<Result<Vec<u8>, ErrorKind>>, startup: Vec<Request>) -> Started {
+        let (link, written) = FakeLink::new(reads);
+        let tagged = startup
+            .into_iter()
+            .enumerate()
+            .map(|(n, request)| (Tag(n as u64), request))
+            .collect();
+        let (mut session, events, commands) = make_session_with(link, 64, tagged);
+        let now = Cell::new(Duration::ZERO);
+        session.start_with(&|| now.get());
+        (session, events, commands, written, now)
     }
 
     // Key IDs and names: UBX-22008968 R01, 6.9.11 (pages 250 and later). The value
@@ -1192,8 +1577,8 @@ mod tests {
             flash: false,
         };
         for (frame, keys) in [
-            (gui_messages_frame().unwrap(), &gui[..]),
-            (raw_measurements_frame().unwrap(), &raw[..]),
+            (gui_frame(), &gui[..]),
+            (request_frame(&raw_request()).unwrap(), &raw[..]),
         ] {
             let items: Vec<_> = keys
                 .iter()
@@ -1228,72 +1613,268 @@ mod tests {
 
     #[test]
     fn the_gui_valset_bytes_are_the_hand_written_frame() {
-        assert_eq!(gui_messages_frame().unwrap().to_bytes(), GUI_VALSET_BYTES);
+        assert_eq!(gui_frame().to_bytes(), GUI_VALSET_BYTES);
     }
 
-    // The safety rule: every frame that can reach the link is either a CFG-VALSET to
-    // the RAM layer only (version 0, layers byte 0x01, 4 + 5k bytes, each key a
-    // `CFG-MSGOUT-*_USB` item with the value 1) or the poll of MON-VER (0x0a 0x04, no
-    // payload). The bytes are read by hand (3.10.26.1), not with the library decoder.
-    #[test]
-    fn every_frame_that_can_reach_the_link_is_ram_only_msgout_or_the_version_poll() {
-        let frames = [
-            gui_messages_frame().unwrap().to_bytes(),
-            raw_measurements_frame().unwrap().to_bytes(),
-            mon_ver_poll().to_bytes(),
-        ];
-        let mut valsets = 0;
-        for bytes in frames {
-            assert_eq!(bytes[..2], [0xb5, 0x62]);
-            let (class, id) = (bytes[2], bytes[3]);
-            let length = usize::from(bytes[4]) | usize::from(bytes[5]) << 8;
-            assert_eq!(bytes.len(), 6 + length + 2);
-            let payload = &bytes[6..6 + length];
-            if (class, id) == (0x06, 0x8a) {
-                valsets += 1;
-                assert_eq!(payload[0], 0, "version 0");
-                assert_eq!(payload[1], 0x01, "RAM layer only");
-                assert_eq!((length - 4) % 5, 0);
-                assert!(length > 4);
-                for item in payload[4..].chunks(5) {
-                    let key = u32::from_le_bytes([item[0], item[1], item[2], item[3]]);
-                    let info = keys::ALL
-                        .iter()
-                        .find(|info| info.id.value() == key)
-                        .expect("the key is in the key list");
-                    assert!(info.name.starts_with("CFG-MSGOUT-"), "{}", info.name);
-                    assert!(info.name.ends_with("_USB"), "{}", info.name);
-                    assert_eq!(item[4], 1, "value 1");
+    // S1 (RR-25, D7). The hand-written bytes of every kind of request. Sources: the
+    // frame layout of 3.4; the payloads of 3.10.19 (CFG-RST: navBbrMask U2, resetMode
+    // U1, reserved U1), 3.10.24.1 (VALDEL: version 0, layers bit 1 BBR and bit 2 Flash,
+    // two reserved bytes, keys U4), 3.10.25.1 (VALGET: version 0, layer, position U2,
+    // keys U4), 3.10.26.1 (VALSET: version 0, layers bit 0 RAM, bit 1 BBR, bit 2 Flash,
+    // two reserved bytes, key U4 and value); the Key IDs of 6.9.11 (MSGOUT), 6.9.14
+    // (CFG-NAVSPG-DYNMODEL 0x20110021) and 6.9.28 (CFG-TMODE-MODE 0x20030001). Every
+    // checksum was worked out with a separate script and is checked below by a loop.
+    const MON_VER_BYTES: [u8; 8] = [0xb5, 0x62, 0x0a, 0x04, 0x00, 0x00, 0x0e, 0x34];
+    const RAW_VALSET_BYTES: [u8; 22] = [
+        0xb5, 0x62, 0x06, 0x8a, 0x0e, 0x00, // header
+        0x00, 0x01, 0x00, 0x00, // version 0, RAM, reserved
+        0xa7, 0x02, 0x91, 0x20, 0x01, // RXM_RAWX_USB = 1
+        0x34, 0x02, 0x91, 0x20, 0x01, // RXM_SFRBX_USB = 1
+        0xe2, 0x89, // checksum
+    ];
+    /// Poll of RAM for the eight message outputs: the six of the GUI, then RAWX, SFRBX.
+    const READ_RAM_MSGOUT_BYTES: [u8; 44] = [
+        0xb5, 0x62, 0x06, 0x8b, 0x24, 0x00, // header, length 36
+        0x00, 0x00, 0x00, 0x00, // version 0, layer RAM, position 0
+        0x09, 0x00, 0x91, 0x20, // NAV_PVT_USB
+        0x36, 0x00, 0x91, 0x20, // NAV_HPPOSLLH_USB
+        0x3b, 0x00, 0x91, 0x20, // NAV_DOP_USB
+        0x18, 0x00, 0x91, 0x20, // NAV_SAT_USB
+        0x48, 0x03, 0x91, 0x20, // NAV_SIG_USB
+        0x5c, 0x03, 0x91, 0x20, // MON_RF_USB
+        0xa7, 0x02, 0x91, 0x20, // RXM_RAWX_USB
+        0x34, 0x02, 0x91, 0x20, // RXM_SFRBX_USB
+        0x58, 0x9f, // checksum
+    ];
+    const READ_BBR_DYNMODEL_BYTES: [u8; 16] = [
+        0xb5, 0x62, 0x06, 0x8b, 0x08, 0x00, // header
+        0x00, 0x01, 0x00, 0x00, // version 0, layer BBR (1), position 0
+        0x21, 0x00, 0x11, 0x20, // CFG-NAVSPG-DYNMODEL
+        0xec, 0x5e, // checksum
+    ];
+    const WRITE_RAM_BBR_DYNMODEL_BYTES: [u8; 17] = [
+        0xb5, 0x62, 0x06, 0x8a, 0x09, 0x00, // header
+        0x00, 0x03, 0x00, 0x00, // version 0, layers RAM and BBR (0x03), reserved
+        0x21, 0x00, 0x11, 0x20, 0x02, // CFG-NAVSPG-DYNMODEL = 2
+        0xf0, 0x5b, // checksum
+    ];
+    const WRITE_RAM_TMODE_BYTES: [u8; 17] = [
+        0xb5, 0x62, 0x06, 0x8a, 0x09, 0x00, // header
+        0x00, 0x01, 0x00, 0x00, // version 0, layers RAM (0x01), reserved
+        0x01, 0x00, 0x03, 0x20, 0x00, // CFG-TMODE-MODE = 0
+        0xbe, 0x7f, // checksum
+    ];
+    const DELETE_BBR_DYNMODEL_BYTES: [u8; 16] = [
+        0xb5, 0x62, 0x06, 0x8c, 0x08, 0x00, // header
+        0x00, 0x02, 0x00, 0x00, // version 0, layers BBR (0x02), reserved
+        0x21, 0x00, 0x11, 0x20, // CFG-NAVSPG-DYNMODEL
+        0xee, 0x70, // checksum
+    ];
+    const RESET_HOT_BYTES: [u8; 12] = [
+        0xb5, 0x62, 0x06, 0x04, 0x04, 0x00, // header
+        0x00, 0x00, 0x02, 0x00, // navBbrMask 0x0000, resetMode 0x02, reserved
+        0x10, 0x68, // checksum
+    ];
+    const RESET_WARM_BYTES: [u8; 12] = [
+        0xb5, 0x62, 0x06, 0x04, 0x04, 0x00, // header
+        0x01, 0x00, 0x02, 0x00, // navBbrMask 0x0001, resetMode 0x02, reserved
+        0x11, 0x6c, // checksum
+    ];
+    const RESET_COLD_BYTES: [u8; 12] = [
+        0xb5, 0x62, 0x06, 0x04, 0x04, 0x00, // header
+        0xff, 0xff, 0x02, 0x00, // navBbrMask 0xffff, resetMode 0x02, reserved
+        0x0e, 0x61, // checksum
+    ];
+    const RESET_RESTART_BYTES: [u8; 12] = [
+        0xb5, 0x62, 0x06, 0x04, 0x04, 0x00, // header
+        0x00, 0x00, 0x01, 0x00, // navBbrMask 0x0000, resetMode 0x01, reserved
+        0x0f, 0x66, // checksum
+    ];
+
+    /// The hand-written bytes of a request of the test cases. Every `match` over a kind
+    /// has no catch-all arm, so a new kind does not compile until this test knows it. A
+    /// value that no test case uses panics: the test then has no bytes for it.
+    fn hand_written_bytes(request: &Request) -> Vec<u8> {
+        match request {
+            Request::VersionPoll => MON_VER_BYTES.to_vec(),
+            Request::MessagesOn(set) => match set {
+                MessageSet::Gui => GUI_VALSET_BYTES.to_vec(),
+                MessageSet::Raw => RAW_VALSET_BYTES.to_vec(),
+            },
+            Request::Read(read) => match read.layer {
+                Layer::Ram => READ_RAM_MSGOUT_BYTES.to_vec(),
+                Layer::Bbr => READ_BBR_DYNMODEL_BYTES.to_vec(),
+                Layer::Flash | Layer::Default | Layer::Other(_) => {
+                    panic!("no test case reads this layer")
                 }
-            } else {
-                assert_eq!((class, id), (0x0a, 0x04));
-                assert_eq!(length, 0);
+            },
+            Request::User(user) => match user {
+                UserRequest::Write { items, .. } => {
+                    if items[0].0 == keys::TMODE_MODE.id {
+                        WRITE_RAM_TMODE_BYTES.to_vec()
+                    } else {
+                        WRITE_RAM_BBR_DYNMODEL_BYTES.to_vec()
+                    }
+                }
+                UserRequest::Delete { .. } => DELETE_BBR_DYNMODEL_BYTES.to_vec(),
+                UserRequest::Reset(kind) => match kind {
+                    ResetKind::Hot => RESET_HOT_BYTES.to_vec(),
+                    ResetKind::Warm => RESET_WARM_BYTES.to_vec(),
+                    ResetKind::Cold => RESET_COLD_BYTES.to_vec(),
+                    ResetKind::Restart => RESET_RESTART_BYTES.to_vec(),
+                },
+            },
+        }
+    }
+
+    /// Every test case of S1: one value of each kind, with the values of the record.
+    fn s1_cases() -> Vec<Request> {
+        let dynmodel = keys::NAVSPG_DYNMODEL.id;
+        let two = cfg::RawValue::new(cfg::ValueSize::One, 2).unwrap();
+        let disabled = cfg::RawValue::new(cfg::ValueSize::One, 0).unwrap();
+        let msgout = [
+            keys::MSGOUT_UBX_NAV_PVT_USB,
+            keys::MSGOUT_UBX_NAV_HPPOSLLH_USB,
+            keys::MSGOUT_UBX_NAV_DOP_USB,
+            keys::MSGOUT_UBX_NAV_SAT_USB,
+            keys::MSGOUT_UBX_NAV_SIG_USB,
+            keys::MSGOUT_UBX_MON_RF_USB,
+            keys::MSGOUT_UBX_RXM_RAWX_USB,
+            keys::MSGOUT_UBX_RXM_SFRBX_USB,
+        ];
+        vec![
+            Request::VersionPoll,
+            gui_request(),
+            raw_request(),
+            Request::Read(ReadRequest {
+                layer: Layer::Ram,
+                keys: msgout.iter().map(|info| info.id).collect(),
+            }),
+            Request::Read(ReadRequest {
+                layer: Layer::Bbr,
+                keys: vec![dynmodel],
+            }),
+            Request::User(UserRequest::Write {
+                also_bbr: true,
+                also_flash: false,
+                items: vec![(dynmodel, two)],
+            }),
+            Request::User(UserRequest::Write {
+                also_bbr: false,
+                also_flash: false,
+                items: vec![(keys::TMODE_MODE.id, disabled)],
+            }),
+            Request::User(UserRequest::Delete {
+                bbr: true,
+                flash: false,
+                keys: vec![dynmodel],
+            }),
+            Request::User(UserRequest::Reset(ResetKind::Hot)),
+            Request::User(UserRequest::Reset(ResetKind::Warm)),
+            Request::User(UserRequest::Reset(ResetKind::Cold)),
+            Request::User(UserRequest::Reset(ResetKind::Restart)),
+        ]
+    }
+
+    /// The 8-bit Fletcher checksum of 3.4 over class, id, length and payload.
+    fn fletcher(body: &[u8]) -> [u8; 2] {
+        let (mut a, mut b) = (0u8, 0u8);
+        for byte in body {
+            a = a.wrapping_add(*byte);
+            b = b.wrapping_add(a);
+        }
+        [a, b]
+    }
+
+    #[test]
+    fn s1_every_request_gives_its_hand_written_bytes_and_checksum() {
+        let cases = s1_cases();
+        assert_eq!(cases.len(), 12);
+        for request in &cases {
+            let expected = hand_written_bytes(request);
+            let frame = request_frame(request).unwrap();
+            assert_eq!(frame.to_bytes(), expected, "{request:?}");
+            // The checksum of the hand-written bytes, by this test's own loop.
+            let length = expected.len();
+            assert_eq!(
+                fletcher(&expected[2..length - 2]),
+                expected[length - 2..],
+                "{request:?}"
+            );
+            // The sync bytes and the length field.
+            assert_eq!(expected[..2], [0xb5, 0x62]);
+            let payload_len = usize::from(expected[4]) | usize::from(expected[5]) << 8;
+            assert_eq!(length, 6 + payload_len + 2);
+        }
+    }
+
+    // S1, part 2: which kinds can write BBR or Flash, delete or reset. By the bytes of
+    // the hand-written cases: only a frame of a user request has a VALSET layers byte
+    // other than RAM only, a VALDEL, or a CFG-RST (class 0x06, id 0x04).
+    #[test]
+    fn s1_only_user_requests_make_frames_that_reach_bbr_or_flash_or_reset() {
+        for request in s1_cases() {
+            let bytes = hand_written_bytes(&request);
+            let (class, id) = (bytes[2], bytes[3]);
+            let writes_more_than_ram = (class, id) == VALSET && bytes[7] != 0x01;
+            let deletes = (class, id) == (0x06, 0x8c);
+            let resets = (class, id) == (0x06, 0x04);
+            if writes_more_than_ram || deletes || resets {
+                assert!(matches!(request, Request::User(_)), "{request:?}");
+            }
+            if !matches!(request, Request::User(_)) {
+                // A request that is not of a user action is a poll, a VALGET, or a
+                // VALSET of RAM only whose items are all CFG-MSGOUT-*_USB.
+                if (class, id) == VALSET {
+                    assert_eq!(bytes[7], 0x01, "RAM layer only");
+                    for item in bytes[10..bytes.len() - 2].chunks(5) {
+                        assert_eq!(item[2..4], [0x91, 0x20], "a MSGOUT key");
+                        assert_eq!(item[4], 1);
+                    }
+                } else {
+                    assert!([(0x0a, 0x04), VALGET].contains(&(class, id)));
+                }
             }
         }
-        assert_eq!(valsets, 2);
     }
 
-    // The MON-RF frame that comes after the startup frames writes nothing: the
+    #[test]
+    fn a_request_that_cannot_make_a_frame_gives_the_library_error() {
+        let ones: Vec<_> = (0..=MAX_ITEMS as u32)
+            .map(|n| {
+                (
+                    KeyId::new(0x2091_0000 + n),
+                    cfg::RawValue::new(cfg::ValueSize::One, 1).unwrap(),
+                )
+            })
+            .collect();
+        let request = Request::User(UserRequest::Write {
+            also_bbr: false,
+            also_flash: false,
+            items: ones,
+        });
+        assert!(request_frame(&request).is_err());
+    }
+
+    // The MON-RF frame that comes after the startup requests writes nothing: the
     // written bytes stay the VALSET and the MON-VER poll, and the event is MonRf.
     // Source of the MON-RF frame: 3.14.9.1 (version 0, no block).
     #[test]
     fn a_mon_rf_frame_is_decoded_and_writes_nothing() {
         let rf = Frame::new(0x0a, 0x38, vec![0, 0, 0, 0]).unwrap().to_bytes();
-        let (link, written) = FakeLink::new(vec![
-            Ok(Vec::new()),
-            Ok(ack_bytes(true, VALSET.0, VALSET.1)),
-            Ok(rf),
-        ]);
-        let (mut session, events, _commands) =
-            make_session_with(link, 64, vec![gui_messages_frame().unwrap()]);
-        let now = Cell::new(Duration::ZERO);
-        session.start_with(&|| now.get());
+        let (mut session, events, _commands, written, now) = started_session(
+            vec![
+                Ok(Vec::new()),
+                Ok(ack_bytes(true, VALSET.0, VALSET.1)),
+                Ok(rf),
+            ],
+            vec![gui_request(), Request::VersionPoll],
+        );
         for ms in [100, 200, 300] {
-            now.set(Duration::from_millis(ms));
-            session.step_with(&|| now.get());
+            step_at(&mut session, &now, ms);
         }
         let mut expected = GUI_VALSET_BYTES.to_vec();
-        expected.extend_from_slice(&mon_ver_poll().to_bytes());
+        expected.extend_from_slice(&MON_VER_BYTES);
         assert_eq!(*written.lock().unwrap(), expected);
         let got_rf = drain(&events)
             .iter()
@@ -1303,63 +1884,62 @@ mod tests {
 
     // Planner comment 19116, test 1 and 2: the VALSET goes out first; the poll that was
     // queued after it goes out only after the ACK-ACK, in the turn of the ACK; the
-    // event has the class and id of the VALSET.
+    // report has the class and id of the VALSET and the tag of the request.
     #[test]
     fn the_valset_goes_out_first_and_the_poll_after_the_ack() {
-        let (link, written) = FakeLink::new(vec![
-            Ok(Vec::new()),
-            Ok(ack_bytes(true, VALSET.0, VALSET.1)),
-        ]);
-        let (mut session, events, _commands) =
-            make_session_with(link, 64, vec![gui_messages_frame().unwrap()]);
-        let valset = gui_messages_frame().unwrap().to_bytes();
-        let poll = mon_ver_poll().to_bytes();
-        let now = Cell::new(Duration::ZERO);
-        assert_eq!(session.start_with(&|| now.get()), Flow::Continue);
-        assert_eq!(*written.lock().unwrap(), valset);
-        now.set(Duration::from_millis(500));
-        assert_eq!(session.step_with(&|| now.get()), Flow::Continue);
+        let (mut session, events, _commands, written, now) = started_session(
+            vec![Ok(Vec::new()), Ok(ack_bytes(true, VALSET.0, VALSET.1))],
+            vec![gui_request(), Request::VersionPoll],
+        );
+        assert_eq!(*written.lock().unwrap(), GUI_VALSET_BYTES);
+        step_at(&mut session, &now, 500);
         assert_eq!(
             *written.lock().unwrap(),
-            valset,
+            GUI_VALSET_BYTES,
             "the poll waits for the ACK"
         );
-        now.set(Duration::from_millis(900));
-        assert_eq!(session.step_with(&|| now.get()), Flow::Continue);
-        let mut both = valset;
-        both.extend_from_slice(&poll);
+        step_at(&mut session, &now, 900);
+        let mut both = GUI_VALSET_BYTES.to_vec();
+        both.extend_from_slice(&MON_VER_BYTES);
         assert_eq!(*written.lock().unwrap(), both);
         let events = drain(&events);
         assert_eq!(events[0], Event::Opened);
-        assert!(events.contains(&Event::Ack(AckReport {
-            class: VALSET.0,
-            id: VALSET.1,
-            outcome: AckOutcome::Acked,
+        let reports = reports_of(events);
+        assert!(reports.contains(&RequestReport {
+            tag: Tag(0),
+            class_id: Some(VALSET),
+            outcome: RequestOutcome::Ack(AckOutcome::Acked),
             uncertain: false,
-        })));
-        assert_eq!(
-            events.iter().filter(|e| matches!(e, Event::Ack(_))).count(),
-            1
-        );
+        }));
+        // The version poll does not wait: it is reported as sent, after the write.
+        assert!(reports.contains(&RequestReport {
+            tag: Tag(1),
+            class_id: Some((0x0a, 0x04)),
+            outcome: RequestOutcome::Sent,
+            uncertain: false,
+        }));
+        assert_eq!(reports.len(), 2);
+    }
+
+    fn ack_report(tag: u64, outcome: AckOutcome, uncertain: bool) -> RequestReport {
+        RequestReport {
+            tag: Tag(tag),
+            class_id: Some(VALSET),
+            outcome: RequestOutcome::Ack(outcome),
+            uncertain,
+        }
     }
 
     #[test]
-    fn a_nak_gives_a_rejected_event_and_the_queue_goes_on() {
-        let (link, written) = FakeLink::new(vec![Ok(ack_bytes(false, VALSET.0, VALSET.1))]);
-        let (mut session, events, _commands) =
-            make_session_with(link, 64, vec![gui_messages_frame().unwrap()]);
-        let now = Cell::new(Duration::ZERO);
-        session.start_with(&|| now.get());
-        now.set(Duration::from_millis(100));
-        session.step_with(&|| now.get());
-        assert!(drain(&events).contains(&Event::Ack(AckReport {
-            class: VALSET.0,
-            id: VALSET.1,
-            outcome: AckOutcome::Rejected,
-            uncertain: false,
-        })));
-        let mut both = gui_messages_frame().unwrap().to_bytes();
-        both.extend_from_slice(&mon_ver_poll().to_bytes());
+    fn a_nak_gives_a_rejected_report_and_the_queue_goes_on() {
+        let (mut session, events, _commands, written, now) = started_session(
+            vec![Ok(ack_bytes(false, VALSET.0, VALSET.1))],
+            vec![gui_request(), Request::VersionPoll],
+        );
+        step_at(&mut session, &now, 100);
+        assert!(reports_of(drain(&events)).contains(&ack_report(0, AckOutcome::Rejected, false)));
+        let mut both = GUI_VALSET_BYTES.to_vec();
+        both.extend_from_slice(&MON_VER_BYTES);
         assert_eq!(*written.lock().unwrap(), both);
     }
 
@@ -1367,165 +1947,423 @@ mod tests {
     // frame goes out in the same turn.
     #[test]
     fn no_answer_comes_at_the_timeout_and_the_next_frame_goes_out_in_that_turn() {
-        let (link, written) = FakeLink::new(vec![]);
-        let (mut session, events, _commands) =
-            make_session_with(link, 64, vec![gui_messages_frame().unwrap()]);
-        let valset = gui_messages_frame().unwrap().to_bytes();
-        let now = Cell::new(Duration::ZERO);
-        session.start_with(&|| now.get());
+        let (mut session, events, _commands, written, now) =
+            started_session(vec![], vec![gui_request(), Request::VersionPoll]);
         now.set(DEFAULT_ACK_TIMEOUT - Duration::from_millis(1));
         session.step_with(&|| now.get());
-        assert_eq!(*written.lock().unwrap(), valset);
-        assert!(!drain(&events).iter().any(|e| matches!(e, Event::Ack(_))));
+        assert_eq!(*written.lock().unwrap(), GUI_VALSET_BYTES);
+        assert!(reports_of(drain(&events)).is_empty());
         now.set(DEFAULT_ACK_TIMEOUT);
         session.step_with(&|| now.get());
-        let mut both = valset;
-        both.extend_from_slice(&mon_ver_poll().to_bytes());
+        let mut both = GUI_VALSET_BYTES.to_vec();
+        both.extend_from_slice(&MON_VER_BYTES);
         assert_eq!(*written.lock().unwrap(), both);
-        assert!(drain(&events).contains(&Event::Ack(AckReport {
-            class: VALSET.0,
-            id: VALSET.1,
-            outcome: AckOutcome::NoAnswer,
-            uncertain: false,
-        })));
+        assert!(reports_of(drain(&events)).contains(&ack_report(0, AckOutcome::NoAnswer, false)));
     }
 
     // An ACK that is read in the turn of the deadline still counts: step (a) runs
     // before step (b) (planner comment 19116, item 5).
     #[test]
     fn an_ack_in_the_turn_of_the_deadline_is_an_answer() {
-        let (link, _) = FakeLink::new(vec![Ok(ack_bytes(true, VALSET.0, VALSET.1))]);
-        let (mut session, events, _commands) =
-            make_session_with(link, 64, vec![gui_messages_frame().unwrap()]);
-        let now = Cell::new(Duration::ZERO);
-        session.start_with(&|| now.get());
+        let (mut session, events, _commands, _written, now) = started_session(
+            vec![Ok(ack_bytes(true, VALSET.0, VALSET.1))],
+            vec![gui_request()],
+        );
         now.set(DEFAULT_ACK_TIMEOUT);
         session.step_with(&|| now.get());
-        let acks: Vec<_> = drain(&events)
+        let outcomes: Vec<_> = reports_of(drain(&events))
             .into_iter()
-            .filter_map(|e| match e {
-                Event::Ack(report) => Some(report.outcome),
-                _ => None,
-            })
+            .map(|report| report.outcome)
             .collect();
-        assert_eq!(acks, [AckOutcome::Acked]);
+        assert_eq!(outcomes, [RequestOutcome::Ack(AckOutcome::Acked)]);
     }
 
-    // Frames of another class than CFG do not wait, so they go out one after the
-    // other in the order of the queue. The raw bytes of `Send` go out at once, also
-    // while a CFG frame waits, and are not queued.
+    // The version poll goes out in order with other requests and does not hold the
+    // queue (rule (d)); CFG-RST does not wait either (3.10.19). Each is reported `Sent`.
     #[test]
-    fn polls_go_out_in_order_and_raw_bytes_skip_the_queue() {
-        let (link, written) = FakeLink::new(vec![]);
-        let (mut session, _events, commands) = make_session(link, 64);
-        let ver = mon_ver_poll().to_bytes();
-        session.start_with(&|| Duration::ZERO);
-        assert_eq!(*written.lock().unwrap(), ver);
-        let rf = Frame::poll(0x0a, 0x38);
-        let other = Frame::poll(0x0a, 0x09);
-        commands.send(Command::SendUbx(rf.clone())).unwrap();
-        commands.send(Command::SendUbx(other.clone())).unwrap();
-        session.step_with(&|| Duration::ZERO);
-        let mut expected = ver;
-        expected.extend(rf.to_bytes());
-        expected.extend(other.to_bytes());
-        assert_eq!(*written.lock().unwrap(), expected);
-        // A CFG frame waits; a raw write goes out, a queued poll does not.
-        commands
-            .send(Command::SendUbx(gui_messages_frame().unwrap()))
-            .unwrap();
-        session.step_with(&|| Duration::ZERO);
-        expected.extend(gui_messages_frame().unwrap().to_bytes());
-        assert_eq!(*written.lock().unwrap(), expected);
-        commands.send(Command::SendUbx(rf.clone())).unwrap();
-        commands.send(Command::Send(vec![9, 8, 7])).unwrap();
-        session.step_with(&|| Duration::ZERO);
-        expected.extend([9, 8, 7]);
-        assert_eq!(*written.lock().unwrap(), expected);
-        assert_eq!(session.core.queued(), 1);
+    fn requests_that_do_not_wait_are_sent_in_order_and_reported_sent() {
+        for kind in [
+            ResetKind::Hot,
+            ResetKind::Warm,
+            ResetKind::Cold,
+            ResetKind::Restart,
+        ] {
+            let (mut session, events, commands, written, now) =
+                started_session(vec![], vec![Request::VersionPoll]);
+            commands
+                .send(Command::Queue(
+                    Tag(1),
+                    Request::User(UserRequest::Reset(kind)),
+                ))
+                .unwrap();
+            commands
+                .send(Command::Queue(Tag(2), Request::VersionPoll))
+                .unwrap();
+            step_at(&mut session, &now, 0);
+            let reset = hand_written_bytes(&Request::User(UserRequest::Reset(kind)));
+            let mut expected = MON_VER_BYTES.to_vec();
+            expected.extend_from_slice(&reset);
+            expected.extend_from_slice(&MON_VER_BYTES);
+            assert_eq!(*written.lock().unwrap(), expected, "{kind:?}");
+            let reports = reports_of(drain(&events));
+            assert_eq!(reports.len(), 3, "{kind:?}");
+            for (n, report) in reports.iter().enumerate() {
+                assert_eq!(report.tag, Tag(n as u64));
+                assert_eq!(report.outcome, RequestOutcome::Sent);
+            }
+        }
+    }
+
+    /// The bytes of the reads in the tests: the poll of `read_request`.
+    fn read_bytes() -> Vec<u8> {
+        request_frame(&read_request()).unwrap().to_bytes()
+    }
+
+    fn read_report(tag: u64, answer: bool, outcome: AckOutcome, uncertain: bool) -> RequestReport {
+        let answer = answer.then(|| {
+            Frame::new(0x06, 0x8b, VALGET_ANSWER_BYTES[6..21].to_vec())
+                .unwrap()
+                .decode::<cfg::ValGet>()
+                .unwrap()
+                .unwrap()
+        });
+        RequestReport {
+            tag: Tag(tag),
+            class_id: Some(VALGET),
+            outcome: RequestOutcome::Read(ValGetResult { answer, outcome }),
+            uncertain,
+        }
+    }
+
+    // Rule (a): the answer then the ACK-ACK, and the ACK-ACK then the answer, each give
+    // one Read report with the answer.
+    #[test]
+    fn a_read_gets_one_report_with_the_answer_in_either_order() {
+        for answer_first in [true, false] {
+            let mut reads = vec![Ok(VALGET_ANSWER_BYTES.to_vec()), Ok(ack_valget())];
+            if !answer_first {
+                reads.reverse();
+            }
+            let (mut session, events, _commands, _written, now) =
+                started_session(reads, vec![read_request()]);
+            step_at(&mut session, &now, 100);
+            let after_first = reports_of(drain(&events));
+            assert!(after_first.is_empty(), "answer_first {answer_first}");
+            step_at(&mut session, &now, 200);
+            assert_eq!(
+                reports_of(drain(&events)),
+                [read_report(0, true, AckOutcome::Acked, false)],
+                "answer_first {answer_first}"
+            );
+        }
+    }
+
+    // Rule (b): no frame is written while a poll is open, also after its ACK-ACK.
+    #[test]
+    fn no_frame_goes_out_while_a_poll_is_open_also_after_its_ack() {
+        let (mut session, events, _commands, written, now) = started_session(
+            vec![
+                Ok(ack_valget()),
+                Ok(Vec::new()),
+                Ok(VALGET_ANSWER_BYTES.to_vec()),
+            ],
+            vec![read_request(), Request::VersionPoll],
+        );
+        assert_eq!(*written.lock().unwrap(), read_bytes());
+        step_at(&mut session, &now, 100);
+        step_at(&mut session, &now, 1_900);
+        assert_eq!(*written.lock().unwrap(), read_bytes(), "the poll is open");
+        assert!(reports_of(drain(&events)).is_empty());
+        step_at(&mut session, &now, 1_950);
+        let mut expected = read_bytes();
+        expected.extend_from_slice(&MON_VER_BYTES);
+        assert_eq!(
+            *written.lock().unwrap(),
+            expected,
+            "the answer closes the poll"
+        );
+    }
+
+    // Rule (c): ACK-ACK and no answer give Read { answer: None, Acked } at 2 s
+    // (DEFAULT_ACK_TIMEOUT, counted from the write), and not 1 ms before.
+    #[test]
+    fn an_acked_poll_without_an_answer_ends_at_the_timeout() {
+        let (mut session, events, _commands, _written, now) =
+            started_session(vec![Ok(ack_valget())], vec![read_request()]);
+        step_at(&mut session, &now, 100);
+        now.set(DEFAULT_ACK_TIMEOUT - Duration::from_millis(1));
+        session.step_with(&|| now.get());
+        assert!(reports_of(drain(&events)).is_empty());
+        now.set(DEFAULT_ACK_TIMEOUT);
+        session.step_with(&|| now.get());
+        assert_eq!(
+            reports_of(drain(&events)),
+            [read_report(0, false, AckOutcome::Acked, false)]
+        );
+    }
+
+    // A VALGET with no ACK at all ends with NoAnswer at the timeout; an ACK-NAK ends it
+    // as Rejected, with no answer.
+    #[test]
+    fn a_poll_without_ack_and_a_rejected_poll_end() {
+        let (mut session, events, _commands, _written, now) =
+            started_session(vec![], vec![read_request()]);
+        now.set(DEFAULT_ACK_TIMEOUT);
+        session.step_with(&|| now.get());
+        assert_eq!(
+            reports_of(drain(&events)),
+            [read_report(0, false, AckOutcome::NoAnswer, false)]
+        );
+        let (mut session, events, _commands, _written, now) = started_session(
+            vec![Ok(ack_bytes(false, VALGET.0, VALGET.1))],
+            vec![read_request()],
+        );
+        step_at(&mut session, &now, 100);
+        assert_eq!(
+            reports_of(drain(&events)),
+            [read_report(0, false, AckOutcome::Rejected, false)]
+        );
+    }
+
+    // Rule (e): after the ACK-ACK of a VALSET with a CFG-SIGNAL key the next frame waits
+    // 500 ms (SIGNAL_SETTLE, 6.9.23).
+    #[test]
+    fn the_next_frame_waits_half_a_second_after_a_signal_write() {
+        let gps = keys::SIGNAL_GPS_ENA;
+        let write = Request::User(UserRequest::Write {
+            also_bbr: false,
+            also_flash: false,
+            items: vec![(gps.id, gps.raw_from_bool(false).unwrap())],
+        });
+        let (mut session, _events, _commands, written, now) = started_session(
+            vec![Ok(ack_bytes(true, VALSET.0, VALSET.1))],
+            vec![write.clone(), Request::VersionPoll],
+        );
+        let valset_len = request_frame(&write).unwrap().to_bytes().len();
+        step_at(&mut session, &now, 100);
+        step_at(&mut session, &now, 599);
+        assert_eq!(written.lock().unwrap().len(), valset_len, "499 ms: held");
+        step_at(&mut session, &now, 600);
+        assert_eq!(
+            written.lock().unwrap().len(),
+            valset_len + MON_VER_BYTES.len(),
+            "500 ms: the next frame goes out"
+        );
+    }
+
+    // Rule (f): after a VALGET whose poll ended without its answer, the next Read report
+    // is not certain, whichever way the first poll ended; a VALSET stays certain
+    // (another kind).
+    #[test]
+    fn a_read_after_a_poll_without_its_answer_is_not_certain() {
+        // The first poll gets no ACK at all.
+        let (mut session, events, _commands, _written, now) =
+            started_session(vec![], vec![read_request(), read_request(), gui_request()]);
+        now.set(DEFAULT_ACK_TIMEOUT);
+        session.step_with(&|| now.get());
+        // The second poll goes out in that turn; its ACK and answer come later.
+        let mut link_reads = VecDeque::new();
+        link_reads.push_back(Ok(ack_valget()));
+        link_reads.push_back(Ok(VALGET_ANSWER_BYTES.to_vec()));
+        link_reads.push_back(Ok(ack_bytes(true, VALSET.0, VALSET.1)));
+        session.link.reads = link_reads;
+        now.set(DEFAULT_ACK_TIMEOUT + Duration::from_millis(100));
+        session.step_with(&|| now.get());
+        now.set(DEFAULT_ACK_TIMEOUT + Duration::from_millis(200));
+        session.step_with(&|| now.get());
+        now.set(DEFAULT_ACK_TIMEOUT + Duration::from_millis(300));
+        session.step_with(&|| now.get());
+        assert_eq!(
+            reports_of(drain(&events)),
+            [
+                read_report(0, false, AckOutcome::NoAnswer, false),
+                read_report(1, true, AckOutcome::Acked, true),
+                ack_report(2, AckOutcome::Acked, false),
+            ]
+        );
+        // The first poll ended with an ACK and no answer at the deadline.
+        let (mut session, events, _commands, _written, now) =
+            started_session(vec![Ok(ack_valget())], vec![read_request(), read_request()]);
+        step_at(&mut session, &now, 100);
+        now.set(DEFAULT_ACK_TIMEOUT);
+        session.step_with(&|| now.get());
+        session.link.reads = VecDeque::from([Ok(VALGET_ANSWER_BYTES.to_vec()), Ok(ack_valget())]);
+        now.set(DEFAULT_ACK_TIMEOUT + Duration::from_millis(100));
+        session.step_with(&|| now.get());
+        now.set(DEFAULT_ACK_TIMEOUT + Duration::from_millis(200));
+        session.step_with(&|| now.get());
+        assert_eq!(
+            reports_of(drain(&events)),
+            [
+                read_report(0, false, AckOutcome::Acked, false),
+                read_report(1, true, AckOutcome::Acked, true),
+            ]
+        );
+    }
+
+    // A rejected poll is an answer: it does not make a later read uncertain.
+    #[test]
+    fn a_read_after_a_rejected_poll_is_certain() {
+        let (mut session, events, _commands, _written, now) = started_session(
+            vec![
+                Ok(ack_bytes(false, VALGET.0, VALGET.1)),
+                Ok(VALGET_ANSWER_BYTES.to_vec()),
+                Ok(ack_valget()),
+            ],
+            vec![read_request(), read_request()],
+        );
+        for ms in [100, 200, 300] {
+            step_at(&mut session, &now, ms);
+        }
+        assert_eq!(
+            reports_of(drain(&events)),
+            [
+                read_report(0, false, AckOutcome::Rejected, false),
+                read_report(1, true, AckOutcome::Acked, false),
+            ]
+        );
+    }
+
+    // Rule (g): a request that cannot make a frame gets one NotSent report and nothing
+    // is written; every other request gets exactly one report with its own tag.
+    #[test]
+    fn a_write_with_65_items_gets_not_sent_and_nothing_is_written() {
+        let (mut session, events, commands, written, now) = started_session(vec![], vec![]);
+        let items: Vec<_> = (0..=MAX_ITEMS as u32)
+            .map(|n| {
+                (
+                    KeyId::new(0x2091_0000 + n),
+                    cfg::RawValue::new(cfg::ValueSize::One, 1).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(items.len(), 65);
+        let request = Request::User(UserRequest::Write {
+            also_bbr: false,
+            also_flash: false,
+            items,
+        });
+        commands.send(Command::Queue(Tag(7), request)).unwrap();
+        step_at(&mut session, &now, 0);
+        let reports = reports_of(drain(&events));
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].tag, Tag(7));
+        assert!(matches!(&reports[0].outcome, RequestOutcome::NotSent(text) if !text.is_empty()));
+        assert!(written.lock().unwrap().is_empty());
+        assert_eq!(session.core.queued(), 0);
+    }
+
+    // S3 (RR-25, D7): with the startup requests of the program (GUI messages on) the
+    // session writes exactly the VALGET bytes of the record, then (after the ACK-ACK
+    // and the answer) the 42 bytes of the GUI VALSET, then (after its ACK-ACK) the 8
+    // bytes of the MON-VER poll, and nothing else.
+    #[test]
+    fn s3_the_connect_writes_exactly_the_read_the_gui_valset_and_the_version_poll() {
+        let options = crate::app::DeviceOptions {
+            gui_messages: true,
+            raw_measurements: true,
+        };
+        let (issuer, startup) = crate::app::tag_requests(crate::app::startup_requests(options));
+        assert_eq!(issuer.clone().issue(), Tag(3));
+        let (link, written) = FakeLink::new(vec![
+            Ok(ack_valget()),
+            Ok(VALGET_ANSWER_BYTES.to_vec()),
+            Ok(ack_bytes(true, VALSET.0, VALSET.1)),
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+        ]);
+        let (mut session, _events, _commands) = make_session_with(link, 64, startup);
+        let now = Cell::new(Duration::ZERO);
+        session.start_with(&|| now.get());
+        assert_eq!(
+            *written.lock().unwrap(),
+            READ_RAM_MSGOUT_BYTES,
+            "the read first"
+        );
+        let mut expected = READ_RAM_MSGOUT_BYTES.to_vec();
+        step_at(&mut session, &now, 100);
+        assert_eq!(
+            *written.lock().unwrap(),
+            expected,
+            "ACK only: the poll is open"
+        );
+        step_at(&mut session, &now, 200);
+        expected.extend_from_slice(&GUI_VALSET_BYTES);
+        assert_eq!(
+            *written.lock().unwrap(),
+            expected,
+            "answer: the VALSET follows"
+        );
+        step_at(&mut session, &now, 300);
+        expected.extend_from_slice(&MON_VER_BYTES);
+        assert_eq!(*written.lock().unwrap(), expected, "ACK: the version poll");
+        for ms in [400, 500, 3_000] {
+            step_at(&mut session, &now, ms);
+        }
+        assert_eq!(*written.lock().unwrap(), expected, "nothing else");
+        assert_eq!(expected.len(), 44 + 42 + 8);
     }
 
     // The queue and the waiter belong to the session: a finished session sends no
     // queued frame, and a new session starts with an empty queue.
     #[test]
     fn finish_does_not_send_the_queue() {
-        let (link, written) = FakeLink::new(vec![]);
-        let (mut session, _events, _commands) =
-            make_session_with(link, 64, vec![gui_messages_frame().unwrap()]);
-        session.start_with(&|| Duration::ZERO);
+        let (mut session, _events, _commands, written, _now) =
+            started_session(vec![], vec![gui_request()]);
         let before = written.lock().unwrap().len();
-        session.core.queue_frame(Frame::poll(0x0a, 0x38));
+        session
+            .core
+            .queue_request(Tag(9), &Request::VersionPoll)
+            .unwrap();
         session.finish("gone".to_owned());
         assert_eq!(written.lock().unwrap().len(), before);
         assert_eq!(SessionCore::new().queued(), 0);
     }
 
-    /// Runs two CFG frames after each other: `first` gets no answer (timeout), then
+    /// Runs two CFG requests after each other: `first` gets no answer (timeout), then
     /// `second` goes out and gets an UBX-ACK-ACK (`ack`) or UBX-ACK-NAK of its own
-    /// class and id. Returns the outcome reports of both.
-    fn two_writes(first: Frame, second: Frame, ack: bool) -> Vec<AckReport> {
-        let answer = ack_bytes(ack, second.class(), second.id());
-        let (link, _) = FakeLink::new(vec![Ok(Vec::new()), Ok(Vec::new()), Ok(answer)]);
-        let (mut session, events, commands) = make_session_with(link, 64, vec![first]);
-        let now = Cell::new(Duration::ZERO);
-        session.start_with(&|| now.get());
+    /// class and id. Returns the reports of both.
+    fn two_writes(first: Request, second: Request, ack: bool) -> Vec<RequestReport> {
+        let second_frame = request_frame(&second).unwrap();
+        let answer = ack_bytes(ack, second_frame.class(), second_frame.id());
+        let (mut session, events, commands, _written, now) = started_session(
+            vec![Ok(Vec::new()), Ok(Vec::new()), Ok(answer)],
+            vec![first],
+        );
         // The timeout ends the wait of `first`.
         now.set(DEFAULT_ACK_TIMEOUT);
         session.step_with(&|| now.get());
         // `second` goes out in the next turn, then its answer comes.
-        commands.send(Command::SendUbx(second)).unwrap();
+        commands.send(Command::Queue(Tag(1), second)).unwrap();
         now.set(DEFAULT_ACK_TIMEOUT + Duration::from_millis(100));
         session.step_with(&|| now.get());
         now.set(DEFAULT_ACK_TIMEOUT + Duration::from_millis(200));
         session.step_with(&|| now.get());
-        drain(&events)
-            .into_iter()
-            .filter_map(|event| match event {
-                Event::Ack(report) => Some(report),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn report(class: u8, id: u8, outcome: AckOutcome, uncertain: bool) -> AckReport {
-        AckReport {
-            class,
-            id,
-            outcome,
-            uncertain,
-        }
+        reports_of(drain(&events))
     }
 
     // After `NoAnswer` of a VALSET, an ACK-ACK of the next VALSET may be the late answer
     // of the first (an ACK names only class and id, 3.9): the report is uncertain.
     #[test]
     fn an_ack_after_a_missed_answer_of_the_same_kind_is_uncertain() {
-        let reports = two_writes(
-            gui_messages_frame().unwrap(),
-            raw_measurements_frame().unwrap(),
-            true,
-        );
+        let reports = two_writes(gui_request(), raw_request(), true);
         assert_eq!(
             reports,
             [
-                report(VALSET.0, VALSET.1, AckOutcome::NoAnswer, false),
-                report(VALSET.0, VALSET.1, AckOutcome::Acked, true),
+                ack_report(0, AckOutcome::NoAnswer, false),
+                ack_report(1, AckOutcome::Acked, true),
             ]
         );
     }
 
     #[test]
     fn a_nak_after_a_missed_answer_of_the_same_kind_is_uncertain() {
-        let reports = two_writes(
-            gui_messages_frame().unwrap(),
-            raw_measurements_frame().unwrap(),
-            false,
-        );
+        let reports = two_writes(gui_request(), raw_request(), false);
         assert_eq!(
             reports,
             [
-                report(VALSET.0, VALSET.1, AckOutcome::NoAnswer, false),
-                report(VALSET.0, VALSET.1, AckOutcome::Rejected, true),
+                ack_report(0, AckOutcome::NoAnswer, false),
+                ack_report(1, AckOutcome::Rejected, true),
             ]
         );
     }
@@ -1534,14 +2372,12 @@ mod tests {
     // (0x06 0x8a) uncertain: the class and id differ.
     #[test]
     fn a_missed_answer_of_another_kind_does_not_make_a_write_uncertain() {
-        let valget = cfg::valget(cfg::Layer::Ram, 0, &[cfg::KeyId::new(0x2091_0009)]).unwrap();
-        assert_eq!((valget.class(), valget.id()), (0x06, 0x8b));
-        let reports = two_writes(valget, gui_messages_frame().unwrap(), true);
+        let reports = two_writes(read_request(), gui_request(), true);
         assert_eq!(
             reports,
             [
-                report(0x06, 0x8b, AckOutcome::NoAnswer, false),
-                report(VALSET.0, VALSET.1, AckOutcome::Acked, false),
+                read_report(0, false, AckOutcome::NoAnswer, false),
+                ack_report(1, AckOutcome::Acked, false),
             ]
         );
     }
@@ -1549,39 +2385,52 @@ mod tests {
     // Without an earlier `NoAnswer` the answer is certain.
     #[test]
     fn a_plain_answer_is_certain() {
-        let (link, _) = FakeLink::new(vec![Ok(ack_bytes(true, VALSET.0, VALSET.1))]);
-        let (mut session, events, _commands) =
-            make_session_with(link, 64, vec![gui_messages_frame().unwrap()]);
-        let now = Cell::new(Duration::ZERO);
-        session.start_with(&|| now.get());
-        now.set(Duration::from_millis(50));
-        session.step_with(&|| now.get());
-        assert!(drain(&events).contains(&Event::Ack(report(
-            VALSET.0,
-            VALSET.1,
-            AckOutcome::Acked,
-            false
-        ))));
+        let (mut session, events, _commands, _written, now) = started_session(
+            vec![Ok(ack_bytes(true, VALSET.0, VALSET.1))],
+            vec![gui_request()],
+        );
+        step_at(&mut session, &now, 50);
+        assert!(reports_of(drain(&events)).contains(&ack_report(0, AckOutcome::Acked, false)));
     }
 
-    // A failed write of a queued frame inside `step` (not in `start`) ends the
-    // session with the write error.
+    // Rule (h): a failed write of a queued frame inside `step` (not in `start`) ends the
+    // session with the write error, and the queue keeps its order (the poll before the
+    // VALSET).
     #[test]
     fn a_failed_write_of_a_queued_frame_in_step_ends_the_session() {
-        let (link, _) = FakeLink::new(vec![]);
-        let (mut session, _events, commands) = make_session(link, 64);
-        assert_eq!(session.start_with(&|| Duration::ZERO), Flow::Continue);
+        let (mut session, _events, commands, _written, now) = started_session(vec![], vec![]);
         session.link.fail_writes = true;
         commands
-            .send(Command::SendUbx(Frame::poll(0x0a, 0x38)))
+            .send(Command::Queue(Tag(0), Request::VersionPoll))
             .unwrap();
-        match session.step_with(&|| Duration::ZERO) {
+        match session.step_with(&|| now.get()) {
             Flow::Stop(text) => assert!(
                 text.starts_with("Disconnected: the write failed: "),
                 "{text}"
             ),
             Flow::Continue => panic!("the failed write must end the session"),
         }
+    }
+
+    #[test]
+    fn queued_commands_go_out_in_the_order_of_the_queue() {
+        let (mut session, _events, commands, written, now) =
+            started_session(vec![], vec![Request::VersionPoll]);
+        commands
+            .send(Command::Queue(Tag(1), gui_request()))
+            .unwrap();
+        commands
+            .send(Command::Queue(Tag(2), Request::VersionPoll))
+            .unwrap();
+        step_at(&mut session, &now, 0);
+        let mut expected = MON_VER_BYTES.to_vec();
+        expected.extend_from_slice(&GUI_VALSET_BYTES);
+        assert_eq!(
+            *written.lock().unwrap(),
+            expected,
+            "the poll waits for the ACK"
+        );
+        assert_eq!(session.core.queued(), 1);
     }
 
     // A path that is not a device: the thread reports one `Disconnected` event that
