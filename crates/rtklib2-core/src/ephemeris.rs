@@ -1,21 +1,136 @@
 // Derived from RTKLIB-EX (commit 62d4677), Copyright (c) 2007-2020, T. Takasu. BSD 2-Clause license, see LICENSE.
 
-//! GPS broadcast ephemeris, the navigation data container and satellite states.
+//! Broadcast ephemeris with a Kepler orbit, the navigation data container and satellite
+//! states.
 //!
-//! The container keeps the C rules for sorting, removing duplicates and choosing a
-//! record (`uniqeph`, `seleph`). Only GPS is supported; for any other system the
-//! functions give `None`.
+//! The record type serves GPS, Galileo, BeiDou, QZSS and NavIC. The container keeps
+//! the C rules for sorting, choosing a record (`cmpeph`, `seleph`) and for the group
+//! delay of a satellite (`gettgd`). It removes duplicates by one key rule (known
+//! difference D11, see [`Navigation::new`]). For GLONASS and SBAS the functions give
+//! `None`.
 
 use crate::atmos::Klobuchar;
 use crate::consts::{CLIGHT, OMGE};
 use crate::math;
 use crate::sat::{Satellite, System};
 use crate::time::Time;
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-/// Gravitational constant of GPS (m^3/s^2). C: `MU_GPS`, `src/ephemeris.c:81`.
+/// Gravitational constant of GPS (m^3/s^2). C: `MU_GPS`, `src/ephemeris.c:81`. It is
+/// also used for QZSS and NavIC (the default branch of `eph2pos`, `src/ephemeris.c:241`).
 const MU_GPS: f64 = 3.9860050E14;
+
+/// Gravitational constant of Galileo (m^3/s^2). C: `MU_GAL`, `src/ephemeris.c:83`.
+const MU_GAL: f64 = 3.986004418E14;
+
+/// Gravitational constant of BeiDou (m^3/s^2). C: `MU_CMP`, `src/ephemeris.c:84`.
+const MU_CMP: f64 = 3.986004418E14;
+
+/// Earth angular velocity of Galileo (rad/s). C: `OMGE_GAL`, `src/ephemeris.c:88`.
+const OMGE_GAL: f64 = 7.2921151467E-5;
+
+/// Earth angular velocity of BeiDou (rad/s). C: `OMGE_CMP`, `src/ephemeris.c:89`.
+const OMGE_CMP: f64 = 7.292115E-5;
+
+/// Sine of the angle -5 degrees. C: `SIN_5`, `src/ephemeris.c:91`.
+const SIN_5: f64 = -0.0871557427476582;
+
+/// Cosine of the angle -5 degrees. C: `COS_5`, `src/ephemeris.c:92`.
+const COS_5: f64 = 0.9961946980917456;
+
+/// Largest PRN of a BeiDou GEO satellite at the low end. C: `prn<=5`,
+/// `src/ephemeris.c:265`.
+const BEIDOU_GEO_LAST_LOW_PRN: u8 = 5;
+
+/// Smallest PRN of a BeiDou GEO satellite at the high end. C: `prn>=59`,
+/// `src/ephemeris.c:265`.
+const BEIDOU_GEO_FIRST_HIGH_PRN: u8 = 59;
+
+/// Step of the difference that gives the satellite velocity and the clock drift (s).
+/// C: `tt=1E-3`, `src/ephemeris.c:554`.
+const VELOCITY_STEP: f64 = 1E-3;
+
+/// Standard deviation of the Galileo SISA when no accurate prediction is available
+/// (m). C: `STD_GAL_NAPA`, `src/ephemeris.c:104`.
+const STD_GAL_NAPA: f64 = 500.0;
+
+/// Largest index of the first SISA range (0 to 49). C: `ura<= 49`,
+/// `src/ephemeris.c:121`.
+const SISA_LAST_INDEX_1: u8 = 49;
+
+/// Largest index of the second SISA range (50 to 74). C: `ura<= 74`,
+/// `src/ephemeris.c:122`.
+const SISA_LAST_INDEX_2: u8 = 74;
+
+/// Largest index of the third SISA range (75 to 99). C: `ura<= 99`,
+/// `src/ephemeris.c:123`.
+const SISA_LAST_INDEX_3: u8 = 99;
+
+/// Largest index of the fourth SISA range (100 to 125). C: `ura<=125`,
+/// `src/ephemeris.c:124`.
+const SISA_LAST_INDEX_4: u8 = 125;
+
+/// Step (m) of the first SISA range. C: `sisa*0.01`, `src/rinex.c:219`.
+const SISA_STEP_1: f64 = 0.01;
+
+/// Start (m) and step (m) of the second SISA range. C: `0.5+(sisa- 50)*0.02`,
+/// `src/rinex.c:220`.
+const SISA_START_2: f64 = 0.5;
+const SISA_STEP_2: f64 = 0.02;
+
+/// Start (m) and step (m) of the third SISA range. C: `1.0+(sisa- 75)*0.04`,
+/// `src/rinex.c:221`.
+const SISA_START_3: f64 = 1.0;
+const SISA_STEP_3: f64 = 0.04;
+
+/// Start (m) and step (m) of the fourth SISA range. C: `2.0+(sisa-100)*0.16`,
+/// `src/rinex.c:222`.
+const SISA_START_4: f64 = 2.0;
+const SISA_STEP_4: f64 = 0.16;
+
+/// Largest SISA value (m) of the first, second and third range of `sisa_index`. C:
+/// `value<=0.49`, `value<=0.98`, `value<=1.96`, `src/rinex.c:237-239`.
+const SISA_LIMIT_1: f64 = 0.49;
+const SISA_LIMIT_2: f64 = 0.98;
+const SISA_LIMIT_3: f64 = 1.96;
+
+/// Largest SISA value (m) that has an index; a larger value gives the unknown index.
+/// C: `value>6.0`, `src/rinex.c:236`.
+const SISA_MAX_VALUE: f64 = 6.0;
+
+/// Value of the SISA index that means unknown or "no accurate prediction available".
+/// C: `return 255`, `src/rinex.c:236`.
+const SISA_UNKNOWN: u8 = 255;
+
+/// Fraction at which the rounding of `sisa_index` goes up (half away from zero). C:
+/// `round`, `src/rinex.c:237-240`.
+const ROUND_HALF: f64 = 0.5;
+
+/// Bits of the Galileo data source (`code`) that mark the F/NAV set of a record. C:
+/// `((1 << 8) | (1 << 1))`, `src/rtkcmn.c:2965`.
+const GALILEO_FNAV_BITS: i32 = (1 << 8) | (1 << 1);
+
+/// Largest time difference between `toe` and the time for a QZSS ephemeris (s). C:
+/// `MAXDTOE_QZS`, `src/rtklib.h:263`.
+const MAXDTOE_QZS: f64 = 7200.0;
+
+/// Largest time difference between `toe` and the time for a Galileo ephemeris (s). C:
+/// `MAXDTOE_GAL`, `src/rtklib.h:264`.
+const MAXDTOE_GAL: f64 = 14400.0;
+
+/// Largest time difference between `toe` and the time for a BeiDou ephemeris (s). C:
+/// `MAXDTOE_CMP`, `src/rtklib.h:265`.
+const MAXDTOE_CMP: f64 = 21600.0;
+
+/// Largest time difference between `toe` and the time for a NavIC ephemeris (s). C:
+/// `MAXDTOE_IRN`, `src/rtklib.h:267`.
+const MAXDTOE_IRN: f64 = 7200.0;
+
+/// The part of the limit that `seleph` adds for every system but Galileo (s). C:
+/// `MAXDTOE+1.0`, `src/ephemeris.c:442`.
+const MAXDTOE_MARGIN: f64 = 1.0;
 
 /// Relative tolerance of the Kepler iteration. C: `RTOL_KEPLER`, `src/ephemeris.c:96`.
 const RTOL_KEPLER: f64 = 1E-13;
@@ -49,34 +164,75 @@ const URA_UNKNOWN: u8 = 15;
 /// `src/ephemeris.c:128`.
 const URA_MAX_VALUE: f64 = 6144.0;
 
-/// A GPS broadcast ephemeris record.
+/// Group delay of a satellite as the broadcast message gives it (s).
 ///
-/// This is the C type `eph_t` (`src/rtklib.h`), limited to the fields that GPS uses.
-/// `a` is the semi-major axis (m, the square of the broadcast square root of `a`).
-/// Times are GPS time.
+/// C keeps these values in the array `tgd[]` of `eph_t`, and the meaning of each slot
+/// depends on the system (`decode_eph`, `src/rinex.c:1197`). This type names the
+/// values by their meaning. A variant is chosen by the system of the record.
+///
+/// More variants can be added, so a `match` on this type needs a wildcard arm.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GroupDelay {
+    /// TGD (s) of GPS, QZSS and NavIC. C: `tgd[0]`.
+    Tgd(f64),
+    /// Galileo broadcast group delays (s).
+    Galileo {
+        /// BGD E5a/E1. C: `tgd[0]`.
+        e1_e5a: f64,
+        /// BGD E5b/E1. C: `tgd[1]`.
+        e1_e5b: f64,
+    },
+    /// BeiDou broadcast group delays (s).
+    BeiDou {
+        /// TGD1 B1/B3. C: `tgd[0]`.
+        tgd1: f64,
+        /// TGD2 B2/B3. C: `tgd[1]`.
+        tgd2: f64,
+    },
+}
+
+/// A broadcast ephemeris record with a Kepler orbit: GPS, Galileo, BeiDou, QZSS or NavIC.
+///
+/// This is the C type `eph_t` (`src/rtklib.h`), limited to the fields of these
+/// systems. `a` is the semi-major axis (m, the square of the broadcast square root of
+/// `a`). All fields of the type `Time` are GPS time, also for BeiDou: the decoder
+/// converts the BeiDou times (BDT, 14 s behind GPS time) when it fills the record, as
+/// C `decode_eph` does (`src/rinex.c:1272-1280`).
+///
+/// A field has the meaning that C `decode_eph` gives it (`src/rinex.c:1197-1305`) for
+/// the system of the satellite.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ephemeris {
-    /// Satellite. Only GPS satellites give results in this version.
+    /// Satellite. A record of GLONASS or SBAS gives no results.
     pub satellite: Satellite,
-    /// Issue of data, ephemeris (IODE).
+    /// Issue of data of the ephemeris. GPS and QZSS: IODE. Galileo: IODnav. BeiDou:
+    /// AODE. NavIC: IODEC.
     pub iode: i32,
-    /// Issue of data, clock (IODC).
+    /// Issue of data of the clock. GPS and QZSS: IODC. BeiDou: AODC. Galileo and NavIC:
+    /// not used (0).
     pub iodc: i32,
-    /// URA index, 0 to 14 (15: unknown). See [`ura_index`].
+    /// Accuracy index. GPS, QZSS, BeiDou and NavIC: the URA index, 0 to 14 (15:
+    /// unknown), see [`ura_index`]. Galileo: the SISA index, 0 to 125 (255: unknown or
+    /// no accurate prediction), see [`sisa_index`].
     pub sva: u8,
-    /// Satellite health of the navigation message; 0 is healthy.
+    /// Satellite health of the navigation message; 0 is healthy. The bits depend on the
+    /// system; the value is the one of the message.
     pub svh: u32,
-    /// GPS week number of `toe` and `ttr`.
+    /// Week number of `toe` and `ttr`. GPS, QZSS, Galileo and NavIC: the GPS week.
+    /// BeiDou: the BeiDou week.
     pub week: i32,
-    /// Codes on the L2 channel.
+    /// GPS and QZSS: codes on the L2 channel. Galileo: the data sources (bit 0: I/NAV
+    /// E1-B, bit 1: F/NAV E5a-I, bit 2: I/NAV E5b-I, bit 8: the clock is for E5a/E1,
+    /// bit 9: the clock is for E5b/E1). Other systems: not used.
     pub code: i32,
-    /// L2 P data flag.
+    /// L2 P data flag (GPS and QZSS).
     pub flag: i32,
-    /// Time of ephemeris.
+    /// Time of ephemeris (GPS time).
     pub toe: Time,
-    /// Time of clock.
+    /// Time of clock (GPS time).
     pub toc: Time,
-    /// Transmission time of the message.
+    /// Transmission time of the message (GPS time).
     pub ttr: Time,
     /// Semi-major axis (m).
     pub a: f64,
@@ -108,7 +264,8 @@ pub struct Ephemeris {
     pub cic: f64,
     /// Sine correction to the inclination (rad).
     pub cis: f64,
-    /// Time of ephemeris in the GPS week (s).
+    /// Time of ephemeris in the week of the system (s). For BeiDou this is the time of
+    /// week in BDT, as the message has it.
     pub toes: f64,
     /// Fit interval (h).
     pub fit: f64,
@@ -118,8 +275,8 @@ pub struct Ephemeris {
     pub f1: f64,
     /// Clock drift rate (s/s^2).
     pub f2: f64,
-    /// Group delay TGD (s). C: `tgd[0]`.
-    pub tgd: f64,
+    /// Group delay of the satellite. See [`GroupDelay`].
+    pub group_delay: GroupDelay,
 }
 
 /// Satellite position and clock from one ephemeris record at one time.
@@ -127,20 +284,32 @@ pub struct Ephemeris {
 pub struct SatPosition {
     /// Satellite position in ECEF (m).
     pub position: [f64; 3],
-    /// Satellite clock bias with the relativity correction, without TGD (s).
+    /// Satellite clock bias with the relativity correction, without the group delay (s).
     pub clock_bias: f64,
     /// Variance of the position and clock error (m^2).
     pub variance: f64,
 }
 
+/// The gravitational constant and the earth angular velocity that C `eph2pos` uses for
+/// the system of the record (`src/ephemeris.c:238-242`), or `None` for a system that
+/// has no Kepler record.
+fn kepler_constants(system: System) -> Option<(f64, f64)> {
+    match system {
+        System::Galileo => Some((MU_GAL, OMGE_GAL)),
+        System::BeiDou => Some((MU_CMP, OMGE_CMP)),
+        // C: the default branch gives the GPS values to GPS, QZSS and NavIC.
+        System::Gps | System::Qzss | System::Navic => Some((MU_GPS, OMGE)),
+        _ => None,
+    }
+}
+
 impl Ephemeris {
     /// Satellite clock bias (s) at `time`, without the relativity correction and
-    /// without TGD. `time` is the time by the satellite clock (GPS time).
+    /// without the group delay. `time` is the time by the satellite clock (GPS time).
     ///
     /// C: `eph2clk`, `src/ephemeris.c:191`. The order of the operations is the one of
-    /// C. The function uses the GPS formula for a record of any system, as C
-    /// `eph2clk` does (it has no test of the system, `src/ephemeris.c:191-207`);
-    /// slice S3 adds the other systems to [`Navigation`], which selects GPS only.
+    /// C. The function uses the same formula for a record of any system, as C
+    /// `eph2clk` does (it has no test of the system, `src/ephemeris.c:191-207`).
     /// A value that is not finite in `time` or in the clock terms gives a result
     /// that is not finite; the function does not panic.
     pub fn clock_bias(&self, time: Time) -> f64 {
@@ -155,25 +324,28 @@ impl Ephemeris {
     /// Satellite position, clock bias and variance at `time` (GPS time).
     ///
     /// C: `eph2pos`, `src/ephemeris.c:222`. The order of the floating-point
-    /// operations is the one of C, with the GPS constants (`MU_GPS`, `OMGE`).
-    /// The clock bias includes the relativity correction and no TGD. The variance
-    /// is [`ura_variance`] of `sva`.
+    /// operations is the one of C. The constants depend on the system: Galileo
+    /// (`MU_GAL`, `OMGE_GAL`), BeiDou (`MU_CMP`, `OMGE_CMP`), and GPS, QZSS and NavIC
+    /// (`MU_GPS`, `OMGE`, the default branch of C). A BeiDou GEO satellite (PRN 5 or
+    /// less, or 59 or more) uses its own rotation (`src/ephemeris.c:264-275`).
+    /// The clock bias includes the relativity correction and no group delay. The
+    /// variance is [`sisa_variance`] of `sva` for Galileo and [`ura_variance`] of
+    /// `sva` for the other systems.
     ///
     /// Gives `None` when `a <= 0` (C writes zeros to the outputs, `src/ephemeris.c:232`)
-    /// and for a record of a satellite that is not GPS (C uses other constants or
-    /// other equations there): slice S3 adds the other systems here. When `a` is NaN,
-    /// C goes on and so does this function: the result then holds NaN. When the Kepler
-    /// iteration does not converge in `MAX_ITER_KEPLER` (30) steps, the function goes
-    /// on with the last value, as C does (`src/ephemeris.c:245-250`). A NaN or
+    /// and for a record of GLONASS or SBAS (these have no Kepler orbit). When `a` is
+    /// NaN, C goes on and so does this function: the result then holds NaN. When the
+    /// Kepler iteration does not converge in `MAX_ITER_KEPLER` (30) steps, the function
+    /// goes on with the last value, as C does (`src/ephemeris.c:245-250`). A NaN or
     /// infinite input gives a result with NaN or infinite values; the function never
     /// panics and always ends.
     pub fn position(&self, time: Time) -> Option<SatPosition> {
-        if self.satellite.system() != System::Gps || self.a <= 0.0 {
+        let system = self.satellite.system();
+        let (mu, omge) = kepler_constants(system)?;
+        if self.a <= 0.0 {
             return None;
         }
         let tk = time - self.toe;
-        let mu = MU_GPS;
-        let omge = OMGE;
         let m = self.m0 + (math::sqrt(mu / (self.a * self.a * self.a)) + self.deln) * tk;
 
         let mut ea = m;
@@ -200,24 +372,49 @@ impl Ephemeris {
         let y = r * math::sin(u);
         let cosi = math::cos(i);
 
-        let o = self.omg0 + (self.omgd - omge) * tk - omge * self.toes;
-        let sin_o = math::sin(o);
-        let cos_o = math::cos(o);
-        let position = [
-            x * cos_o - y * cosi * sin_o,
-            x * sin_o + y * cosi * cos_o,
-            y * math::sin(i),
-        ];
+        let prn = self.satellite.prn();
+        let position = if system == System::BeiDou
+            && (prn <= BEIDOU_GEO_LAST_LOW_PRN || prn >= BEIDOU_GEO_FIRST_HIGH_PRN)
+        {
+            // BeiDou GEO satellite: the orbit is in a frame that is turned by -5 degrees
+            let o = self.omg0 + self.omgd * tk - omge * self.toes;
+            let sin_o = math::sin(o);
+            let cos_o = math::cos(o);
+            let xg = x * cos_o - y * cosi * sin_o;
+            let yg = x * sin_o + y * cosi * cos_o;
+            let zg = y * math::sin(i);
+            let sino = math::sin(omge * tk);
+            let coso = math::cos(omge * tk);
+            [
+                xg * coso + yg * sino * COS_5 + zg * sino * SIN_5,
+                -xg * sino + yg * coso * COS_5 + zg * coso * SIN_5,
+                -yg * SIN_5 + zg * COS_5,
+            ]
+        } else {
+            let o = self.omg0 + (self.omgd - omge) * tk - omge * self.toes;
+            let sin_o = math::sin(o);
+            let cos_o = math::cos(o);
+            [
+                x * cos_o - y * cosi * sin_o,
+                x * sin_o + y * cosi * cos_o,
+                y * math::sin(i),
+            ]
+        };
 
         let tk = time - self.toc;
         let mut clock_bias = self.f0 + self.f1 * tk + self.f2 * tk * tk;
         // relativity correction
         clock_bias -= 2.0 * math::sqrt(mu * self.a) * self.e * sin_e / (CLIGHT * CLIGHT);
 
+        let variance = if system == System::Galileo {
+            sisa_variance(self.sva)
+        } else {
+            ura_variance(self.sva)
+        };
         Some(SatPosition {
             position,
             clock_bias,
-            variance: ura_variance(self.sva),
+            variance,
         })
     }
 }
@@ -236,10 +433,11 @@ pub fn ura_index(ura: f64) -> u8 {
         .unwrap_or(URA_UNKNOWN)
 }
 
-/// Variance (m^2) of the GPS URA index `sva`: the square of the table value for 0 to
-/// 14 and the square of 6144 for a larger index.
+/// Variance (m^2) of the URA index `sva` of GPS, QZSS, BeiDou and NavIC: the square of
+/// the table value for 0 to 14 and the square of 6144 for a larger index.
 ///
-/// C: `var_uraeph`, `src/ephemeris.c:114`, for a GPS satellite.
+/// C: `var_uraeph`, `src/ephemeris.c:114`, for every system but Galileo
+/// (`src/ephemeris.c:127-128`).
 pub fn ura_variance(sva: u8) -> f64 {
     let value = URA_VALUES
         .get(usize::from(sva))
@@ -248,9 +446,68 @@ pub fn ura_variance(sva: u8) -> f64 {
     value * value
 }
 
+/// Rounds half away from zero, as the C function `round` does. The difference
+/// `a - floor(a)` is exact for the values of this module.
+fn round_half_away(x: f64) -> f64 {
+    let a = x.abs();
+    let whole = math::floor(a);
+    let rounded = if a - whole >= ROUND_HALF {
+        whole + 1.0
+    } else {
+        whole
+    };
+    if x < 0.0 { -rounded } else { rounded }
+}
+
+/// Converts a Galileo SISA value (m) to the SISA index: 255 (unknown or no accurate
+/// prediction) for a value below 0 or above 6.0 and for NaN, else the index of the range
+/// that holds the value, rounded to the nearest index.
+///
+/// C: `sisa_index`, `src/rinex.c:226-241`. A NaN gives 255 here; C casts the rounded NaN
+/// to `int`, which is not defined.
+pub fn sisa_index(sisa: f64) -> u8 {
+    // The range test is false for NaN, so NaN gives the unknown index.
+    if !(0.0..=SISA_MAX_VALUE).contains(&sisa) {
+        return SISA_UNKNOWN;
+    }
+    let index = if sisa <= SISA_LIMIT_1 {
+        round_half_away(sisa / SISA_STEP_1)
+    } else if sisa <= SISA_LIMIT_2 {
+        round_half_away((sisa - SISA_START_2) / SISA_STEP_2) + f64::from(SISA_LAST_INDEX_1 + 1)
+    } else if sisa <= SISA_LIMIT_3 {
+        round_half_away((sisa - SISA_START_3) / SISA_STEP_3) + f64::from(SISA_LAST_INDEX_2 + 1)
+    } else {
+        round_half_away((sisa - SISA_START_4) / SISA_STEP_4) + f64::from(SISA_LAST_INDEX_3 + 1)
+    };
+    // The index is at most 125 (6.0 gives 125), so the conversion keeps the value.
+    index as u8
+}
+
+/// Variance (m^2) of the Galileo SISA index: the square of the SISA value of the index
+/// for 0 to 125 and the square of 500 m (no accurate prediction) for a larger index.
+///
+/// C: `var_uraeph`, `src/ephemeris.c:114`, for a Galileo satellite.
+pub fn sisa_variance(index: u8) -> f64 {
+    let step = |first: u8, start: f64, size: f64| start + f64::from(index - first) * size;
+    let value = if index <= SISA_LAST_INDEX_1 {
+        f64::from(index) * SISA_STEP_1
+    } else if index <= SISA_LAST_INDEX_2 {
+        step(SISA_LAST_INDEX_1 + 1, SISA_START_2, SISA_STEP_2)
+    } else if index <= SISA_LAST_INDEX_3 {
+        step(SISA_LAST_INDEX_2 + 1, SISA_START_3, SISA_STEP_3)
+    } else if index <= SISA_LAST_INDEX_4 {
+        step(SISA_LAST_INDEX_3 + 1, SISA_START_4, SISA_STEP_4)
+    } else {
+        STD_GAL_NAPA
+    };
+    value * value
+}
+
 /// Navigation data: the broadcast ephemeris records and the ionosphere parameters.
 ///
-/// [`Navigation::new`] sorts the records and removes duplicates as C `uniqeph` does.
+/// [`Navigation::new`] sorts the records and removes duplicates (see there for the
+/// known difference D11 from C `uniqeph`); [`Navigation::insert`] and
+/// [`Navigation::merge`] add records with the same rules.
 /// [`Navigation::select`] chooses the record for a satellite and a time as C
 /// `seleph` does, and [`Navigation::satellite_state`] gives the satellite position
 /// and clock at the signal transmission time as C `satposs` does.
@@ -261,7 +518,7 @@ pub fn ura_variance(sva: u8) -> f64 {
 /// values are the line `4 satposs: 3,...` of `testdata/reference/spp_gps_0759_trace.txt`.
 ///
 /// ```
-/// use rtklib2_core::ephemeris::{Ephemeris, Navigation};
+/// use rtklib2_core::ephemeris::{Ephemeris, GroupDelay, Navigation};
 /// use rtklib2_core::sat::{Satellite, System};
 /// use rtklib2_core::time::Time;
 ///
@@ -299,7 +556,7 @@ pub fn ura_variance(sva: u8) -> f64 {
 ///     f0: 9.673088788990E-05,
 ///     f1: 3.069544618480E-12,
 ///     f2: 0.0,
-///     tgd: -4.190951585770E-09,
+///     group_delay: GroupDelay::Tgd(-4.190951585770E-09),
 /// };
 /// let nav = Navigation::new(vec![eph], None);
 ///
@@ -330,67 +587,144 @@ pub struct SatState {
     pub transmit_time: Time,
     /// Satellite position in ECEF at the transmission time (m).
     pub position: [f64; 3],
-    /// Satellite clock bias with the relativity correction, without TGD (s).
+    /// Satellite velocity in ECEF (m/s). It is the difference of the positions at the
+    /// transmission time and 1 ms later, divided by 1 ms, as in C `ephpos`
+    /// (`src/ephemeris.c:587-588`).
+    pub velocity: [f64; 3],
+    /// Satellite clock bias with the relativity correction, without the group delay (s).
     pub clock_bias: f64,
+    /// Satellite clock drift (s/s). It is the difference of the clock biases at the
+    /// transmission time and 1 ms later, divided by 1 ms, as in C `ephpos`
+    /// (`src/ephemeris.c:589`).
+    pub clock_drift: f64,
     /// Variance of the position and clock error (m^2).
     pub variance: f64,
     /// Satellite health of the selected record; 0 is healthy.
     pub health: u32,
-    /// TGD (s) of the selected record.
+    /// Group delay of the first record of the satellite in the order of the store
+    /// (the earliest `ttr`), as C `gettgd` takes it (`src/pntpos.c:78-94`). It is not
+    /// the group delay of the record that [`Navigation::select`] chose for the time.
     ///
-    /// Known difference K1 from C: `pntpos` takes the TGD of the first record of the
-    /// satellite in the whole list (`gettgd`, `src/pntpos.c:78-94`), not of the
-    /// record that was selected for the time. This field is the TGD of the selected
-    /// record, as the record holds it.
-    pub tgd: f64,
+    /// For a store that grows during a live session (see [`Navigation::insert`]) it is
+    /// the earliest record that the store holds at the time of the call.
+    pub group_delay: GroupDelay,
 }
 
-/// Order of two records as C `cmpeph` (`src/rtkcmn.c:2958`) for GPS: whole seconds of
-/// `ttr`, then of `toe`, then the satellite. The Galileo rule of C (the `code` bits)
-/// is not ported.
+/// Order of two records as C `cmpeph` (`src/rtkcmn.c:2958`): whole seconds of `ttr`,
+/// then of `toe`, then the satellite, then for Galileo the set of the data source.
 fn compare_ephemeris(a: &Ephemeris, b: &Ephemeris) -> Ordering {
     a.ttr
         .secs()
         .cmp(&b.ttr.secs())
         .then_with(|| a.toe.secs().cmp(&b.toe.secs()))
         .then_with(|| a.satellite.cmp(&b.satellite))
+        .then_with(|| galileo_set(a).cmp(&galileo_set(b)))
+}
+
+/// The set of a Galileo record: 1 for F/NAV (bit 1 or bit 8 of `code`), else 0. Every
+/// record of another system gives 0. C: `src/rtkcmn.c:2965` and `2989-2990`.
+fn galileo_set(eph: &Ephemeris) -> u8 {
+    u8::from(eph.satellite.system() == System::Galileo && eph.code & GALILEO_FNAV_BITS != 0)
+}
+
+/// The key that makes two records duplicates (known difference D11): the satellite, the
+/// whole seconds of `toe`, `iode` and the Galileo set.
+fn duplicate_key(eph: &Ephemeris) -> (Satellite, i64, i32, u8) {
+    (eph.satellite, eph.toe.secs(), eph.iode, galileo_set(eph))
 }
 
 impl Navigation {
     /// Makes the container from the records and the ionosphere parameters.
     ///
-    /// C: `uniqeph`, `src/rtkcmn.c:2972`. The records are sorted (stable sort) by the
-    /// whole seconds of `ttr`, then of `toe`, then by satellite. Then a record is
-    /// removed when its satellite, whole seconds of `toe` and `iode` equal those of
-    /// the record that was kept before it. Another `iode` keeps the record.
+    /// C: `cmpeph` and `uniqeph`, `src/rtkcmn.c:2958-3006`. The records are sorted
+    /// (stable sort) by the whole seconds of `ttr`, then of `toe`, then by satellite,
+    /// then, for Galileo, by the set (a `code` with bit 1 or bit 8 set is the F/NAV set 1,
+    /// else the I/NAV set 0). A record is a duplicate of another when both have the
+    /// same satellite, the same whole seconds of `toe`, the same `iode` and, for
+    /// Galileo, the same set. Of two duplicates the one that sorts first stays: the one
+    /// with the earlier `ttr`.
     ///
     /// An empty list is allowed.
+    ///
+    /// Known difference D11 from C. C `uniqeph` sorts all records of all satellites in
+    /// one list and compares each record only with the last record that it kept
+    /// (`src/rtkcmn.c:2980-2993`). Two duplicates with any record between them in the
+    /// sorted list that C kept (a record of another satellite, or of the same satellite
+    /// with another `toe`, `iode` or set) both stay in C. This code removes the later
+    /// one. So the list does not depend on the order in which records are added with
+    /// [`Navigation::insert`] and [`Navigation::merge`], with the exception named
+    /// below. On the STR1 navigation file
+    /// C keeps 3010 records and this code keeps 3002; the 8 more removed records are
+    /// the later twins of Galileo I/NAV pairs, they have the same clock, orbit, SISA and
+    /// health as the record that stays, and they do not change the satellite state.
     ///
     /// Known difference K9 from C. C `cmpeph` casts the difference of the seconds to
     /// `int` (`src/rtkcmn.c:2961-2962`), which wraps for a difference of
     /// 2^31 s or more (about 68 years); this code compares the seconds exactly. C `uniqeph`
     /// sorts with `qsort` (`src/rtkcmn.c:2978`), which is not stable; this sort is,
-    /// so records with equal `ttr`, `toe` and satellite keep the order of the input.
+    /// so records with equal sort keys keep the order of the input. The Galileo set is
+    /// part of the key (`src/rtkcmn.c:2964-2968`).
     ///
-    /// The Galileo rule of C (the `code` bits as an extra key in `cmpeph`,
-    /// `src/rtkcmn.c:2964-2968`, and in `uniqeph`, `src/rtkcmn.c:2988-2992`) is not
-    /// ported: slice S3 adds the other systems here.
+    /// Dependence on the order of the input: only records with equal sort keys. They keep
+    /// the order in which they were given, and when two of them are duplicates the one
+    /// given first stays. [`Navigation::insert`] and [`Navigation::merge`] follow the
+    /// same order (the records of `self` come first).
     pub fn new(mut ephemerides: Vec<Ephemeris>, klobuchar: Option<Klobuchar>) -> Navigation {
         ephemerides.sort_by(compare_ephemeris);
-        let mut kept: Vec<Ephemeris> = Vec::with_capacity(ephemerides.len());
-        for eph in ephemerides {
-            let duplicate = kept.last().is_some_and(|last| {
-                eph.satellite == last.satellite
-                    && eph.toe.secs() == last.toe.secs()
-                    && eph.iode == last.iode
-            });
-            if !duplicate {
-                kept.push(eph);
-            }
-        }
+        let mut seen = BTreeSet::new();
+        ephemerides.retain(|eph| seen.insert(duplicate_key(eph)));
         Navigation {
-            ephemerides: kept,
+            ephemerides,
             klobuchar,
+        }
+    }
+
+    /// Adds one record. It goes to its place in the order of [`Navigation::new`] (after
+    /// the records with an equal sort key). When the store holds a duplicate of it (the
+    /// rule of [`Navigation::new`], known difference D11), the record that sorts
+    /// first stays and the other one is dropped; for two duplicates with equal sort keys
+    /// the one that was added first stays.
+    ///
+    /// The list of a chain of `insert` calls is the list that [`Navigation::new`]
+    /// makes from the same records in the same order; see there for the dependence on
+    /// the order. The function is meant for a live decoder
+    /// that adds a record when a message is complete. It needs time linear in the number
+    /// of records.
+    pub fn insert(&mut self, ephemeris: Ephemeris) {
+        let key = duplicate_key(&ephemeris);
+        if let Some(index) = self
+            .ephemerides
+            .iter()
+            .position(|held| duplicate_key(held) == key)
+        {
+            if compare_ephemeris(&self.ephemerides[index], &ephemeris) != Ordering::Greater {
+                return;
+            }
+            self.ephemerides.remove(index);
+        }
+        let place = self
+            .ephemerides
+            .partition_point(|held| compare_ephemeris(held, &ephemeris) != Ordering::Greater);
+        self.ephemerides.insert(place, ephemeris);
+    }
+
+    /// Adds all records of `other` with the rules of [`Navigation::new`]: the result is
+    /// the list that `new` makes from the records of `self` followed by those of `other`.
+    /// The Klobuchar parameters of `other` replace those of `self` when `other` has
+    /// some; otherwise `self` keeps its own.
+    ///
+    /// C reads the navigation files one after the other (`readobsnav`,
+    /// `src/postpos.c:749-770`, calls `readrnxt`, `src/rinex.c:1782-1809`) and each
+    /// header with ionosphere parameters overwrites `ion_gps` (`decode_navh`,
+    /// `src/rinex.c:530-553`), so the last file that has them wins. C writes the four
+    /// alpha values and the four beta values apart; this container holds one set of
+    /// both, so a set of `other` replaces the whole set of `self`.
+    pub fn merge(&mut self, other: Navigation) {
+        let mut all = core::mem::take(&mut self.ephemerides);
+        all.extend(other.ephemerides);
+        self.ephemerides = Navigation::new(all, None).ephemerides;
+        if other.klobuchar.is_some() {
+            self.klobuchar = other.klobuchar;
         }
     }
 
@@ -407,19 +741,34 @@ impl Navigation {
     /// Selects the ephemeris of `satellite` for `time`.
     ///
     /// C: `seleph` with `iode=-1`, `src/ephemeris.c:432`. A record is a candidate
-    /// when `|toe - time|` is at most 7201 s (`MAXDTOE + 1.0`). The candidate with the
-    /// smallest difference wins; on a tie the later record of the sorted list wins.
-    /// Gives `None` when there is no candidate, when `time` is NaN, and for a system
-    /// other than GPS.
+    /// when `|toe - time|` is at most the limit of the system: GPS 7201 s, QZSS 7201 s,
+    /// BeiDou 21601 s and NavIC 7201 s (the limit of the system plus 1 s), and Galileo 14400 s
+    /// (`MAXDTOE_GAL`, no `+1.0`). A Galileo record is only a candidate when its `toe`
+    /// is before `time` (C skips a record with `timediff(nav->eph[i].toe,time)>=0.0`,
+    /// `src/ephemeris.c:458`).
+    /// The candidate with the smallest difference wins; on a tie the later record of the
+    /// sorted list wins. C `seleph` can choose between Galileo I/NAV and F/NAV records
+    /// (`getseleph`); `rnx2rtkp` never sets this choice, and here it is fixed to "any
+    /// record" (`0`). Gives `None` when there is no candidate, when `time` is NaN, and
+    /// for GLONASS and SBAS.
     pub fn select(&self, satellite: Satellite, time: Time) -> Option<&Ephemeris> {
-        if satellite.system() != System::Gps {
-            return None;
-        }
-        let tmax = MAXDTOE + 1.0;
+        let system = satellite.system();
+        let tmax = match system {
+            System::Gps => MAXDTOE + MAXDTOE_MARGIN,
+            System::Galileo => MAXDTOE_GAL,
+            System::Qzss => MAXDTOE_QZS + MAXDTOE_MARGIN,
+            System::BeiDou => MAXDTOE_CMP + MAXDTOE_MARGIN,
+            System::Navic => MAXDTOE_IRN + MAXDTOE_MARGIN,
+            _ => return None,
+        };
+        // C: `tmin=tmax+1.0`, `src/ephemeris.c:449`
         let mut tmin = tmax + 1.0;
         let mut selected = None;
         for eph in &self.ephemerides {
             if eph.satellite != satellite {
+                continue;
+            }
+            if system == System::Galileo && eph.toe - time >= 0.0 {
                 continue;
             }
             let t = (eph.toe - time).abs();
@@ -437,15 +786,20 @@ impl Navigation {
     /// Satellite state at the signal transmission time for one observation.
     ///
     /// C: `satposs`, `src/ephemeris.c:781`, for one satellite and broadcast
-    /// ephemeris. `time` is the observation time; it is also the time `teph` that
-    /// selects the record. `pseudorange` is a pseudorange (m). The steps are
+    /// ephemeris, with `ephpos` (`src/ephemeris.c:548`). `time` is the observation time;
+    /// it is also the time `teph` that selects the record. `pseudorange` is a
+    /// pseudorange (m). The steps are
     /// those of C: the transmission time `t = time - pseudorange / CLIGHT`; the clock
     /// bias `dt` of [`Ephemeris::clock_bias`] at `t`; `t = t - dt`; then
-    /// [`Ephemeris::position`] at `t`. One selection serves both steps; C selects
-    /// twice with the same arguments and gets the same record.
+    /// [`Ephemeris::position`] at `t` and 1 ms later, which give the velocity and the
+    /// clock drift. One selection serves all steps; C selects
+    /// several times with the same arguments and gets the same record.
+    ///
+    /// The group delay is the one of the first record of the satellite in the order of
+    /// the store, as C `gettgd` takes it; see [`SatState::group_delay`].
     ///
     /// Gives `None` when [`Navigation::select`] finds no record, when the record has
-    /// `a <= 0` and for a system other than GPS. A pseudorange that is NaN or infinite
+    /// `a <= 0` and for GLONASS and SBAS. A pseudorange that is NaN or infinite
     /// gives a state with NaN values; the function does not panic.
     ///
     /// C `satposs` takes the first non-zero pseudorange of the satellite and gives no
@@ -473,19 +827,41 @@ impl Navigation {
         let dt = eph.clock_bias(t);
         let transmit_time = t + (-dt);
         let state = eph.position(transmit_time)?;
+        let later = eph.position(transmit_time + VELOCITY_STEP)?;
+        let mut velocity = [0.0; 3];
+        for ((v, now), next) in velocity
+            .iter_mut()
+            .zip(&state.position)
+            .zip(&later.position)
+        {
+            *v = (next - now) / VELOCITY_STEP;
+        }
+        let first = self
+            .ephemerides
+            .iter()
+            .find(|held| held.satellite == satellite)
+            .unwrap_or(eph);
         Some(SatState {
             transmit_time,
             position: state.position,
+            velocity,
             clock_bias: state.clock_bias,
+            clock_drift: (later.clock_bias - state.clock_bias) / VELOCITY_STEP,
             variance: state.variance,
             health: eph.svh,
-            tgd: eph.tgd,
+            group_delay: first.group_delay,
         })
     }
 }
 
 #[cfg(test)]
+mod str1_data;
+
+#[cfg(test)]
 mod tests {
+    use super::str1_data::{
+        CASES as STR1_CASES, L77, L101, L117, L829, L877, L19493, Record, TraceCase as Str1Case,
+    };
     use super::*;
 
     fn gps(prn: u8) -> Satellite {
@@ -504,44 +880,107 @@ mod tests {
 
     impl RinexRecord {
         fn to_ephemeris(&self) -> Ephemeris {
-            let d = &self.data;
             let toc = Time::from_calendar(self.toc).unwrap();
-            let week = d[21] as i32;
-            Ephemeris {
-                satellite: gps(self.prn),
-                iode: d[3] as i32,
-                iodc: d[26] as i32,
-                sva: ura_index(d[23]),
-                svh: d[24] as u32,
-                week,
-                code: d[20] as i32,
-                flag: d[22] as i32,
-                toe: Time::from_gps_week(week, d[11]).unwrap().adjust_week(toc),
-                toc,
-                ttr: Time::from_gps_week(week, d[27]).unwrap().adjust_week(toc),
-                a: d[10] * d[10],
-                e: d[8],
-                i0: d[15],
-                omg0: d[13],
-                omg: d[17],
-                m0: d[6],
-                deln: d[5],
-                omgd: d[18],
-                idot: d[19],
-                crc: d[16],
-                crs: d[4],
-                cuc: d[7],
-                cus: d[9],
-                cic: d[12],
-                cis: d[14],
-                toes: d[11],
-                fit: d[28],
-                f0: d[0],
-                f1: d[1],
-                f2: d[2],
-                tgd: d[25],
-            }
+            ephemeris_of(gps(self.prn), toc, &self.data)
         }
+    }
+
+    /// Makes an `Ephemeris` from the values of a navigation record in the order of the
+    /// file (at least `data[0]` to `data[28]`; `decode` passes 31 values), as C
+    /// `decode_eph` does for the system of the satellite (`src/rinex.c:1197-1305`).
+    /// `toc` is the time of clock of the file. The BeiDou times are BDT in the file and
+    /// GPS time in the record: C uses `bdt2gpst(bdt2time(eph->week,data[11]))` for `toe`
+    /// and the same with `data[27]` for `ttr` (`src/rinex.c:1277-1278`). `toe` and `ttr`
+    /// are then moved to the week of `toc` of the file (`src/rinex.c:1279-1280`). RR-53
+    /// owns the real reader.
+    fn ephemeris_of(satellite: Satellite, toc: Time, d: &[f64]) -> Ephemeris {
+        let week = d[21] as i32;
+        let gps_week_time = |tow: f64| Time::from_gps_week(week, tow).unwrap().adjust_week(toc);
+        let mut eph = Ephemeris {
+            satellite,
+            iode: d[3] as i32,
+            iodc: 0,
+            sva: 0,
+            svh: d[24] as u32,
+            week,
+            code: 0,
+            flag: 0,
+            toe: toc,
+            toc,
+            ttr: toc,
+            a: d[10] * d[10],
+            e: d[8],
+            i0: d[15],
+            omg0: d[13],
+            omg: d[17],
+            m0: d[6],
+            deln: d[5],
+            omgd: d[18],
+            idot: d[19],
+            crc: d[16],
+            crs: d[4],
+            cuc: d[7],
+            cus: d[9],
+            cic: d[12],
+            cis: d[14],
+            toes: d[11],
+            fit: 0.0,
+            f0: d[0],
+            f1: d[1],
+            f2: d[2],
+            group_delay: GroupDelay::Tgd(d[25]),
+        };
+        match satellite.system() {
+            System::Gps | System::Qzss => {
+                eph.iodc = d[26] as i32;
+                eph.toe = gps_week_time(d[11]);
+                eph.ttr = gps_week_time(d[27]);
+                eph.code = d[20] as i32;
+                eph.sva = ura_index(d[23]);
+                eph.flag = d[22] as i32;
+                eph.fit = if satellite.system() == System::Gps {
+                    d[28]
+                } else if d[28] == 0.0 {
+                    2.0
+                } else {
+                    4.0
+                };
+            }
+            System::Galileo => {
+                eph.toe = gps_week_time(d[11]);
+                eph.ttr = gps_week_time(d[27]);
+                eph.code = d[20] as i32;
+                eph.sva = sisa_index(d[23]);
+                eph.group_delay = GroupDelay::Galileo {
+                    e1_e5a: d[25],
+                    e1_e5b: d[26],
+                };
+            }
+            System::BeiDou => {
+                let bdt = |tow: f64| {
+                    Time::from_bdt_week(week, tow)
+                        .unwrap()
+                        .bdt_to_gps()
+                        .adjust_week(toc)
+                };
+                eph.toc = toc.bdt_to_gps();
+                eph.iodc = d[28] as i32;
+                eph.toe = bdt(d[11]);
+                eph.ttr = bdt(d[27]);
+                eph.sva = ura_index(d[23]);
+                eph.group_delay = GroupDelay::BeiDou {
+                    tgd1: d[25],
+                    tgd2: d[26],
+                };
+            }
+            System::Navic => {
+                eph.toe = gps_week_time(d[11]);
+                eph.ttr = gps_week_time(d[27]);
+                eph.sva = ura_index(d[23]);
+            }
+            _ => panic!("no record of this system"),
+        }
+        eph
     }
 
     /// A `4 satposs` line of `testdata/reference/spp_gps_0759_trace.txt` and the
@@ -1120,7 +1559,7 @@ mod tests {
                 0.0005 + 1e-9,
             );
             assert_eq!(state.health, 0);
-            assert_eq!(state.tgd, eph.tgd);
+            assert_eq!(state.group_delay, eph.group_delay);
         }
         println!("largest differences dt, time, x, y, z, dts, var: {worst:?}");
     }
@@ -1163,7 +1602,7 @@ mod tests {
             f0: 0.0,
             f1: 0.0,
             f2: 0.0,
-            tgd: 0.0,
+            group_delay: GroupDelay::Tgd(0.0),
         }
     }
 
@@ -1234,10 +1673,13 @@ mod tests {
         assert_eq!(ids(&nav), vec![2, 1]);
     }
 
-    /// Source: `uniqeph`, `src/rtkcmn.c:2980-2987`: a record is removed when it equals
-    /// satellite, `toe.time` and `iode` of the record kept before it (`eph[j]`).
+    /// Known difference D11, source `uniqeph`, `src/rtkcmn.c:2980-2987`: C removes a
+    /// record when it equals satellite, `toe.time` and `iode` of the record that it kept
+    /// before it. This code removes a record when any held record has the same key,
+    /// so the third and fourth record below (the same key as the first) both go; C
+    /// keeps the third one, because the kept record before it is the second one.
     #[test]
-    fn new_removes_duplicates_of_the_kept_record() {
+    fn new_removes_the_later_record_of_a_key() {
         let toe = week_time(1000.0);
         let other_toe = plain(5, 5, week_time(2000.0), week_time(50.0));
         let mut same_second = plain(5, 6, week_time(2000.5), week_time(60.0));
@@ -1246,8 +1688,8 @@ mod tests {
             vec![
                 plain(5, 5, toe, week_time(10.0)), // kept
                 plain(5, 6, toe, week_time(20.0)), // other iode: kept
-                plain(5, 5, toe, week_time(30.0)), // the kept record before is iode 6: kept
-                plain(5, 5, toe, week_time(40.0)), // equal to the kept record: removed
+                plain(5, 5, toe, week_time(30.0)), // key of the first: removed (C keeps it)
+                plain(5, 5, toe, week_time(40.0)), // key of the first: removed
                 other_toe,                         // other toe: kept
                 same_second,                       // same toe second and iode: removed
             ],
@@ -1255,7 +1697,7 @@ mod tests {
         );
         let ttrs: Vec<i64> = nav.ephemerides().iter().map(|e| e.ttr.secs()).collect();
         let base = week_time(0.0).secs();
-        assert_eq!(ttrs, vec![base + 10, base + 20, base + 30, base + 50]);
+        assert_eq!(ttrs, vec![base + 10, base + 20, base + 50]);
     }
 
     /// Source: `seleph`, `src/ephemeris.c:442` and `460`: candidates have
@@ -1375,17 +1817,21 @@ mod tests {
         assert_eq!(eph.position(t + 10.0).unwrap().clock_bias, 5.0);
     }
 
-    /// Source: decision 3 of RR-7: S2 supports GPS only.
+    /// GLONASS and SBAS have no Kepler orbit: the functions give `None` (`seleph` has
+    /// no case for them, `src/ephemeris.c:441-448`, and C keeps their records in other
+    /// lists).
     #[test]
-    fn other_systems_give_none() {
-        let galileo = Satellite::new(System::Galileo, 1).unwrap();
+    fn systems_without_a_kepler_orbit_give_none() {
         let time = week_time(100_000.0);
-        let mut eph = plain(5, 1, time, time);
-        eph.satellite = galileo;
-        let nav = Navigation::new(vec![eph.clone()], None);
-        assert!(nav.select(galileo, time).is_none());
-        assert!(nav.satellite_state(galileo, time, 2.0e7).is_none());
-        assert!(eph.position(time).is_none());
+        for (system, prn) in [(System::Glonass, 5), (System::Sbas, 120)] {
+            let satellite = Satellite::new(system, prn).unwrap();
+            let mut eph = plain(5, 1, time, time);
+            eph.satellite = satellite;
+            let nav = Navigation::new(vec![eph.clone()], None);
+            assert!(nav.select(satellite, time).is_none(), "{satellite}");
+            assert!(nav.satellite_state(satellite, time, 2.0e7).is_none());
+            assert!(eph.position(time).is_none());
+        }
     }
 
     /// Source: `eph2pos`, `src/ephemeris.c:232`: `A<=0.0` stops the function.
@@ -1452,5 +1898,674 @@ mod tests {
         assert!(e.position(time + 1.0e7).is_some());
         // A time far from `toe`.
         assert!(eph.position(time + 1.0e15).is_some());
+    }
+
+    // ---- Tests for Galileo, BeiDou, QZSS and NavIC (task RR-50) ----
+
+    /// Satellite from its id text, for example `E13`.
+    fn sat_of(id: &str) -> Satellite {
+        id.parse().unwrap()
+    }
+
+    fn with_satellite(mut eph: Ephemeris, id: &str) -> Ephemeris {
+        eph.satellite = sat_of(id);
+        eph
+    }
+
+    /// A number of a RINEX 3 navigation line: the text between two columns, blank is 0.0
+    /// (C `str2num`, `src/rtkcmn.c`, gives 0.0 for a blank field).
+    fn field(line: &str, from: usize, to: usize) -> f64 {
+        let end = to.min(line.len());
+        if from >= end {
+            return 0.0;
+        }
+        let text = line[from..end].trim();
+        if text.is_empty() {
+            0.0
+        } else {
+            text.parse().unwrap()
+        }
+    }
+
+    /// Makes an `Ephemeris` from the 8 lines of a RINEX 3 record: it reads the satellite,
+    /// the time of clock and the values `data[0]` to `data[30]` in the order of the file
+    /// and calls [`ephemeris_of`].
+    fn decode(record: &Record) -> Ephemeris {
+        let first = record.lines[0];
+        let satellite = sat_of(&first[0..3]);
+        let toc_fields: Vec<f64> = first[4..23]
+            .split_whitespace()
+            .map(|x| x.parse().unwrap())
+            .collect();
+        let toc_calendar: [f64; 6] = toc_fields.try_into().unwrap();
+        let mut data: Vec<f64> = (0..3)
+            .map(|k| field(first, 23 + 19 * k, 42 + 19 * k))
+            .collect();
+        for line in &record.lines[1..] {
+            data.extend((0..4).map(|k| field(line, 4 + 19 * k, 23 + 19 * k)));
+        }
+        ephemeris_of(satellite, Time::from_calendar(toc_calendar).unwrap(), &data)
+    }
+
+    fn navigation_of(records: &[&Record]) -> Navigation {
+        Navigation::new(records.iter().map(|r| decode(r)).collect(), None)
+    }
+
+    /// Bounds of the trace tests of the new systems (the start values of the record
+    /// RR-50): one axis (m), the clock bias (ns), the variance (m^2).
+    const POSITION_BOUND: f64 = 1e-3;
+    const CLOCK_BOUND: f64 = 1e-3;
+    const VARIANCE_BOUND: f64 = 1e-3;
+
+    /// Differences of one case of the trace to the state of `nav`: the largest
+    /// position difference of one axis, and the differences of `dts` and `var`.
+    fn case_differences(case: &Str1Case, nav: &Navigation) -> (f64, f64, f64) {
+        let epoch = Time::from_calendar(case.epoch).unwrap();
+        let state = nav
+            .satellite_state(sat_of(case.satellite), epoch, case.pr)
+            .unwrap();
+        let position = state
+            .position
+            .iter()
+            .zip(&case.rs)
+            .map(|(got, want)| (got - want).abs())
+            .fold(0.0, f64::max);
+        (
+            position,
+            (state.clock_bias * 1e9 - case.dts).abs(),
+            (state.variance - case.var).abs(),
+        )
+    }
+
+    /// Outcome rule 1. Expected values: the lines `4 satposs` of
+    /// `testdata/reference/spp_multi_str1_trace.txt` named in `str1_data.rs`, made by
+    /// the C chain `satposs`, `ephclk`, `satpos`, `ephpos`, `seleph`, `eph2clk` and
+    /// `eph2pos`. The records are copied from the navigation file. Cases: Galileo
+    /// (E13, E23, E16, E14), BeiDou GEO (C01 twice), BeiDou non-GEO (C07 IGSO, C19
+    /// MEO) and QZSS (J02, J04, J09). Each case also holds the next nearest toe, so a
+    /// wrong choice of the record gives another result.
+    #[test]
+    fn satellite_state_matches_the_c_trace_for_the_new_systems() {
+        for case in &STR1_CASES {
+            let nav = navigation_of(case.records);
+            let epoch = Time::from_calendar(case.epoch).unwrap();
+            let sat = sat_of(case.satellite);
+            let eph = nav.select(sat, epoch).unwrap();
+            let dt = eph.clock_bias(epoch + (-case.pr / CLIGHT));
+            let state = nav.satellite_state(sat, epoch, case.pr).unwrap();
+            let (position, clock, variance) = case_differences(case, &nav);
+            println!(
+                "{} trace line {}: position {position:e} m, dts {clock:e} ns, var {variance:e}",
+                case.satellite, case.trace_line
+            );
+            let what = |name: &str| format!("{} line {} {name}", case.satellite, case.trace_line);
+            assert!(position <= POSITION_BOUND, "{}", what("rs"));
+            assert!(clock <= CLOCK_BOUND, "{}", what("dts"));
+            assert!(variance <= VARIANCE_BOUND, "{}", what("var"));
+            // the printed digits of `dt` and `time` are 9 decimals
+            assert!((dt - case.dt).abs() <= 5e-10 + 1e-15, "{}", what("dt"));
+            assert!(
+                (state.transmit_time.frac() - case.time).abs() <= 5e-10 + 1e-12,
+                "{}",
+                what("time")
+            );
+        }
+    }
+
+    /// Outcome rule 3. The satellites E13, E23 and E14 have an I/NAV record and an F/NAV
+    /// record at the toe that C chose (the trace shows the F/NAV clock: the later `ttr`
+    /// wins the tie of `seleph`, `src/ephemeris.c:462`). With both records the state is
+    /// the one of the trace; with the I/NAV records alone the clock differs by more than
+    /// the bound (the two records have another `af0`).
+    #[test]
+    fn galileo_inav_and_fnav_records_follow_the_c_choice() {
+        for id in ["E13", "E23", "E14"] {
+            let case = STR1_CASES.iter().find(|c| c.satellite == id).unwrap();
+            let both = navigation_of(case.records);
+            let (position, clock, variance) = case_differences(case, &both);
+            assert!(position <= POSITION_BOUND && clock <= CLOCK_BOUND, "{id}");
+            assert!(variance <= VARIANCE_BOUND, "{id}");
+            let inav: Vec<&Record> = case
+                .records
+                .iter()
+                .copied()
+                .filter(|r| decode(r).code & GALILEO_FNAV_BITS == 0)
+                .collect();
+            assert!(inav.len() < case.records.len(), "{id} has F/NAV records");
+            let (_, clock, _) = case_differences(case, &navigation_of(&inav));
+            println!("{id}: I/NAV alone gives a clock difference of {clock} ns");
+            assert!(clock > CLOCK_BOUND, "{id}: {clock}");
+        }
+    }
+
+    /// Outcome rule 5. C01 is a BeiDou GEO satellite (PRN 5 or less): the trace matches
+    /// the GEO branch (`src/ephemeris.c:264-275`). The same record under the satellite
+    /// C06 (a satellite that is not GEO) uses the other branch and is far from the trace
+    /// (more than 1 m). The record of the IGSO satellite C07 under C05 (GEO) is far from
+    /// its trace too, and under C06 it gives the same position (the PRN 6 limit).
+    #[test]
+    fn beidou_geo_branch_is_used_for_geo_satellites_only() {
+        let far = |got: &[f64; 3], want: &[f64; 3]| {
+            got.iter()
+                .zip(want)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f64>()
+                .sqrt()
+        };
+        let case_of = |id: &str| STR1_CASES.iter().find(|c| c.satellite == id).unwrap();
+        for (id, as_id, same) in [
+            ("C01", "C01", true),
+            ("C01", "C06", false),
+            ("C07", "C07", true),
+            ("C07", "C06", true),
+            ("C07", "C05", false),
+        ] {
+            let case = case_of(id);
+            let nav = navigation_of(case.records);
+            let epoch = Time::from_calendar(case.epoch).unwrap();
+            let state = nav.satellite_state(sat_of(id), epoch, case.pr).unwrap();
+            let eph = nav.select(sat_of(id), epoch).unwrap().clone();
+            let other = with_satellite(eph, as_id);
+            let position = other.position(state.transmit_time).unwrap().position;
+            let distance = far(&position, &case.rs);
+            println!("{id} record as {as_id}: {distance} m from the trace");
+            if same {
+                assert!(distance <= 1e-3, "{id} as {as_id}: {distance}");
+            } else {
+                assert!(distance > 1.0, "{id} as {as_id}: {distance}");
+            }
+        }
+    }
+
+    /// NavIC and QZSS use the GPS constants (the default branch of `eph2pos`,
+    /// `src/ephemeris.c:238-242`); Galileo and BeiDou use their own (`MU_GAL`, `MU_CMP`,
+    /// `OMGE_CMP`). The same record under the five satellites, 7200 s after `toe`:
+    /// GPS, QZSS and NavIC give the same position; Galileo and BeiDou differ by more
+    /// than 0.1 m from it.
+    #[test]
+    fn navic_and_qzss_use_the_gps_constants() {
+        let toe = week_time(100_000.0);
+        let now = toe + 7200.0;
+        let base = plain(5, 1, toe, toe);
+        let position = |id: &str| {
+            with_satellite(base.clone(), id)
+                .position(now)
+                .unwrap()
+                .position
+        };
+        let gps_position = position("G05");
+        assert_eq!(position("I05"), gps_position);
+        assert_eq!(position("J01"), gps_position);
+        for id in ["E05", "C06"] {
+            let other = position(id);
+            let distance = other
+                .iter()
+                .zip(&gps_position)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f64>()
+                .sqrt();
+            println!("{id} is {distance} m from the GPS position");
+            assert!(distance > 0.1, "{id}: {distance}");
+        }
+    }
+
+    /// Source: `var_uraeph`, `src/ephemeris.c:120-129`: the variance of Galileo uses the
+    /// SISA table and the other systems the URA table. The index 49 is 0.49 m for
+    /// Galileo and 6144 m (above the URA table) for the other systems.
+    #[test]
+    fn variance_table_depends_on_the_system() {
+        let toe = week_time(100_000.0);
+        let mut galileo = with_satellite(plain(5, 1, toe, toe), "E05");
+        galileo.sva = 49;
+        let mut navic = with_satellite(galileo.clone(), "I05");
+        navic.sva = 49;
+        assert!((galileo.position(toe).unwrap().variance - 0.49 * 0.49).abs() < 1e-12);
+        assert_eq!(navic.position(toe).unwrap().variance, 6144.0 * 6144.0);
+        for id in ["C06", "J01", "G05"] {
+            let mut eph = with_satellite(galileo.clone(), id);
+            eph.sva = 2;
+            assert_eq!(eph.position(toe).unwrap().variance, 4.85 * 4.85, "{id}");
+        }
+    }
+
+    /// Outcome rule 7. Source: the printed lines of `sisa_index`, `src/rinex.c:226-241`.
+    /// Every edge of the four ranges: the value of the edge and the next value.
+    #[test]
+    fn sisa_index_follows_the_c_ranges() {
+        let cases = [
+            (0.0, 0),
+            (0.01, 1),
+            (0.49, 49),
+            (0.50, 50),
+            (0.52, 51),
+            (0.98, 74),
+            (1.00, 75),
+            (1.04, 76),
+            (1.96, 99),
+            (2.00, 100),
+            (2.16, 101),
+            (6.00, 125),
+            (6.01, 255),
+            (-0.01, 255),
+            (f64::NAN, 255),
+            (f64::INFINITY, 255),
+            (f64::NEG_INFINITY, 255),
+        ];
+        for (value, index) in cases {
+            assert_eq!(sisa_index(value), index, "{value}");
+        }
+    }
+
+    /// Source: `var_uraeph`, `src/ephemeris.c:120-125`: `SQR(ura*0.01)`,
+    /// `SQR(0.5+(ura- 50)*0.02)`, `SQR(1.0+(ura- 75)*0.04)`, `SQR(2.0+(ura-100)*0.16)` and
+    /// `SQR(STD_GAL_NAPA)` (500 m) above 125. Expected values worked out by hand.
+    #[test]
+    fn sisa_variance_follows_the_c_ranges() {
+        let cases = [
+            (0, 0.0),
+            (49, 0.49 * 0.49),
+            (50, 0.5 * 0.5),
+            (74, 0.98 * 0.98),
+            (75, 1.0),
+            (99, 1.96 * 1.96),
+            (100, 4.0),
+            (125, 36.0),
+            (126, 250_000.0),
+            (255, 250_000.0),
+        ];
+        for (index, variance) in cases {
+            let got = sisa_variance(index);
+            assert!((got - variance).abs() < 1e-9, "{index}: {got}");
+        }
+    }
+
+    fn galileo_record(id: i32, toe: Time, ttr: Time, code: i32) -> Ephemeris {
+        let mut eph = with_satellite(plain(5, id, toe, ttr), "E05");
+        eph.code = code;
+        eph
+    }
+
+    const INAV: i32 = 517;
+    const FNAV: i32 = 258;
+
+    /// Outcome rule 2, source `seleph`, `src/ephemeris.c:454-460`: a Galileo record with
+    /// `toe` equal to the time or after it is skipped; a record 1 s before is chosen,
+    /// although the record at the time is nearer. A GPS record with `toe` equal to the
+    /// time is chosen (the test is for Galileo only).
+    #[test]
+    fn galileo_record_at_the_time_is_skipped() {
+        let time = week_time(100_000.0);
+        let at = galileo_record(1, time, week_time(10.0), INAV);
+        let before = galileo_record(2, time + (-1.0), week_time(20.0), INAV);
+        let after = galileo_record(3, time + 1.0, week_time(30.0), INAV);
+        let galileo = sat_of("E05");
+        let nav = Navigation::new(vec![at.clone(), before.clone(), after.clone()], None);
+        assert_eq!(nav.select(galileo, time).unwrap().iode, 2);
+        let nav = Navigation::new(vec![at, after], None);
+        assert!(nav.select(galileo, time).is_none());
+        let nav = Navigation::new(vec![plain(5, 1, time, time)], None);
+        assert!(nav.select(gps(5), time).is_some());
+    }
+
+    /// Outcome rule 2, source `seleph`, `src/ephemeris.c:442-446` and `460` with
+    /// `src/rtklib.h:262-267`: the largest `|toe - time|` of a candidate is Galileo
+    /// 14400 s, BeiDou 21601 s, QZSS and NavIC 7201 s. Each limit is tested at the
+    /// limit and 1 s above; the three limits differ, so a wrong table gives another result.
+    #[test]
+    fn select_limit_of_each_system() {
+        let time = week_time(300_000.0);
+        let cases = [
+            ("E05", 14400.0, "Galileo"),
+            ("C06", 21601.0, "BeiDou"),
+            ("J01", 7201.0, "QZSS"),
+            ("I05", 7201.0, "NavIC"),
+        ];
+        for (id, limit, name) in cases {
+            for sign in [-1.0, 1.0] {
+                if id == "E05" && sign > 0.0 {
+                    continue; // a Galileo record after the time is never chosen
+                }
+                for (offset, found) in [(limit, true), (limit + 1.0, false)] {
+                    let toe = time + sign * offset;
+                    let eph = with_satellite(plain(5, 1, toe, toe), id);
+                    let nav = Navigation::new(vec![eph], None);
+                    assert_eq!(
+                        nav.select(sat_of(id), time).is_some(),
+                        found,
+                        "{name} {}",
+                        sign * offset
+                    );
+                }
+            }
+        }
+    }
+
+    /// Outcome rule 2, source `seleph`, `src/ephemeris.c:462` (`t<=tmin`): on equal
+    /// distances the later record of the sorted list wins. BeiDou: two `toe` at equal
+    /// distance on both sides. Galileo: two records with the same `toe`, one I/NAV and
+    /// one F/NAV with the same `ttr` and `iode`: the F/NAV record sorts later (`cmpeph`,
+    /// `src/rtkcmn.c:2964-2967`) and wins, for both orders of the input.
+    #[test]
+    fn select_on_a_tie_picks_the_later_record_of_the_other_systems() {
+        let time = week_time(300_000.0);
+        for (ttr_before, ttr_after, expected) in [(10.0, 20.0, 2), (20.0, 10.0, 1)] {
+            let before = with_satellite(plain(5, 1, time + (-100.0), week_time(ttr_before)), "C06");
+            let after = with_satellite(plain(5, 2, time + 100.0, week_time(ttr_after)), "C06");
+            let nav = Navigation::new(vec![before, after], None);
+            assert_eq!(nav.select(sat_of("C06"), time).unwrap().iode, expected);
+        }
+        let toe = time + (-100.0);
+        let inav = galileo_record(7, toe, week_time(10.0), INAV);
+        let fnav = galileo_record(7, toe, week_time(10.0), FNAV);
+        for records in [vec![inav.clone(), fnav.clone()], vec![fnav, inav]] {
+            let nav = Navigation::new(records, None);
+            assert_eq!(nav.ephemerides().len(), 2);
+            assert_eq!(nav.select(sat_of("E05"), time).unwrap().code, FNAV);
+        }
+    }
+
+    /// Outcome rule 4, source `cmpeph`, `src/rtkcmn.c:2961-2969` and `uniqeph`,
+    /// `src/rtkcmn.c:2988-2992`: two Galileo records with the same `toe` and `iode`, one
+    /// I/NAV and one F/NAV, are both kept. They sort by `ttr`, so the earlier `ttr`
+    /// comes first (the F/NAV record first when it has the earlier `ttr`); on equal `ttr`
+    /// the I/NAV record comes first. The input order does not change the result.
+    #[test]
+    fn galileo_inav_and_fnav_are_both_kept_in_order() {
+        let toe = week_time(5000.0);
+        for (inav_ttr, fnav_ttr, first) in
+            [(20.0, 10.0, FNAV), (10.0, 20.0, INAV), (10.0, 10.0, INAV)]
+        {
+            let inav = galileo_record(7, toe, week_time(inav_ttr), INAV);
+            let fnav = galileo_record(7, toe, week_time(fnav_ttr), FNAV);
+            for records in [vec![inav.clone(), fnav.clone()], vec![fnav, inav]] {
+                let nav = Navigation::new(records, None);
+                let codes: Vec<i32> = nav.ephemerides().iter().map(|e| e.code).collect();
+                let second = if first == INAV { FNAV } else { INAV };
+                assert_eq!(codes, vec![first, second], "ttr {inav_ttr} {fnav_ttr}");
+            }
+        }
+    }
+
+    /// Outcome rule 4: two records of one GPS satellite with the same `toe` and `iode`
+    /// are duplicates; the one with the earlier `ttr` stays, for both orders of the
+    /// input (the code bits of GPS are not part of the key).
+    #[test]
+    fn gps_duplicate_keeps_the_earlier_ttr() {
+        let toe = week_time(5000.0);
+        let early = plain(5, 1, toe, week_time(10.0));
+        let mut late = plain(5, 1, toe, week_time(20.0));
+        late.code = 3;
+        for records in [vec![early.clone(), late.clone()], vec![late, early.clone()]] {
+            let nav = Navigation::new(records, None);
+            assert_eq!(nav.ephemerides(), core::slice::from_ref(&early));
+        }
+    }
+
+    /// Outcome rule 4, known difference D11. The records A (satellite 5, `ttr` 100),
+    /// B (satellite 6, `ttr` 100) and A2 (satellite 5, `ttr` 101) sort as A, B, A2.
+    /// C `uniqeph` compares A2 with the last kept record B, so it keeps all three
+    /// (`src/rtkcmn.c:2980-2993`); this code removes A2. A record with another `iode`
+    /// stays (it is not a duplicate). `insert` of the earlier twin after the later one
+    /// leaves the earlier one; `insert` of the later one changes nothing.
+    #[test]
+    fn d11_removes_a_twin_that_is_not_next_to_its_pair() {
+        let toe = week_time(5000.0);
+        let a = plain(5, 1, toe, week_time(100.0));
+        let b = plain(6, 2, toe, week_time(100.0));
+        let a2 = plain(5, 1, toe, week_time(101.0));
+        let other_iode = plain(5, 9, toe, week_time(102.0));
+        let nav = Navigation::new(
+            vec![a2.clone(), other_iode.clone(), b.clone(), a.clone()],
+            None,
+        );
+        assert_eq!(
+            nav.ephemerides(),
+            &[a.clone(), b.clone(), other_iode.clone()]
+        );
+
+        let mut nav = Navigation::new(vec![a2.clone(), b.clone()], None);
+        nav.insert(a.clone());
+        assert_eq!(nav.ephemerides(), &[a.clone(), b.clone()]);
+        nav.insert(a2);
+        assert_eq!(nav.ephemerides(), &[a, b]);
+    }
+
+    /// Known difference D11 on real records of the navigation file
+    /// `testdata/rinex/STR100AUS_R_20263000000_01D_MN.rnx`: E23 has two I/NAV records for
+    /// `toe` 00:30:00 (GPS time 1800 s of the day) with IODnav 37, file lines 689 and 713,
+    /// 1 s apart in `ttr` (`testdata/reference/commands.txt`, section 9 (b)). C keeps
+    /// both, because records of other satellites sort between them; this code keeps the
+    /// one of line 689, which has the earlier `ttr`.
+    #[test]
+    fn d11_on_the_twins_of_the_navigation_file() {
+        let case = STR1_CASES.iter().find(|c| c.satellite == "E23").unwrap();
+        let all: Vec<Ephemeris> = case.records.iter().map(|r| decode(r)).collect();
+        let twins: Vec<&Ephemeris> = all
+            .iter()
+            .filter(|e| e.iode == 37 && e.code == INAV)
+            .collect();
+        assert_eq!(twins.len(), 2);
+        assert_eq!(twins[1].ttr - twins[0].ttr, 1.0);
+        // the twins differ only in `ttr` and the group delay (file data fields 25 to 27)
+        let mut same = twins[1].clone();
+        same.ttr = twins[0].ttr;
+        same.group_delay = twins[0].group_delay;
+        assert_eq!(&same, twins[0]);
+        assert_ne!(twins[1].group_delay, twins[0].group_delay);
+        let nav = Navigation::new(all.clone(), None);
+        let kept: Vec<&Ephemeris> = nav
+            .ephemerides()
+            .iter()
+            .filter(|e| e.iode == 37 && e.code == INAV)
+            .collect();
+        assert_eq!(kept, vec![twins[0]]);
+        assert_eq!(nav.ephemerides().len(), all.len() - 1);
+    }
+
+    /// Outcome rule 6. For a mix of real records (all records of `STR1_CASES`, with twin
+    /// pairs) and made-up duplicates: `Navigation::new` of all records, a chain of
+    /// `insert` calls in the input order, in the reverse order and in an interleaved
+    /// order, and `merge` of two parts in both directions give the same list.
+    #[test]
+    fn insert_and_merge_give_the_list_of_new() {
+        let mut all: Vec<Ephemeris> = Vec::new();
+        for case in &STR1_CASES {
+            all.extend(case.records.iter().map(|r| decode(r)));
+        }
+        // duplicates: a later copy (ttr + 5 s) of three records and an exact copy
+        for index in [0, 7, 20] {
+            let mut late = all[index].clone();
+            late.ttr = late.ttr + 5.0;
+            all.push(late);
+        }
+        all.push(all[3].clone());
+        let toe = week_time(5000.0);
+        all.push(plain(5, 1, toe, week_time(10.0)));
+        all.push(plain(5, 1, toe, week_time(20.0)));
+        let expected = Navigation::new(all.clone(), None);
+        assert!(expected.ephemerides().len() < all.len());
+
+        let by_insert = |records: &[Ephemeris]| {
+            let mut nav = Navigation::new(Vec::new(), None);
+            for record in records {
+                nav.insert(record.clone());
+            }
+            nav
+        };
+        let mut reversed = all.clone();
+        reversed.reverse();
+        let mut interleaved: Vec<Ephemeris> = all.iter().step_by(2).cloned().collect();
+        interleaved.extend(all.iter().skip(1).step_by(2).cloned());
+        for order in [&all, &reversed, &interleaved] {
+            assert_eq!(by_insert(order).ephemerides(), expected.ephemerides());
+        }
+        let (first, second) = all.split_at(all.len() / 2);
+        let mut a = Navigation::new(first.to_vec(), None);
+        a.merge(Navigation::new(second.to_vec(), None));
+        assert_eq!(a.ephemerides(), expected.ephemerides());
+        let mut b = Navigation::new(second.to_vec(), None);
+        b.merge(Navigation::new(first.to_vec(), None));
+        assert_eq!(b.ephemerides(), expected.ephemerides());
+    }
+
+    /// Two records with equal sort keys and equal duplicate keys but another `f0`: the
+    /// one that is given first stays, for `insert`, `merge` and `Navigation::new`. The
+    /// rustdoc of `Navigation::new` states this rule. The two records differ in a field
+    /// that is not part of a key, so the test sees which one stays.
+    #[test]
+    fn equal_keys_keep_the_record_that_was_given_first() {
+        let toe = week_time(5000.0);
+        let first = plain(5, 1, toe, week_time(10.0));
+        let mut second = first.clone();
+        second.f0 = 1.0e-4;
+        assert_ne!(first, second);
+        for (a, b) in [(&first, &second), (&second, &first)] {
+            let mut nav = Navigation::new(Vec::new(), None);
+            nav.insert(a.clone());
+            nav.insert(b.clone());
+            assert_eq!(nav.ephemerides(), core::slice::from_ref(a));
+            let by_new = Navigation::new(vec![a.clone(), b.clone()], None);
+            assert_eq!(by_new.ephemerides(), core::slice::from_ref(a));
+            let mut merged = Navigation::new(vec![a.clone()], None);
+            merged.merge(Navigation::new(vec![b.clone()], None));
+            assert_eq!(merged.ephemerides(), core::slice::from_ref(a));
+        }
+    }
+
+    /// Outcome rule 6, source `readobsnav`, `src/postpos.c:749-770`, and `decode_navh`,
+    /// `src/rinex.c:530-553`: the files are read in order and the parameters of a later
+    /// header overwrite the earlier ones; a file without parameters leaves them. So
+    /// `other` replaces the parameters of `self` when it has some, and `self` keeps its
+    /// own when `other` has none.
+    #[test]
+    fn merge_takes_the_klobuchar_parameters_of_the_last_file_that_has_them() {
+        let first = Klobuchar::DEFAULT;
+        let second = Klobuchar {
+            alpha: [1.0e-8, 2.0e-8, 3.0e-8, 4.0e-8],
+            beta: [1.0e5, 2.0e5, 3.0e5, 4.0e5],
+        };
+        let merged = |own: Option<Klobuchar>, other: Option<Klobuchar>| {
+            let mut nav = Navigation::new(Vec::new(), own);
+            nav.merge(Navigation::new(Vec::new(), other));
+            nav.klobuchar().copied()
+        };
+        assert_eq!(merged(Some(first), Some(second)), Some(second));
+        assert_eq!(merged(Some(first), None), Some(first));
+        assert_eq!(merged(None, Some(second)), Some(second));
+        assert_eq!(merged(None, None), None);
+    }
+
+    /// Outcome rule 8, source `gettgd`, `src/pntpos.c:89-92`: the group delay is the one
+    /// of the first record of the satellite in the sorted list, not of the record that
+    /// `seleph` chose. G05 has two records (TGD 1e-8 s with the earlier `ttr`, 2e-8 s
+    /// with the later one); at the `toe` of the later one it is chosen, and the state has
+    /// the group delay of the earlier one. A record of G06 with an even earlier `ttr`
+    /// has another delay and must not be taken (the first record of the list is not the
+    /// first of the satellite). Records of a Galileo satellite give the same rule for
+    /// the Galileo variant. A record that is inserted with an earlier `ttr` becomes the
+    /// first one.
+    #[test]
+    fn group_delay_comes_from_the_first_record_of_the_satellite() {
+        let toe_a = week_time(100_000.0);
+        let toe_b = week_time(103_600.0);
+        let with_delay = |mut eph: Ephemeris, delay: f64| {
+            eph.group_delay = GroupDelay::Tgd(delay);
+            eph
+        };
+        let first = with_delay(plain(5, 1, toe_a, week_time(10.0)), 1e-8);
+        let second = with_delay(plain(5, 2, toe_b, week_time(20.0)), 2e-8);
+        let other_sat = with_delay(plain(6, 3, toe_a, week_time(5.0)), 3e-8);
+        let mut nav = Navigation::new(vec![second, other_sat, first], None);
+        assert_eq!(nav.ephemerides()[0].satellite, gps(6));
+        let state = nav.satellite_state(gps(5), toe_b, 2.0e7).unwrap();
+        assert_eq!(nav.select(gps(5), toe_b).unwrap().iode, 2);
+        assert_eq!(state.group_delay, GroupDelay::Tgd(1e-8));
+        let earlier = with_delay(plain(5, 4, toe_a, week_time(1.0)), 4e-8);
+        nav.insert(earlier);
+        let state = nav.satellite_state(gps(5), toe_b, 2.0e7).unwrap();
+        assert_eq!(state.group_delay, GroupDelay::Tgd(4e-8));
+
+        // Galileo: the first record has other BGD values than the chosen one
+        let delay = |a: f64, b: f64| GroupDelay::Galileo {
+            e1_e5a: a,
+            e1_e5b: b,
+        };
+        let mut e_first = galileo_record(1, toe_a, week_time(10.0), INAV);
+        e_first.group_delay = delay(1e-9, 2e-9);
+        let mut e_second = galileo_record(2, toe_b + (-1.0), week_time(20.0), FNAV);
+        e_second.group_delay = delay(3e-9, 0.0);
+        let nav = Navigation::new(vec![e_second, e_first], None);
+        let state = nav.satellite_state(sat_of("E05"), toe_b, 2.0e7).unwrap();
+        assert_eq!(nav.select(sat_of("E05"), toe_b).unwrap().iode, 2);
+        assert_eq!(state.group_delay, delay(1e-9, 2e-9));
+    }
+
+    /// Outcome rule 9. The records are copied from the navigation file; `svh` is the
+    /// value of the file (`data[24]`, `decode_eph`, `src/rinex.c:1234`, `1259`, `1282`,
+    /// `1294`). E14: line 829 (I/NAV) has 130, line 877 (F/NAV) has 16; J04 has 16, J09
+    /// has 55, J02 has 1 (file lines 117, 101, 77); G15 has 63 (line 19493). The health
+    /// is the value of the selected record, no rule is applied to it.
+    #[test]
+    fn health_is_the_value_of_the_file() {
+        let state_of = |records: &[&Record], id: &str| {
+            let case = STR1_CASES.iter().find(|c| c.satellite == id).unwrap();
+            let epoch = Time::from_calendar(case.epoch).unwrap();
+            navigation_of(records)
+                .satellite_state(sat_of(id), epoch, case.pr)
+                .unwrap()
+        };
+        assert_eq!(state_of(&[&L829], "E14").health, 130);
+        assert_eq!(state_of(&[&L877], "E14").health, 16);
+        assert_eq!(state_of(&[&L117], "J04").health, 16);
+        assert_eq!(state_of(&[&L101], "J09").health, 55);
+        assert_eq!(state_of(&[&L77], "J02").health, 1);
+        let g15 = decode(&L19493);
+        assert_eq!(g15.satellite, gps(15));
+        let nav = Navigation::new(vec![g15.clone()], None);
+        assert_eq!(
+            nav.satellite_state(gps(15), g15.toe, 2.2e7).unwrap().health,
+            63
+        );
+    }
+
+    /// Source: `ephpos`, `src/ephemeris.c:567-568` and `587-589`: the velocity and the
+    /// clock drift are the differences of the values at the transmission time and 1 ms
+    /// later, divided by 1 ms. A GPS record with a circular orbit in the equator plane
+    /// (`e = 0`, `i0 = 0`, no corrections, `omg = m0 = omg0 = toes = 0`) and `toe` at
+    /// the transmission time moves on a circle in ECEF with the angular rate
+    /// `n - OMGE`, `n = sqrt(MU_GPS / a^3)`, from the x axis in the +y direction. The
+    /// velocity is `a * (n - OMGE)` along +y, worked out by hand; the 1 ms difference
+    /// adds at most `0.5 * a * (n - OMGE)^2 * 1e-3` = 7e-5 m/s. The clock has `f0` and
+    /// `f1` only, so the drift is `f1` (`e = 0`, so the relativity term is 0).
+    #[test]
+    fn velocity_and_clock_drift_are_one_millisecond_differences() {
+        let toe = week_time(100_000.0);
+        let mut eph = plain(5, 1, toe, toe);
+        eph.e = 0.0;
+        eph.i0 = 0.0;
+        eph.omg = 0.0;
+        eph.m0 = 0.0;
+        eph.omg0 = 0.0;
+        eph.f0 = 1.0e-4;
+        eph.f1 = 5.0e-12;
+        let nav = Navigation::new(vec![eph.clone()], None);
+        // the transmission time is `toe` when the clock bias is taken into account:
+        // t = toe - dt, so use the time that gives `toe` exactly
+        let dt = eph.clock_bias(toe);
+        let state = nav.satellite_state(gps(5), toe + dt, 0.0).unwrap();
+        let n = (3.9860050E14_f64 / (eph.a * eph.a * eph.a)).sqrt();
+        let speed = eph.a * (n - OMGE);
+        // the position is on the x axis at the transmission time (within the clock step)
+        let rate = n - OMGE;
+        let angle = rate * (state.transmit_time - toe);
+        let want = [-speed * angle.sin(), speed * angle.cos(), 0.0];
+        for (got, want) in state.velocity.iter().zip(&want) {
+            assert!((got - want).abs() < 1e-3, "{got} {want}");
+        }
+        assert!(
+            (state.clock_drift - eph.f1).abs() < 1e-14,
+            "{}",
+            state.clock_drift
+        );
     }
 }
