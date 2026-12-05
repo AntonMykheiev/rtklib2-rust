@@ -83,3 +83,80 @@ Run spp_gps_0759
               milestone.
               No status file is made (no -y option) and no trace file is made (no -x
               option). The trace has the run time in it, so two runs differ.
+
+Run spp_gps_0759_trace
+  Purpose:    the same run as spp_gps_0759 with the trace on (-x 4). The stored extract
+              of the trace checks the steps inside the program, not only the final .pos.
+  Command:    <bin>/rnx2rtkp -x 4 -p 0 -sys G -o <out>/spp_gps_0759.pos testdata/rinex/07590920.05o testdata/rinex/07590920.05n
+  Filter:     grep -E '^(4 readrnxobs: nobs=|4 uniqeph: n=|3 satposs : teph=|4 satposs: |2 [0-9:.]+: point pos error)' <out>/spp_gps_0759.pos.trace > testdata/reference/spp_gps_0759_trace.txt
+  Stored:     testdata/reference/spp_gps_0759_trace.txt. It is the exact output of the
+              filter, not edited. It has 1075 lines. The first character of a line is
+              the trace level. All times are GPS time.
+
+  Order of the lines in the file:
+              1. The line "4 readrnxobs", then the line "4 uniqeph".
+              2. Then 120 blocks, one per epoch. A block is one "3 satposs" line, then
+                 its "4 satposs" lines, in the order of the observations of the epoch.
+                 A satellite without a pseudorange, a clock or an ephemeris has no
+                 "4 satposs" line.
+              3. For an epoch without a solution, the "2" line stands after the block
+                 of its own epoch, before the "3 satposs" line of the next epoch.
+
+  Kept line kinds. Template, unit of each field, and the C source:
+  (a) 4 readrnxobs: nobs=<int> stat=<int>
+              nobs: the number of satellite records (obsd_t) read from the whole
+              observation file. stat: the return value of the read, a negative value
+              is an error.
+              Source: readrnxobs in src/rinex.c.
+  (b) 4 uniqeph: n=<int>
+              n: the number of broadcast ephemerides after sort and removal of
+              doubles. Here only GPS.
+              Source: uniqeph in src/rtkcmn.c.
+  (c) 3 satposs : teph=<yyyy/mm/dd hh:mm:ss.sss> n=<int> ephopt=<int>
+              teph: the time of the first observation of the epoch (obs[0].time),
+              with 3 decimals. The program uses it to select the ephemeris.
+              n: the number of satellite records of the epoch, also those that have
+              no "4 satposs" line. ephopt: the ephemeris option, 0 is broadcast.
+              Source: satposs in src/ephemeris.c, called by pntpos in src/pntpos.c.
+  (d) 4 satposs: <sat>,time=<f> dt=<f> pr=<f> rs=<x> <y> <z> dts=<f> var=<f>
+              sat: the satellite number of RTKLIB (for GPS it is the PRN).
+              time: only the fraction of the second (field sec of gtime_t) of the
+              signal transmission time, in s, 9 decimals. The transmission time is
+              the observation time minus pr/c, minus dt.
+              dt: the satellite clock correction that was used to get the transmission
+              time, in s, 9 decimals (broadcast clock, without relativity).
+              pr: the first non-zero pseudorange of the satellite, in m, 3 decimals.
+              rs: the satellite position in ECEF at the transmission time, in m, 3
+              decimals. It has no Earth rotation correction; pntpos applies it later
+              in geodist (src/rtkcmn.c).
+              dts: the satellite clock bias with relativity, in ns (dts[0]*1E9), 3
+              decimals.
+              var: the variance of the satellite position and clock, in m2, 3
+              decimals.
+              Width of the fields: sat, time, dt and pr have no fixed width. Each of
+              x, y, z of rs has width 13, dts has width 12 and var has width 7, so
+              spaces can stand between "=" and the number, for example
+              "dts=   96721.355". A parser splits on the field names and skips
+              spaces.
+              Source: satposs in src/ephemeris.c.
+  (e) 2 <hh:mm:ss.ss>: point pos error (<message>)
+              The time has no date and 2 decimals. It is the time of the solution
+              (rtk->sol.time). For a gdop error line (all five lines of this file) it
+              is the time of the first observation minus the receiver clock bias,
+              because the check runs after the estimate converged (sol->time is set
+              in estpos, then valsol is called, src/pntpos.c). So it can differ from
+              teph of the same block.
+              Message here: gdop error nv=<int> gdop=<f>. nv: the number of rows of
+              the least squares system, that is the used pseudoranges plus one
+              constraint row for each system time offset that is not used. gdop: the
+              GDOP, 1 decimal; the epoch is rejected when it is above the limit.
+              Source: errmsg in src/rtkpos.c, valsol in src/pntpos.c.
+  Not stored: <out>/spp_gps_0759.pos.trace, the full trace. It is large and has lines
+              that have, after the level, the seconds since the trace was opened, with
+              3 decimals, so two runs differ.
+              <out>/spp_gps_0759.pos. It is byte equal to the stored spp_gps_0759.pos.
+              <out>/spp_gps_0759_events.pos. It has only header lines, as for the
+              first run.
+              rnx2rtkp.trace in the working folder. With -x the program opens it before
+              it opens the trace file of the output. Delete rnx2rtkp.trace from the
+              working folder after the run.
