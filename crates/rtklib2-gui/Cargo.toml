@@ -11,3 +11,6 @@ publish = false
 
 [dependencies]
 eframe = "0.38.0"
+rtklib2-core = { path = "../rtklib2-core", version = "0.1.0" }
+rtklib2-formats = { path = "../rtklib2-formats", version = "0.1.0" }
+rtklib2-stream = { path = "../rtklib2-stream", version = "0.1.0" }
