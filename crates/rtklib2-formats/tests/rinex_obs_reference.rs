@@ -233,19 +233,20 @@ fn expect_header_error(text: &str, expected_line: usize) {
     }
 }
 
-// Rule source: decision 4 of the task RR-8 and `readrnxh`, `src/rinex.c:672-712`.
+// Rule source: decision 4 of the task RR-8 and `readrnxh`, `src/rinex.c:672-712`. Task
+// RR-52 reads the versions 3.00 to 3.05, so the first unsupported version is 3.06.
 #[test]
 fn version_3_gives_unsupported_version() {
     let text = [
         header(
-            "     3.04           OBSERVATION DATA    G (GPS)",
+            "     3.06           OBSERVATION DATA    G (GPS)",
             "RINEX VERSION / TYPE",
         ),
         header("", "END OF HEADER"),
     ]
     .concat();
     match parse(&text) {
-        Err(Error::UnsupportedVersion { version }) => assert_eq!(version, 3.04),
+        Err(Error::UnsupportedVersion { version }) => assert_eq!(version, 3.06),
         other => panic!("{other:?}"),
     }
     // Below 2.00 too.
@@ -313,10 +314,12 @@ fn header_that_is_not_complete_gives_header_errors() {
 }
 
 #[test]
-fn time_system_other_than_gps_gives_a_header_error() {
-    // Source: `decode_obsh`, `src/rinex.c:477-482`; the C reader converts UTC to GPS
-    // time (`src/rinex.c:1170`), this reader does not.
-    for system in ["GLO", "GAL", "QZS", "BDT", "IRN"] {
+fn time_system_beidou_and_navic_give_a_header_error() {
+    // Source: `decode_obsh`, `src/rinex.c:477-482`; the C reader keeps these times
+    // without a conversion (`src/rinex.c:1170`), this reader gives an error (known
+    // difference D4 of the task RR-52). Task RR-52 also reads GLO, GAL and QZS times
+    // (see `tests/rinex3_obs_reference.rs`).
+    for system in ["BDT", "IRN"] {
         let text = [
             header(
                 "     2.10           OBSERVATION DATA    G (GPS)",
@@ -347,17 +350,6 @@ fn time_system_other_than_gps_gives_a_header_error() {
     ]
     .concat();
     assert!(parse(&blank).is_ok());
-    // A GLONASS file without a time system has UTC (`src/rinex.c:701`).
-    let glonass = [
-        header(
-            "     2.10           OBSERVATION DATA    R (GLONASS)",
-            "RINEX VERSION / TYPE",
-        ),
-        header("     1    C1", "# / TYPES OF OBSERV"),
-        header("", "END OF HEADER"),
-    ]
-    .concat();
-    expect_header_error(&glonass, 3);
 }
 
 // Known difference K7: C reads a letter in a number field as 0.0 (`str2num`,

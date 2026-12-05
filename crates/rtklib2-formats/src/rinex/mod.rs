@@ -167,6 +167,17 @@ pub(crate) fn label_has(label: &[u8], text: &str) -> bool {
 /// [`Error::UnsupportedVersion`]. C has no such limits in `readrnxh`: it reads any
 /// number and keeps going with the layout that the version selects.
 pub(crate) fn parse_version_line(line: &Line, file_type: u8) -> Result<f64, Error> {
+    parse_version_line_up_to(line, file_type, LAST_VERSION)
+}
+
+/// Like [`parse_version_line`], with the last accepted version `last` instead of 2.99.
+/// The observation reader accepts the RINEX 3 versions too; the check of the gap
+/// between 2.99 and 3.00 is up to the caller.
+pub(crate) fn parse_version_line_up_to(
+    line: &Line,
+    file_type: u8,
+    last: f64,
+) -> Result<f64, Error> {
     let found = line.bytes.get(FILE_TYPE_COLUMN).copied().unwrap_or(b' ');
     if found != file_type {
         return Err(Error::WrongFileType {
@@ -180,7 +191,7 @@ pub(crate) fn parse_version_line(line: &Line, file_type: u8) -> Result<f64, Erro
             line: line.number,
             reason: "the RINEX version does not parse",
         })?;
-    if !(FIRST_VERSION..=LAST_VERSION).contains(&version) {
+    if !(FIRST_VERSION..=last).contains(&version) {
         return Err(Error::UnsupportedVersion { version });
     }
     Ok(version)
