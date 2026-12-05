@@ -6,7 +6,8 @@
 //! (6.9.8). [`ALL`] lists them.
 //!
 //! [`value_names`] and [`value_name`] give the constant names of the coded values of
-//! four keys, and [`constellation_enable`] gives the constellation key of a signal key.
+//! four keys, [`constellation_enable`] gives the constellation key of a signal key, and
+//! [`info`] finds the entry of [`ALL`] for a Key ID.
 
 use super::{KeyId, KeyInfo, ValueKind};
 
@@ -153,4 +154,31 @@ pub fn constellation_enable(id: KeyId) -> Option<KeyId> {
         .iter()
         .find(|(signal, _)| signal.id == id)
         .map(|(_, constellation)| constellation.id)
+}
+
+/// The entry of [`ALL`] for the Key ID `id`, or `None` when this module does not list
+/// the key.
+pub fn info(id: KeyId) -> Option<&'static KeyInfo> {
+    ALL.iter().find(|info| info.id == id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn info_finds_every_listed_key_and_no_other() {
+        for listed in ALL {
+            let found = info(listed.id).expect("a listed key is found");
+            assert_eq!(found.name, listed.name);
+            assert_eq!(found.id, listed.id);
+        }
+        // The Key ID 0x20110021 is CFG-NAVSPG-DYNMODEL (6.9.14, UBX-22008968 R01).
+        assert_eq!(
+            info(KeyId::new(0x2011_0021)).map(|found| found.name),
+            Some("CFG-NAVSPG-DYNMODEL")
+        );
+        // CFG-UART1-BAUDRATE (0x40520001) is not a key of this module.
+        assert!(info(KeyId::new(0x4052_0001)).is_none());
+    }
 }
