@@ -45,11 +45,11 @@ fn gps(prn: u8) -> Satellite {
 }
 
 fn stored_text() -> String {
-    std::fs::read_to_string(testdata("rinex/07590920.05n")).expect("stored RINEX file")
+    std::fs::read_to_string(testdata("rinex").join("07590920.05n")).expect("stored RINEX file")
 }
 
 fn stored_nav() -> Navigation {
-    read_nav_file(testdata("rinex/07590920.05n")).expect("stored file reads")
+    read_nav_file(testdata("rinex").join("07590920.05n")).expect("stored file reads")
 }
 
 /// A header line: the content padded to column 60, then the label.
@@ -246,7 +246,7 @@ fn largest(slot: &mut f64, difference: f64) {
 #[test]
 fn satellite_states_match_the_c_trace() {
     let trace = read_trace_extract();
-    let obs = read_obs_file(testdata("rinex/07590920.05o")).expect("observation file");
+    let obs = read_obs_file(testdata("rinex").join("07590920.05o")).expect("observation file");
     let nav = stored_nav();
     assert_eq!(obs.epochs.len(), trace.epochs.len());
 
@@ -558,13 +558,16 @@ fn bytes_that_are_not_utf8_never_panic() {
 }
 
 // Source: C reads the time of clock of a line that starts a record from `buff+3`
-// (`src/rinex.c:1447`). For a blank line of 3 or more columns `fgets` puts the line end
-// at column 3 or later, so C reads "\n" (`str2time` copies up to the NUL, `src/rtkcmn.c:1600`),
-// `sscanf` finds fewer than 6 numbers and `str2time` fails; C skips the line and goes on
-// (`src/rinex.c:1447-1449`). Both blank lines here have 3 columns, so C agrees. A line of
-// fewer than 3 columns is not tested: `buff` is a local array of `readrnxnavb`
-// (`src/rinex.c:1406`) with a new call for each record (`src/rinex.c:1544`), so C reads
-// a buffer that is not set. A last line without a line end: C `fgets` gives the text
+// (`src/rinex.c:1447`). For a blank line of 2 or more columns `fgets` puts the line end
+// at column 2 or later, then the NUL. A line of 2 columns gives an empty text at `buff+3`,
+// a line of 3 columns gives the line end, a line of 4 or more columns gives blanks and
+// then the line end (`str2time` copies up to the NUL, `src/rtkcmn.c:1600`). In all
+// three cases `sscanf` finds fewer than 6 numbers and `str2time` fails; C skips the
+// line and goes on (`src/rinex.c:1447-1449`). Both blank lines here have 3 columns, so
+// C agrees. A line of fewer than 2 columns (0 or 1) is not tested: `buff` is a local
+// array of `readrnxnavb` (`src/rinex.c:1406`) with a new call for each record
+// (`src/rinex.c:1544`), and `buff+3` lies behind the NUL, so C reads a buffer that is
+// not set. A last line without a line end: C `fgets` gives the text
 // without `\n`, and the field of the value 28 starts at the NUL, so it reads 0.0
 // (`src/rtkcmn.c:1583-1591`).
 #[test]
@@ -601,7 +604,7 @@ fn navigation_new_does_the_sorting_and_the_dedup() {
 // such case: `fopen` fails and `readrnxfile` returns 0 (`src/rinex.c:1695-1697`).
 #[test]
 fn missing_file_gives_io_error() {
-    let path = testdata("rinex/no_such_file.05n");
+    let path = testdata("rinex").join("no_such_file.05n");
     assert!(matches!(read_nav_file(path), Err(Error::Io(_))));
 }
 

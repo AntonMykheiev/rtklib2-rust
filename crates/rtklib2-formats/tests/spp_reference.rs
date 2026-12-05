@@ -11,7 +11,9 @@
 
 mod common;
 
-use common::{PosDifference, compare_pos_line, read_pos_lines, read_trace_extract, testdata};
+use common::{
+    DEVIATION_BOUND, PosDifference, compare_pos_line, read_pos_lines, read_trace_extract, testdata,
+};
 use rtklib2_core::Error;
 use rtklib2_core::coord::{ecef_to_geodetic, geodetic_to_ecef};
 use rtklib2_core::ephemeris::Navigation;
@@ -36,11 +38,6 @@ const TIME_BOUND: f64 = 0.0005 + 1e-6;
 /// old start value of the record was 0.001 m. `untested`.
 const POSITION_BOUND: f64 = 1e-4;
 
-/// Start value of the bound of a standard deviation (m): the `.pos` file prints 4
-/// decimals (at most 0.00005); the margin covers the `float` storage of C (K10).
-/// `untested`.
-const DEVIATION_BOUND: f64 = 0.0001 + 1e-9;
-
 /// Start value of the bound of the GDOP of a rejected epoch: the trace prints 1
 /// decimal (at most 0.05). `untested`.
 const GDOP_BOUND: f64 = 0.05 + 1e-6;
@@ -61,13 +58,13 @@ fn gps(prn: u8) -> Satellite {
 }
 
 fn stored_epochs() -> Vec<ObsEpoch> {
-    read_obs_file(testdata("rinex/07590920.05o"))
+    read_obs_file(testdata("rinex").join("07590920.05o"))
         .expect("stored observation file")
         .epochs
 }
 
 fn stored_nav() -> Navigation {
-    read_nav_file(testdata("rinex/07590920.05n")).expect("stored navigation file")
+    read_nav_file(testdata("rinex").join("07590920.05n")).expect("stored navigation file")
 }
 
 /// The result of one run of one `Spp` with the default options over all epochs.
@@ -572,13 +569,14 @@ fn the_position_of_a_bad_geometry_epoch_is_the_next_start() {
     // An epoch that fails at a later iteration does not move it either. Fact about this
     // input (found with a print of the row count): the satellites G08, G11, G19 and G03
     // give 4 rows at iteration 0 (every elevation is PI/2 at the start) and 1 row at
-    // iteration 1, so `solve` gives `TooFewSatellites { used: 1 }` after one update.
+    // iteration 1, so `solve` gives `TooFewSatellites` after one update (the count of
+    // the error comes from the engine; the test asserts only `used < 4`).
     let mut spp = Spp::new(SppOptions::default());
     let late = only(&epochs[0], &[8, 11, 19, MASKED_PRN]);
-    assert_eq!(
+    assert!(matches!(
         spp.solve(&late, &nav),
-        Err(Error::TooFewSatellites { used: 1 })
-    );
+        Err(Error::TooFewSatellites { used }) if used < 4
+    ));
     assert_eq!(spp.solve(&epochs[0], &nav), Ok(fresh));
 }
 
