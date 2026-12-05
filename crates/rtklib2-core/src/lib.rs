@@ -9,6 +9,7 @@ mod error;
 
 pub mod consts;
 
+pub mod obs;
 pub mod sat;
 pub mod signal;
 pub mod time;
