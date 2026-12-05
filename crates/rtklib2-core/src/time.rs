@@ -34,6 +34,113 @@ const HALF_WEEK: f64 = (SECS_PER_WEEK / 2) as f64;
 /// Largest absolute time of week that `gpst2time` accepts (s). C: `1E9`, `src/rtkcmn.c:1676`.
 const MAX_TOW: f64 = 1e9;
 
+/// Largest absolute time of week that `bdt2time` accepts (s). C: `1E9`, `src/rtkcmn.c:1736`.
+const MAX_BDT_SOW: f64 = 1e9;
+
+/// Seconds from 1970-01-01 00:00:00 to the BeiDou time origin 2006-01-01 00:00:00.
+/// C: `epoch2time(bdt0)`, `bdt0` at `src/rtkcmn.c:169`.
+const BDT_EPOCH_SECS: i64 = 1_136_073_600;
+
+/// BeiDou time is behind GPS time by this many seconds (s). C: `14.0` in `gpst2bdt` and
+/// `bdt2gpst`, `src/rtkcmn.c:1950` and `1960`.
+const GPST_MINUS_BDT: f64 = 14.0;
+
+/// Half a day (s). C: `43200.0` in `adjday`, `src/rinex.c:172-173`.
+const HALF_DAY: f64 = (SECS_PER_DAY / 2) as f64;
+
+/// One row of the leap second table: the first day of the row as year, month and day
+/// (hour, minute and second are 0), and `UTC - GPST` (s) from that day on.
+struct LeapRow {
+    date: [f64; 3],
+    utc_minus_gpst: f64,
+}
+
+/// Leap seconds, newest first. C: `leaps`, `src/rtkcmn.c:171-191`: 18 rows
+/// from 2017-01-01 (-18 s) down to 1981-07-01 (-1 s); the C row `{0}` ends the table.
+const LEAPS: [LeapRow; 18] = [
+    LeapRow {
+        date: [2017.0, 1.0, 1.0],
+        utc_minus_gpst: -18.0,
+    },
+    LeapRow {
+        date: [2015.0, 7.0, 1.0],
+        utc_minus_gpst: -17.0,
+    },
+    LeapRow {
+        date: [2012.0, 7.0, 1.0],
+        utc_minus_gpst: -16.0,
+    },
+    LeapRow {
+        date: [2009.0, 1.0, 1.0],
+        utc_minus_gpst: -15.0,
+    },
+    LeapRow {
+        date: [2006.0, 1.0, 1.0],
+        utc_minus_gpst: -14.0,
+    },
+    LeapRow {
+        date: [1999.0, 1.0, 1.0],
+        utc_minus_gpst: -13.0,
+    },
+    LeapRow {
+        date: [1997.0, 7.0, 1.0],
+        utc_minus_gpst: -12.0,
+    },
+    LeapRow {
+        date: [1996.0, 1.0, 1.0],
+        utc_minus_gpst: -11.0,
+    },
+    LeapRow {
+        date: [1994.0, 7.0, 1.0],
+        utc_minus_gpst: -10.0,
+    },
+    LeapRow {
+        date: [1993.0, 7.0, 1.0],
+        utc_minus_gpst: -9.0,
+    },
+    LeapRow {
+        date: [1992.0, 7.0, 1.0],
+        utc_minus_gpst: -8.0,
+    },
+    LeapRow {
+        date: [1991.0, 1.0, 1.0],
+        utc_minus_gpst: -7.0,
+    },
+    LeapRow {
+        date: [1990.0, 1.0, 1.0],
+        utc_minus_gpst: -6.0,
+    },
+    LeapRow {
+        date: [1988.0, 1.0, 1.0],
+        utc_minus_gpst: -5.0,
+    },
+    LeapRow {
+        date: [1985.0, 7.0, 1.0],
+        utc_minus_gpst: -4.0,
+    },
+    LeapRow {
+        date: [1983.0, 7.0, 1.0],
+        utc_minus_gpst: -3.0,
+    },
+    LeapRow {
+        date: [1982.0, 7.0, 1.0],
+        utc_minus_gpst: -2.0,
+    },
+    LeapRow {
+        date: [1981.0, 7.0, 1.0],
+        utc_minus_gpst: -1.0,
+    },
+];
+
+impl LeapRow {
+    /// The first moment of the row as a time. C: `epoch2time(leaps[i])`. `None` only if
+    /// the date is not valid, which no row of the table is.
+    fn start(&self) -> Option<Time> {
+        let [year, month, day] = self.date;
+        Time::from_calendar([year, month, day, 0.0, 0.0, 0.0]).ok()
+    }
+}
+
 /// First year of the calendar tables of `epoch2time` and `time2epoch`.
 /// C: `1970`, `src/rtkcmn.c:1626` and `1656`.
 const BASE_YEAR: i32 = 1970;
@@ -227,14 +334,43 @@ impl Time {
     /// fraction the whole seconds are rounded down (C truncates and keeps a negative
     /// fraction); the result is the same time up to the rounding of the fraction.
     pub fn from_gps_week(week: i32, tow: f64) -> Result<Time, Error> {
-        if !tow.is_finite() || !(-MAX_TOW..=MAX_TOW).contains(&tow) {
+        Time::from_week(GPS_EPOCH_SECS, MAX_TOW, week, tow)
+    }
+
+    /// The time of a week number and a time of week counted from `origin_secs`.
+    /// An error when the time of week is not finite or its size is above `max_tow`.
+    fn from_week(origin_secs: i64, max_tow: f64, week: i32, tow: f64) -> Result<Time, Error> {
+        if !tow.is_finite() || !(-max_tow..=max_tow).contains(&tow) {
             return Err(Error::InvalidTime);
         }
         let whole = math::floor(tow);
         Ok(Time {
-            secs: GPS_EPOCH_SECS + SECS_PER_WEEK * i64::from(week) + whole as i64,
+            secs: origin_secs + SECS_PER_WEEK * i64::from(week) + whole as i64,
             frac: tow - whole,
         })
+    }
+
+    /// Converts a BeiDou week number and the time of week (s) to a time.
+    ///
+    /// Time scale: the input is in BeiDou time (BDT), and so is the result. C: `bdt2time`,
+    /// `src/rtkcmn.c:1732`. The week count starts at 2006-01-01 00:00:00 BDT (`bdt0`,
+    /// `src/rtkcmn.c:169`). C sets the time of week to 0 when it is below -1E9 or above
+    /// 1E9 (`src/rtkcmn.c:1736`); this function returns [`Error::InvalidTime`] for that,
+    /// and for a value that is not finite, as [`Time::from_gps_week`] does. For a negative
+    /// time of week with a fraction the whole seconds are rounded down (C truncates and
+    /// keeps a negative fraction); the result is the same time up to the rounding.
+    ///
+    /// Use [`Time::bdt_to_gps`] to get GPS time.
+    ///
+    /// ```
+    /// use rtklib2_core::time::Time;
+    ///
+    /// let t = Time::from_bdt_week(0, 0.0)?;
+    /// assert_eq!(t.to_calendar(), [2006.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
+    /// # Ok::<(), rtklib2_core::Error>(())
+    /// ```
+    pub fn from_bdt_week(week: i32, sow: f64) -> Result<Time, Error> {
+        Time::from_week(BDT_EPOCH_SECS, MAX_BDT_SOW, week, sow)
     }
 
     /// Returns the GPS week number and the time of week (s).
@@ -272,6 +408,100 @@ impl Time {
         }
         if tt > HALF_WEEK {
             return self - SECS_PER_WEEK as f64;
+        }
+        self
+    }
+
+    /// Converts UTC to GPS time, with the leap seconds of 1981-07-01 and later.
+    ///
+    /// Time scale: the input is in UTC, the result is in GPS time. C: `utc2gpst`,
+    /// `src/rtkcmn.c:1931`. The first row of the leap second table (newest first) whose
+    /// start is not after the input gives the offset; before 1981-07-01 the time does
+    /// not change.
+    ///
+    /// ```
+    /// use rtklib2_core::time::Time;
+    ///
+    /// let utc = Time::from_calendar([2017.0, 1.0, 1.0, 0.0, 0.0, 0.0])?;
+    /// let gps = utc.utc_to_gps();
+    /// assert_eq!(gps - utc, 18.0);
+    /// # Ok::<(), rtklib2_core::Error>(())
+    /// ```
+    pub fn utc_to_gps(self) -> Time {
+        for row in &LEAPS {
+            if row.start().is_some_and(|start| self - start >= 0.0) {
+                return self + -row.utc_minus_gpst;
+            }
+        }
+        self
+    }
+
+    /// Converts GPS time to UTC, with the leap seconds of 1981-07-01 and later.
+    ///
+    /// Time scale: the input is in GPS time, the result is in UTC. C: `gpst2utc`,
+    /// `src/rtkcmn.c:1914`. The first row of the table (newest first) whose start is not
+    /// after the shifted time gives the result; before 1981-07-01 the time does not change.
+    /// UTC has no second 60: the GPS time of a leap second and the second before it give
+    /// the same UTC, as in C.
+    ///
+    /// ```
+    /// use rtklib2_core::time::Time;
+    ///
+    /// let gps = Time::from_calendar([2017.0, 1.0, 1.0, 0.0, 0.0, 18.0])?;
+    /// assert_eq!(gps.gps_to_utc().to_calendar(), [2017.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
+    /// # Ok::<(), rtklib2_core::Error>(())
+    /// ```
+    pub fn gps_to_utc(self) -> Time {
+        for row in &LEAPS {
+            let shifted = self + row.utc_minus_gpst;
+            if row.start().is_some_and(|start| shifted - start >= 0.0) {
+                return shifted;
+            }
+        }
+        self
+    }
+
+    /// Converts BeiDou time to GPS time: adds 14 s.
+    ///
+    /// Time scale: the input is in BDT, the result is in GPS time. C: `bdt2gpst`,
+    /// `src/rtkcmn.c:1958`.
+    pub fn bdt_to_gps(self) -> Time {
+        self + GPST_MINUS_BDT
+    }
+
+    /// Converts GPS time to BeiDou time: subtracts 14 s.
+    ///
+    /// Time scale: the input is in GPS time, the result is in BDT. C: `gpst2bdt`,
+    /// `src/rtkcmn.c:1948`.
+    pub fn gps_to_bdt(self) -> Time {
+        self - GPST_MINUS_BDT
+    }
+
+    /// Moves the time by one day so that it is at most half a day from `reference`.
+    ///
+    /// C: `adjday`, `src/rinex.c:169`. It moves by one day only, as C does: a time more
+    /// than half a day before `reference` gets one day more, a time more than half a
+    /// day after gets one day less. A GLONASS record has a time of the day; this
+    /// function puts it on the right day. Both times must be in the same time scale; the
+    /// result is in that scale.
+    ///
+    /// ```
+    /// use rtklib2_core::time::Time;
+    ///
+    /// let reference = Time::from_calendar([2020.0, 6.0, 15.0, 0.0, 10.0, 0.0])?;
+    /// let record = Time::from_calendar([2020.0, 6.0, 14.0, 23.0, 50.0, 0.0])?;
+    /// assert_eq!(record.adjust_day(reference), record);
+    /// let late = Time::from_calendar([2020.0, 6.0, 15.0, 23.0, 50.0, 0.0])?;
+    /// assert_eq!(late.adjust_day(reference), record);
+    /// # Ok::<(), rtklib2_core::Error>(())
+    /// ```
+    pub fn adjust_day(self, reference: Time) -> Time {
+        let tt = self - reference;
+        if tt < -HALF_DAY {
+            return self + SECS_PER_DAY as f64;
+        }
+        if tt > HALF_DAY {
+            return self - SECS_PER_DAY as f64;
         }
         self
     }
@@ -745,5 +975,195 @@ mod tests {
     #[test]
     fn error_display() {
         assert_eq!(Error::InvalidTime.to_string(), "invalid time");
+    }
+
+    // Source of the next tests: the leap second table `leaps`, rtkcmn.c:172-189, the
+    // functions `utc2gpst` (rtkcmn.c:1931-1939), `gpst2utc` (rtkcmn.c:1914-1924),
+    // `bdt2time` (rtkcmn.c:1732-1740), `gpst2bdt` and `bdt2gpst` (rtkcmn.c:1948-1961),
+    // `adjday` (rinex.c:169-175) and t_time.c utest7 and utest8.
+
+    /// The rows of `leaps`, rtkcmn.c:172-189: (line, year, month, day, GPST - UTC (s) from
+    /// that day on, the same value of the next older row; 0 for the oldest row).
+    const LEAP_ROWS: [(u32, f64, f64, f64, f64, f64); 18] = [
+        (172, 2017.0, 1.0, 1.0, 18.0, 17.0),
+        (173, 2015.0, 7.0, 1.0, 17.0, 16.0),
+        (174, 2012.0, 7.0, 1.0, 16.0, 15.0),
+        (175, 2009.0, 1.0, 1.0, 15.0, 14.0),
+        (176, 2006.0, 1.0, 1.0, 14.0, 13.0),
+        (177, 1999.0, 1.0, 1.0, 13.0, 12.0),
+        (178, 1997.0, 7.0, 1.0, 12.0, 11.0),
+        (179, 1996.0, 1.0, 1.0, 11.0, 10.0),
+        (180, 1994.0, 7.0, 1.0, 10.0, 9.0),
+        (181, 1993.0, 7.0, 1.0, 9.0, 8.0),
+        (182, 1992.0, 7.0, 1.0, 8.0, 7.0),
+        (183, 1991.0, 1.0, 1.0, 7.0, 6.0),
+        (184, 1990.0, 1.0, 1.0, 6.0, 5.0),
+        (185, 1988.0, 1.0, 1.0, 5.0, 4.0),
+        (186, 1985.0, 7.0, 1.0, 4.0, 3.0),
+        (187, 1983.0, 7.0, 1.0, 3.0, 2.0),
+        (188, 1982.0, 7.0, 1.0, 2.0, 1.0),
+        (189, 1981.0, 7.0, 1.0, 1.0, 0.0),
+    ];
+
+    /// One row of `LEAP_ROWS` per C line: at the start of the row `utc2gpst` adds the
+    /// row value, one second before it adds the value of the older row.
+    #[test]
+    fn utc_to_gps_at_every_leap_row() {
+        for (line, y, m, d, leap, older) in LEAP_ROWS {
+            let start = cal([y, m, d, 0.0, 0.0, 0.0]);
+            assert_eq!((start.utc_to_gps() - start), leap, "at, rtkcmn.c:{line}");
+            let before = start - 1.0;
+            assert_eq!(
+                (before.utc_to_gps() - before),
+                older,
+                "before, rtkcmn.c:{line}"
+            );
+        }
+        // Before the oldest row (rtkcmn.c:189) the time does not change.
+        let early = cal([1980.0, 1.0, 6.0, 0.0, 0.0, 0.0]);
+        assert_eq!(early.utc_to_gps(), early);
+    }
+
+    /// The same rows for `gpst2utc`: at GPST = start + leap the UTC is the start; two
+    /// seconds before that the older offset applies (the second before the start).
+    #[test]
+    fn gps_to_utc_at_every_leap_row() {
+        for (line, y, m, d, leap, _older) in LEAP_ROWS {
+            let start = cal([y, m, d, 0.0, 0.0, 0.0]);
+            let at = start + leap;
+            assert_eq!(at.gps_to_utc(), start, "at, rtkcmn.c:{line}");
+            let before = start + (leap - 2.0);
+            assert_eq!(before.gps_to_utc(), start - 1.0, "before, rtkcmn.c:{line}");
+        }
+    }
+
+    /// utest7, t_time.c:189-215: `gpst2utc` on seven times.
+    #[test]
+    fn utest7_gps_to_utc() {
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-14;
+        // t_time.c:191 ep0 and :201.
+        let t = cal([1980.0, 1.0, 6.0, 0.0, 0.0, 0.0]).gps_to_utc();
+        assert_eq!(t.to_calendar(), [1980.0, 1.0, 6.0, 0.0, 0.0, 0.0]);
+        // t_time.c:192 ep1 and :203.
+        let ep = cal([1992.0, 7.0, 1.0, 0.0, 0.0, 6.999999])
+            .gps_to_utc()
+            .to_calendar();
+        assert!(ep[..5] == [1992.0, 6.0, 30.0, 23.0, 59.0] && near(ep[5], 59.999999));
+        // t_time.c:193 ep2 and :205.
+        let t = cal([1992.0, 7.0, 1.0, 0.0, 0.0, 7.0]).gps_to_utc();
+        assert_eq!(t.to_calendar(), [1992.0, 7.0, 1.0, 0.0, 0.0, 0.0]);
+        // t_time.c:194 ep3 and :207.
+        let t = cal([1992.0, 7.0, 1.0, 0.0, 0.0, 8.0]).gps_to_utc();
+        assert_eq!(t.to_calendar(), [1992.0, 7.0, 1.0, 0.0, 0.0, 0.0]);
+        // t_time.c:195 ep4 and :209.
+        let ep = cal([2004.0, 12.0, 31.0, 23.0, 59.0, 59.999999])
+            .gps_to_utc()
+            .to_calendar();
+        assert!(ep[..5] == [2004.0, 12.0, 31.0, 23.0, 59.0] && near(ep[5], 46.999999));
+        // t_time.c:196 ep5 and :211.
+        let t = cal([2006.0, 1.0, 1.0, 0.0, 0.0, 0.0]).gps_to_utc();
+        assert_eq!(t.to_calendar(), [2005.0, 12.0, 31.0, 23.0, 59.0, 47.0]);
+        // t_time.c:197 ep6 and :213.
+        let t = cal([2038.0, 1.0, 1.0, 0.0, 0.0, 0.0]).gps_to_utc();
+        assert_eq!(t.to_calendar(), [2037.0, 12.0, 31.0, 23.0, 59.0, 42.0]);
+    }
+
+    /// utest8, t_time.c:217-230: `utc2gpst` then `gpst2utc` gives the input, every day from
+    /// 1980-01-06 up to 2010-12-31 (the loop of `t_time.c:224-227`).
+    #[test]
+    fn utest8_round_trip() {
+        let mut t0 = cal([1980.0, 1.0, 6.0, 0.0, 0.0, 0.0]);
+        let t1 = cal([2010.0, 12.0, 31.0, 23.0, 59.0, 59.999999]);
+        let mut days = 0;
+        while t0.secs() < t1.secs() {
+            let t3 = t0.utc_to_gps().gps_to_utc();
+            assert_eq!((t3.secs(), t3.frac()), (t0.secs(), t0.frac()), "day {days}");
+            t0 = t0 + SECS_PER_DAY as f64;
+            days += 1;
+        }
+        assert!(days > 11_000);
+    }
+
+    /// Two GPS times map to one UTC second around a leap second: the second 60 of UTC has
+    /// no value, as in `gpst2utc` (rtkcmn.c:1919-1923).
+    #[test]
+    fn gps_to_utc_leap_second_has_no_second_60() {
+        let a = cal([2017.0, 1.0, 1.0, 0.0, 0.0, 17.0]).gps_to_utc();
+        let b = cal([2017.0, 1.0, 1.0, 0.0, 0.0, 18.0]).gps_to_utc();
+        assert_eq!(a.to_calendar(), [2017.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(b.to_calendar(), [2017.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
+        let c = cal([2017.0, 1.0, 1.0, 0.0, 0.0, 16.0]).gps_to_utc();
+        assert_eq!(c.to_calendar(), [2016.0, 12.0, 31.0, 23.0, 59.0, 59.0]);
+    }
+
+    /// `bdt0` is 2006-01-01 00:00:00, rtkcmn.c:169; `bdt2time`, rtkcmn.c:1732-1740.
+    #[test]
+    fn bdt_week_zero_is_the_bdt_origin() {
+        let t = Time::from_bdt_week(0, 0.0).unwrap();
+        assert_eq!(t, cal([2006.0, 1.0, 1.0, 0.0, 0.0, 0.0]));
+        assert_eq!(t.secs(), BDT_EPOCH_SECS);
+        // One week and 1.5 s later; 604800 = 86400*7 (rtkcmn.c:1737).
+        let u = Time::from_bdt_week(1, 1.5).unwrap();
+        assert_eq!(u - t, 604801.5);
+        // Week 100 differs from week 1 by 99 weeks: a week is not a day.
+        let v = Time::from_bdt_week(100, 0.0).unwrap();
+        assert_eq!(v - t, 100.0 * 604800.0);
+    }
+
+    /// 2006-01-01 00:00 BDT = 2006-01-01 00:00 UTC (rtkcmn.c:1944): `bdt_to_gps` of it is
+    /// `utc_to_gps` of the same calendar time, 14 s (rtkcmn.c:176 and 1960).
+    #[test]
+    fn bdt_to_gps_agrees_with_leap_table() {
+        let bdt = Time::from_bdt_week(0, 0.0).unwrap();
+        let utc = cal([2006.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(bdt.bdt_to_gps(), utc.utc_to_gps());
+        assert_eq!(bdt.bdt_to_gps() - bdt, 14.0);
+        // The other direction, rtkcmn.c:1950; round trip of both.
+        assert_eq!(bdt.gps_to_bdt() - bdt, -14.0);
+        assert_eq!(bdt.bdt_to_gps().gps_to_bdt(), bdt);
+        assert_eq!(bdt.gps_to_bdt().bdt_to_gps(), bdt);
+    }
+
+    /// `bdt2time` sets the seconds to 0 in C for |sow| > 1E9: rtkcmn.c:1736.
+    #[test]
+    fn bdt_week_sow_out_of_range_is_error() {
+        assert_eq!(Time::from_bdt_week(0, 2e9), Err(Error::InvalidTime));
+        assert_eq!(Time::from_bdt_week(0, -2e9), Err(Error::InvalidTime));
+        assert_eq!(Time::from_bdt_week(0, 1e9 + 1.0), Err(Error::InvalidTime));
+        assert_eq!(Time::from_bdt_week(0, f64::NAN), Err(Error::InvalidTime));
+        assert_eq!(
+            Time::from_bdt_week(0, f64::INFINITY),
+            Err(Error::InvalidTime)
+        );
+        // The limits themselves are accepted (rtkcmn.c:1736 tests `<-1E9||1E9<`).
+        assert!(Time::from_bdt_week(0, 1e9).is_ok());
+        assert!(Time::from_bdt_week(0, -1e9).is_ok());
+        assert!(Time::from_bdt_week(i32::MAX, 0.0).is_ok());
+    }
+
+    /// `adjday`, rinex.c:169-175: the window is exactly half a day; both directions.
+    #[test]
+    fn adjust_day_window_and_directions() {
+        let r = cal([2020.0, 6.0, 15.0, 12.0, 0.0, 0.0]);
+        // t - t0 = -43200: not below the limit (rinex.c:172), no change.
+        assert_eq!((r - 43200.0).adjust_day(r), r - 43200.0);
+        // t - t0 = -43201: one day forward (rinex.c:172).
+        assert_eq!((r - 43201.0).adjust_day(r), r - 43201.0 + 86400.0);
+        // t - t0 = +43200: no change (rinex.c:173).
+        assert_eq!((r + 43200.0).adjust_day(r), r + 43200.0);
+        // t - t0 = +43201: one day back (rinex.c:173).
+        assert_eq!((r + 43201.0).adjust_day(r), r + 43201.0 - 86400.0);
+        assert_eq!(r.adjust_day(r), r);
+        // It moves by one day only, as C does (not to the nearest day).
+        assert_eq!((r + 200000.0).adjust_day(r), r + 200000.0 - 86400.0);
+    }
+
+    /// The BeiDou origin as a calendar time.
+    #[test]
+    fn bdt_epoch_constant() {
+        assert_eq!(
+            BDT_EPOCH_SECS,
+            cal([2006.0, 1.0, 1.0, 0.0, 0.0, 0.0]).secs()
+        );
     }
 }
