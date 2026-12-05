@@ -179,9 +179,10 @@ const URA_MAX_VALUE: f64 = 6144.0;
 
 /// Group delay of a satellite as the broadcast message gives it (s).
 ///
-/// C keeps these values in the array `tgd[]` of `eph_t`, and the meaning of each slot
-/// depends on the system (`decode_eph`, `src/rinex.c:1197`). This type names the
-/// values by their meaning. A variant is chosen by the system of the record.
+/// For the Kepler systems C keeps these values in the array `tgd[]` of `eph_t`, and the
+/// meaning of each slot depends on the system (`decode_eph`, `src/rinex.c:1197`). GLONASS
+/// has its own field `dtaun` in `geph_t` (`decode_geph`, `src/rinex.c:1354`). This type
+/// names the values by their meaning. A variant is chosen by the system of the record.
 ///
 /// More variants can be added, so a `match` on this type needs a wildcard arm.
 #[non_exhaustive]
@@ -206,9 +207,9 @@ pub enum GroupDelay {
     /// GLONASS group delay.
     Glonass {
         /// The value `dtaun` of the record (s): the time difference between the L2 and
-        /// the L1 signal. C takes `-dtaun * CLIGHT` as the group delay (`gettgd`,
-        /// `src/pntpos.c:86`). `None` when the record has no value (a file before
-        /// RINEX 3.05); C then uses 0.
+        /// the L1 signal. C takes the negative of `dtaun` times the speed of light as
+        /// the group delay (`gettgd`, `src/pntpos.c:86`). `None` when the record has no
+        /// value (a file before RINEX 3.05); C then uses 0.
         dtaun: Option<f64>,
     },
 }
@@ -305,7 +306,9 @@ pub struct Ephemeris {
 pub struct SatPosition {
     /// Satellite position in ECEF (m).
     pub position: [f64; 3],
-    /// Satellite clock bias with the relativity correction, without the group delay (s).
+    /// Satellite clock bias without the group delay (s). A Kepler record includes the
+    /// relativity correction; a GLONASS record has none (C `geph2pos`,
+    /// `src/ephemeris.c:369`).
     pub clock_bias: f64,
     /// Variance of the position and clock error (m^2).
     pub variance: f64,
@@ -618,7 +621,9 @@ pub struct SatState {
     /// transmission time and 1 ms later, divided by 1 ms, as in C `ephpos`
     /// (`src/ephemeris.c:587-588`).
     pub velocity: [f64; 3],
-    /// Satellite clock bias with the relativity correction, without the group delay (s).
+    /// Satellite clock bias without the group delay (s). A Kepler record includes the
+    /// relativity correction; a GLONASS record has none (C `geph2pos`,
+    /// `src/ephemeris.c:369`).
     pub clock_bias: f64,
     /// Satellite clock drift (s/s). It is the difference of the clock biases at the
     /// transmission time and 1 ms later, divided by 1 ms, as in C `ephpos`
@@ -629,8 +634,10 @@ pub struct SatState {
     /// Satellite health of the selected record; 0 is healthy.
     pub health: u32,
     /// Group delay of the first record of the satellite in the order of the store
-    /// (the earliest `ttr`), as C `gettgd` takes it (`src/pntpos.c:78-94`). It is not
-    /// the group delay of the record that [`Navigation::select`] chose for the time.
+    /// (the earliest `ttr`; for GLONASS the earliest `tof`), as C `gettgd` takes it
+    /// (`src/pntpos.c:78-94`). It is not the group delay of the record that
+    /// [`Navigation::select`] (for GLONASS [`Navigation::select_glonass`]) chose for the
+    /// time.
     ///
     /// For a store that grows during a live session (see [`Navigation::insert`]) it is
     /// the earliest record that the store holds at the time of the call.
@@ -811,8 +818,14 @@ impl Navigation {
     /// Adds one GLONASS record. It goes to its place in the order of C `cmpgeph`
     /// (`src/rtkcmn.c:3008-3013`): whole seconds of `tof`, then of `toe`, then the
     /// satellite; the order is stable and the seconds are compared exactly (known
-    /// difference K9, as in [`Navigation::new`]). A record after the records with an
+    /// difference K9, as in [`Navigation::new`]). A record goes after the records with an
     /// equal sort key.
+    ///
+    /// Known difference K9 from C. C `cmpgeph` casts the difference of the seconds of `tof`
+    /// (and of `toe`) to `int` (`src/rtkcmn.c:3010-3011`), which wraps for a difference of
+    /// 2^31 s or more, and C sorts with `qsort`, which is not stable
+    /// (`src/rtkcmn.c:3024`). This code compares the seconds exactly and keeps the order of
+    /// the input for equal sort keys.
     ///
     /// A record is a duplicate of a held record when both have the same satellite, the
     /// same whole seconds of `toe` and the same `svh`; of the two, the one that sorts
@@ -821,7 +834,8 @@ impl Navigation {
     /// `uniqgeph`. C `uniqgeph` compares each record only with the last record that it
     /// kept (`src/rtkcmn.c:3026-3031`); two duplicates with any record between them that C
     /// kept both stay in C, and only the earlier one stays here. So the list does not
-    /// depend on the order in which the records are added.
+    /// depend on the order in which the records are added, with the exception of records
+    /// that have equal sort keys: see [`Navigation::new`].
     ///
     /// [`Navigation::new`] takes no GLONASS records; a decoder adds them with this
     /// function, and [`Navigation::merge`] joins two containers with the same rule.
@@ -861,7 +875,7 @@ impl Navigation {
         }
     }
 
-    /// The records after sorting and removal of duplicates.
+    /// The Kepler records after sorting and removal of duplicates.
     pub fn ephemerides(&self) -> &[Ephemeris] {
         &self.ephemerides
     }
@@ -958,9 +972,13 @@ impl Navigation {
     /// that [`Navigation::select_glonass`] chooses for a time.
     ///
     /// Gives `None` for a satellite that has no GLONASS record and for a satellite of
-    /// another system. C then uses the channel of the header line `GLONASS SLOT / FRQ #`
-    /// (`src/rtkcmn.c:780-782`); the container does not hold it.
+    /// another system, also when a record with that satellite was inserted (C tests the
+    /// system, `src/rtkcmn.c:772`). C then uses the channel of the header line
+    /// `GLONASS SLOT / FRQ #` (`src/rtkcmn.c:780-782`); the container does not hold it.
     pub fn glonass_channel(&self, satellite: Satellite) -> Option<i32> {
+        if satellite.system() != System::Glonass {
+            return None;
+        }
         self.glonass
             .iter()
             .find(|held| held.satellite == satellite)
@@ -976,8 +994,8 @@ impl Navigation {
     /// those of C: the transmission time `t = time - pseudorange / CLIGHT`; the clock
     /// bias `dt` of [`Ephemeris::clock_bias`] at `t`; `t = t - dt`; then
     /// [`Ephemeris::position`] at `t` and 1 ms later, which give the velocity and the
-    /// clock drift. One selection serves all steps; C selects
-    /// several times with the same arguments and gets the same record.
+    /// clock drift (this is the path of a Kepler record; GLONASS is below). One selection
+    /// serves all steps; C selects several times with the same arguments and gets the same record.
     ///
     /// The group delay is the one of the first record of the satellite in the order of
     /// the store, as C `gettgd` takes it; see [`SatState::group_delay`].
@@ -986,11 +1004,14 @@ impl Navigation {
     /// [`GlonassEphemeris::clock_bias`] for the transmission time and
     /// [`GlonassEphemeris::position`] for the position (C `ephclk` and `ephpos`,
     /// `src/ephemeris.c:534-538` and `571-577`); its `variance` is 25 m^2. A GLONASS record
-    /// with `|taun| > 1` gives no state (`src/ephemeris.c:536`).
+    /// whose absolute `taun` is above 1 gives no state (`src/ephemeris.c:536`). The GLONASS
+    /// lists are searched for a GLONASS satellite only; a [`GlonassEphemeris`] that holds
+    /// another satellite is never used, and the Kepler list is not searched for GLONASS.
     ///
-    /// Gives `None` when [`Navigation::select`] finds no record, when the record has
-    /// `a <= 0` and for SBAS. A pseudorange that is NaN or infinite
-    /// gives a state with NaN values; the function does not panic.
+    /// Gives `None` when [`Navigation::select`] (for a GLONASS satellite
+    /// [`Navigation::select_glonass`]) finds no record, when a GLONASS record has an absolute
+    /// `taun` above 1, when a Kepler record has `a <= 0` and for SBAS. A pseudorange that
+    /// is NaN or infinite gives a state with NaN values; the function does not panic.
     ///
     /// C `satposs` takes the first non-zero pseudorange of the satellite and gives no
     /// state for a satellite that has none (`src/ephemeris.c:797-801`). This function
@@ -2176,14 +2197,8 @@ mod tests {
         let state = nav
             .satellite_state(sat_of(case.satellite), epoch, case.pr)
             .unwrap();
-        let position = state
-            .position
-            .iter()
-            .zip(&case.rs)
-            .map(|(got, want)| (got - want).abs())
-            .fold(0.0, f64::max);
         (
-            position,
+            axis_difference(&state.position, &case.rs),
             (state.clock_bias * 1e9 - case.dts).abs(),
             (state.variance - case.var).abs(),
         )
@@ -2862,25 +2877,21 @@ mod tests {
         Satellite::new(System::Glonass, prn).unwrap()
     }
 
-    /// A GLONASS record with plain values for the tests of rules. `id` is stored in
-    /// `iode`. The orbit is the one of the file record R15 at 00:15 (file line 133).
+    /// A GLONASS record for the tests of rules. `id` is stored in `iode`. The orbit and the
+    /// other values are those of the file record R15 at 00:15 (file lines 133 to 136),
+    /// mapped by `decode_glonass`; the satellite, `iode`, `toe`, `tof` and the channel
+    /// (1) are set by the arguments, and `taun` and `gamn` are 0, so that a test of
+    /// the clock sets the values it needs.
     fn glonass_plain(prn: u8, id: i32, toe: Time, tof: Time) -> GlonassEphemeris {
         GlonassEphemeris {
             satellite: glo(prn),
             iode: id,
             channel: 1,
-            svh: 0,
-            sva: None,
-            age: 0,
-            flags: None,
             toe,
             tof,
-            position: [-1.739834082031e7, 1.591049316406e7, -9.738991210938e6],
-            velocity: [-1076.172828674, 801.7272949219, 3225.961685181],
-            acceleration: [-4.656612873077e-3, -1.862645149231e-3, -9.313225746155e-4],
             taun: 0.0,
             gamn: 0.0,
-            dtaun: None,
+            ..decode_glonass(&L133)
         }
     }
 
@@ -2920,7 +2931,8 @@ mod tests {
         assert_eq!((r15.sva, r15.flags, r15.dtaun), (None, None, None));
         assert_eq!(decode_glonass(&L149).channel, -7);
         assert_eq!(decode_glonass(&L137).channel, 4);
-        // the record of the next toc: 00:45:00, `data[2]` = 174600 is 00:16:... of the day
+        // the record of the next toc: 00:45:00, `data[2]` = 174600 is 00:30:00 of the day
+        // (174600 - 2 * 86400 = 1800)
         let next = decode_glonass(&L569);
         assert_eq!(next.toe - r15.toe, 1800.0);
         assert_eq!(next.iode, 15);
@@ -3159,8 +3171,8 @@ mod tests {
     }
 
     /// Outcome rule 4, source `ephclk`, `src/ephemeris.c:536`: a record with
-    /// `fabs(taun) > 1` gives no clock, so no state; `|taun|` = 1 gives a state. Both
-    /// signs. The record that the `selgeph` rule picks is the one that is tested: a
+    /// `if (fabs(geph->taun) > 1) return 0;` gives no clock, so no state; `|taun|` = 1 gives
+    /// a state. Both signs. The record that the `selgeph` rule picks is the one that is tested: a
     /// second record of the same satellite with a good `taun` is farther away.
     #[test]
     fn glonass_clock_check_rejects_taun_above_one() {
@@ -3208,11 +3220,77 @@ mod tests {
         assert_eq!(glonass_ids(&nav), vec![2, 3, 5, 4, 1, 7, 6]);
     }
 
-    /// Outcome rule 5, source `uniqgeph`, `src/rtkcmn.c:3027-3029`: the same satellite and
-    /// `toe` with another `svh` are two records, both kept in the order of `tof`; with
-    /// an equal `svh` one is kept, the one with the earlier `tof`, for both orders of the
-    /// input. A `toe` that differs by a whole second is another record; one that differs
-    /// by a fraction only is the same.
+    /// Known difference K9 for GLONASS (rule R13), source `cmpgeph`, `src/rtkcmn.c:3010-3011`:
+    /// C returns `(int)(q1->tof.time - q2->tof.time)` and the same for `toe`, which wraps for
+    /// a difference of 2^31 s or more, and `uniqgeph` sorts with `qsort`
+    /// (`src/rtkcmn.c:3024`), which is not stable. Records A and B have a `tof` that is
+    /// 4000 weeks apart (4000 * 604800 = 2_419_200_000 s); C would cast the difference
+    /// to -1_875_767_296 and sort B before A. This code sorts A before B, for the input B,
+    /// A. The same holds for two records with an equal `tof` and a `toe` 4000 weeks apart.
+    /// Records with equal sort keys and another `svh` keep the order of the input.
+    #[test]
+    fn glonass_k9_sort_is_stable_and_exact() {
+        let far = Time::from_gps_week(1316 + 4000, 0.0).unwrap();
+        assert!(far - week_time(0.0) > f64::from(i32::MAX));
+        let toe = week_time(100.0);
+        let a = glonass_plain(5, 1, toe, week_time(0.0));
+        let mut b = glonass_plain(5, 2, toe, far);
+        b.svh = 4; // another key, so that B is not a duplicate of A
+        for order in [[b.clone(), a.clone()], [a.clone(), b.clone()]] {
+            let mut nav = Navigation::new(Vec::new(), None);
+            for eph in order {
+                nav.insert_glonass(eph);
+            }
+            assert_eq!(glonass_ids(&nav), vec![1, 2]);
+        }
+        let c = glonass_plain(6, 3, week_time(0.0), week_time(50.0));
+        let d = glonass_plain(6, 4, far, week_time(50.0));
+        let mut nav = Navigation::new(Vec::new(), None);
+        nav.insert_glonass(d);
+        nav.insert_glonass(c);
+        assert_eq!(glonass_ids(&nav), vec![3, 4]);
+
+        // equal sort keys (the key does not hold `svh`): the order of the input stays
+        let mut e = glonass_plain(7, 5, toe, week_time(60.0));
+        e.svh = 4;
+        let f = glonass_plain(7, 6, toe, week_time(60.0));
+        let mut nav = Navigation::new(Vec::new(), None);
+        nav.insert_glonass(e);
+        nav.insert_glonass(f);
+        assert_eq!(glonass_ids(&nav), vec![5, 6]);
+    }
+
+    /// A `GlonassEphemeris` that holds a satellite of another system is never used:
+    /// `glonass_channel` and `select_glonass` give `None` for it (C tests the system,
+    /// `src/rtkcmn.c:772`), and `satellite_state` of that satellite takes the Kepler list
+    /// only, with the group delay of the first Kepler record, not of the record in the
+    /// GLONASS list. A GLONASS satellite that has no such record gives no state.
+    #[test]
+    fn glonass_record_with_another_system_is_not_used() {
+        let toe = week_time(100_000.0);
+        let mut odd = glonass_plain(5, 1, toe, week_time(10.0));
+        odd.satellite = gps(5);
+        odd.dtaun = Some(9e-9);
+        let mut nav = Navigation::new(Vec::new(), None);
+        nav.insert_glonass(odd);
+        assert_eq!(nav.glonass_ephemerides().len(), 1);
+        assert_eq!(nav.glonass_channel(gps(5)), None);
+        assert!(nav.select_glonass(gps(5), toe).is_none());
+        assert!(nav.satellite_state(gps(5), toe, 2.0e7).is_none());
+        assert!(nav.satellite_state(glo(5), toe, 2.0e7).is_none());
+        let mut kepler = plain(5, 2, toe, week_time(10.0));
+        kepler.group_delay = GroupDelay::Tgd(1e-8);
+        nav.insert(kepler);
+        let state = nav.satellite_state(gps(5), toe, 2.0e7).unwrap();
+        assert_eq!(state.group_delay, GroupDelay::Tgd(1e-8));
+        assert_eq!(nav.glonass_channel(gps(5)), None);
+    }
+
+    /// Outcome rule 5, the key of `uniqgeph` (`src/rtkcmn.c:3027-3029`) with the rule D11:
+    /// the same satellite and `toe` with another `svh` are two records, both kept in the
+    /// order of `tof`; with an equal `svh` one is kept, the one with the earlier `tof`,
+    /// for both orders of the input. A `toe` that differs by a whole second is another
+    /// record; one that differs by a fraction only is the same.
     #[test]
     fn glonass_duplicates_follow_the_key_of_uniqgeph() {
         let toe = week_time(5000.0);
@@ -3231,7 +3309,10 @@ mod tests {
             for eph in order {
                 nav.insert_glonass(eph.clone());
             }
-            // `c` is a duplicate of `a`, `e` of `a` (the same whole second of `toe`)
+            // `c` and `e` have the key of `a` (same satellite, whole second of `toe`, `svh`),
+            // so this code removes them (rule D11). C keeps all 5 records: it compares each
+            // record only with the last kept record (`src/rtkcmn.c:3027-3030`), and `b`
+            // or `d` is between them. The expected list is the D11 rule, not the C result.
             assert_eq!(glonass_ids(&nav), vec![1, 2, 4]);
         }
     }
@@ -3475,14 +3556,16 @@ mod tests {
         let mut nav = Navigation::new(Vec::new(), None);
         assert!(nav.satellite_state(glo(5), toe, 2.0e7).is_none());
         assert!(nav.glonass_ephemerides().is_empty());
+        // a Kepler record that holds a GLONASS satellite is never used
+        nav.insert(with_satellite(plain(5, 1, toe, toe), "R05"));
+        assert!(nav.satellite_state(glo(5), toe, 2.0e7).is_none());
         nav.insert_glonass(broken);
-        // NaN `taun` does not pass the C test `fabs(taun) > 1`: a state with NaN values
+        // NaN `taun` does not fail the C test `fabs(geph->taun) > 1`: a state with NaN values
         let state = nav.satellite_state(glo(5), toe, 2.0e7).unwrap();
         assert!(state.position.iter().all(|x| x.is_nan()));
         let state = nav.satellite_state(glo(5), toe, f64::NAN);
         assert!(state.is_none() || state.unwrap().position.iter().all(|x| x.is_nan()));
         assert!(nav.satellite_state(gps(5), toe, 2.0e7).is_none());
-        // a Kepler record of a GLONASS satellite gives no Kepler state
         assert!(nav.select(glo(5), toe).is_none());
     }
 }

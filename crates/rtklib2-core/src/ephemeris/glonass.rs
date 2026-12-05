@@ -142,9 +142,10 @@ impl GlonassEphemeris {
     /// Satellite clock bias (s) at `time`, as C `geph2clk` (`src/ephemeris.c:331-347`)
     /// gives it. `time` is the time by the satellite clock (GPS time).
     ///
-    /// The clock bias is `-taun + gamn * t` with `t = time - toe`, and `t` itself is
-    /// found by two iterations `t = ts - (-taun + gamn * t)`, as in C. There is no
-    /// relativity term. A value that is not finite in `time` or in the clock terms gives
+    /// The clock bias is `-taun + gamn * t`. Here `t` starts as `time - toe` and is
+    /// replaced two times by `time - toe` minus the clock bias of the current `t`, as in
+    /// C. There is no relativity term. A value that is not finite in `time` or in the clock
+    /// terms gives
     /// a result that is not finite; the function does not panic.
     pub fn clock_bias(&self, time: Time) -> f64 {
         let ts = time - self.toe;
