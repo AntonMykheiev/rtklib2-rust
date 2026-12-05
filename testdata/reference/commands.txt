@@ -160,3 +160,294 @@ Run spp_gps_0759_trace
               rnx2rtkp.trace in the working folder. With -x the program opens it before
               it opens the trace file of the output. Delete rnx2rtkp.trace from the
               working folder after the run.
+
+
+7. Tool for the Hatanaka files (outside the repository)
+
+The observation files of Geoscience Australia are stored as gzip and Hatanaka
+(Compact RINEX, .crx.gz). To get plain RINEX, section 8 uses CRX2RNX of RNXCMP 4.2.0
+by the Geospatial Information Authority of Japan (GSI). The tool is not in the
+repository. It is local, in <tools>/rnxcmp-4.2.0/ (any new empty folder outside the
+repository; <tools> is a placeholder).
+
+Kind:       source archive, built on this host. It is not a binary.
+URL:        https://terras.gsi.go.jp/ja/crx2rnx/RNXCMP_4.2.0_src.tar.gz
+Downloaded: 2026-12-05
+Archive:    34753 bytes, SHA-256 9a452d2908a27c5b3152cc424e048847221c065e97f6b1f1a585c7b0c34fbace
+License:    https://terras.gsi.go.jp/ja/crx2rnx/LICENSE.txt (1102 bytes). It says:
+            "Copyright (c) 2007 Geospatial Information Authority of Japan All rights
+            reserved." The Terms of Use of the GSI website apply to the use,
+            modification and redistribution of the software (public data license
+            PDL 1.0; the website asks for a source citation). The user must cite
+            the reference when the user modifies the software or combines it with
+            other software and distributes it. The reference is: Hatanaka, Y. (2008),
+            A Compression Format and Tools for GNSS Observation Data, Bulletin of the
+            Geospatial Information Authority of Japan, 55, 21-30. This project only
+            runs the tool. It does not store, change or distribute the tool.
+
+Commands (the working folder is <tools>/rnxcmp-4.2.0/):
+
+  curl -fL -o RNXCMP_4.2.0_src.tar.gz https://terras.gsi.go.jp/ja/crx2rnx/RNXCMP_4.2.0_src.tar.gz
+  tar xzf RNXCMP_4.2.0_src.tar.gz
+  cc -O2 -o CRX2RNX RNXCMP_4.2.0_src/source/crx2rnx.c
+
+The build prints one linker warning about the alignment of a data section, and no
+other message. The version text is in the help message (CRX2RNX -h, on stderr, exit
+code 1). Its last line is:
+
+      [version : ver.4.2.0]
+
+Same compiler as section 3 (Apple clang 21.0.0).
+
+
+8. Input files of the multi-system data set (station STR1)
+
+Station STR1 (IGS name STR100AUS), Mount Stromlo, Canberra, Australia. Receiver
+SEPT POLARX5, firmware 5.7.0, antenna ASH701945C_M NONE (from the RINEX header).
+Day 2026-10-27, day of year 300.
+
+Attribution (Creative Commons Attribution 4.0 International):
+  (c) Commonwealth of Australia (Geoscience Australia) 2026
+  License: https://creativecommons.org/licenses/by/4.0/
+  The terms page https://www.ga.gov.au/copyright (read on 2026-12-05) says: "All
+  material on this website is licensed under the Creative Commons Attribution 4.0
+  International Licence", and "If copying the licensed material, you must give
+  attribution to" the text above. The page of the GNSS data archive
+  (https://www.ga.gov.au/scientific-topics/positioning-navigation/positioning-australia/geodesy/gnss-networks/data-and-site-logs)
+  says that the data of the archive is available under the Creative Commons
+  Attribution 3.0 Australia Licence. Both licenses allow copying and redistribution
+  with attribution. This project uses the 4.0 license.
+Citation of the IGS: the data comes from the network of the International GNSS
+  Service (IGS). The IGS "Data and Product Disclaimer and Terms of Use" of 5 August
+  2020 (https://igs.org/wp-content/uploads/2020/09/IGS-Data-and-Product-Disclaimer-and-Terms-of-Use-200805.pdf)
+  says: "By accessing data, products, and any other information from the IGS, users
+  agree to appropriately cite and attribute these resources to providers and their
+  sponsors, acknowledgment of IGS and its contributing organizations". It also says
+  that the data is provided without any guarantee. Data of the station STR1: provider
+  Geoscience Australia (GA) for the IGS.
+Changes: the files are unpacked (gzip, and Hatanaka for the observation file) and are
+  not changed in any other way.
+
+Download and unpack. <data> is a new empty folder outside the repository. All files
+are fetched as bytes:
+
+  curl -fL -o <data>/STR100AUS_R_20263000000_01H_30S_MO.crx.gz https://ga-gnss-data-rinex-v1.s3.amazonaws.com/public/hourly/2026/300/00/STR100AUS_R_20263000000_01H_30S_MO.crx.gz
+  curl -fL -o <data>/STR100AUS_R_20263000000_01D_MN.rnx.gz https://ga-gnss-data-rinex-v1.s3.amazonaws.com/public/daily/2026/300/STR100AUS_R_20263000000_01D_MN.rnx.gz
+  gunzip -k <data>/STR100AUS_R_20263000000_01H_30S_MO.crx.gz
+  <tools>/rnxcmp-4.2.0/CRX2RNX <data>/STR100AUS_R_20263000000_01H_30S_MO.crx
+  gunzip -k <data>/STR100AUS_R_20263000000_01D_MN.rnx.gz
+
+gunzip is Apple gzip 487.0.1. CRX2RNX is the tool of section 7; it writes the file
+with the extension .rnx next to the .crx file. Date of download: 2026-12-05. Every
+command ended with exit code 0.
+
+Downloaded files:
+  STR100AUS_R_20263000000_01H_30S_MO.crx.gz   252429 bytes
+      SHA-256 189cec582938a51123b4688efa34c485d4ba03076ed37876f287b2ec758acec1
+      unpacked by gunzip: .crx, 612233 bytes,
+      SHA-256 bd4fafbd6e62a39a5595fc8928b563fb9e62511d0f8798c9b497c20ebb6059ed
+  STR100AUS_R_20263000000_01D_MN.rnx.gz       358589 bytes
+      SHA-256 8c6278c9bc21a141b82f95f2df6cd4a766691f6b13dead409ecec5ab8946f765
+
+Stored files (the exact output of the unpack steps):
+
+testdata/rinex/STR100AUS_R_20263000000_01H_30S_MO.rnx
+  Size:    2034390 bytes, 6576 lines, line ends LF
+  SHA-256: ba8b8c857f18cb25069b69268bad570f3655860e7a3fa4b27ac9db9c2ab5cad0
+  Header:  RINEX version 3.04, OBSERVATION DATA, mixed (M). Program ssrcrin-16.3.0x.
+           Time system of the epochs: GPS (TIME OF FIRST OBS 2026 10 27 0 0 0.0
+           GPS). Systems with observation types: G, E, R, C, J and I (GPS, Galileo,
+           GLONASS, BeiDou, QZSS, NavIC). Interval 30 s; 120 epochs, the first at
+           2026-10-27 00:00:00 and the last at 00:59:30 (GPST).
+  Records (one per satellite and epoch, 6398 in all): G 1345, R 1127, E 920, J 720,
+           C 2166, I 120. QZSS has the satellites J02, J03, J04, J07, J08, J09 in
+           every epoch. BeiDou has the satellite C56 in every epoch.
+
+testdata/rinex/STR100AUS_R_20263000000_01D_MN.rnx
+  Size:    1901070 bytes, 25940 lines, line ends LF
+  SHA-256: f3c38e63e75ee58abdaf0b27eea80267d085864b1a4333042b4a250158ef31a8
+  Header:  RINEX version 3.04, N: GNSS NAV DATA, M: MIXED. Program ssrcrin-16.3.0x.
+           Leap seconds 18. The header has no time system line.
+  Records (first lines of a record): G 185, R 450, E 2230, C 458, J 132, I 12.
+           The first record is G13 with the time of clock 2026-10-27 02:00:00 and
+           the last is R03 with 23:45:00 (the time system of each record is the one
+           of its satellite system, as the RINEX 3.04 standard says).
+
+testdata/rinex/brdc0910.09g
+  Source:  test/data/rinex/brdc0910.09g at the reference commit
+  Origin:  CDDIS, IGS broadcast ephemeris file (from the RINEX header). It comes
+           with RTKLIB-EX under its BSD 2-Clause license.
+  Size:    292407 bytes, line ends LF. It is a byte copy of the source file.
+  SHA-256: 8b2dda66745730d3d632ec276bced539430178223173d0589c1617a4d820e48a
+  Header:  RINEX version 2.01, GLONASS NAV DATA, leap seconds 15, "CORR TO SYSTEM
+           TIME" 2009 4 1. 912 GLONASS records (4 lines each).
+
+Why the navigation file of the station and not the merged file of the IGS: the merged
+broadcast file BRDC00IGS_R_20263000000_01D_MN.rnx.gz is at
+https://ga-gnss-data-rinex-v1.s3.amazonaws.com/public/daily/2026/300/BRDC00IGS_R_20263000000_01D_MN.rnx.gz
+(1313118 bytes, SHA-256 db176dafb1b03df705d39a2ed73396772a1f245542d8073590ca388becdadbf3).
+Unpacked it is 11693686 bytes. With the observation file the data set would be
+13728076 bytes, more than the limit of 10 MB, so the file of the station is used (the
+rule of the record). The merged file is not stored. The hour 00 has the satellites of
+all five systems in every epoch (section 9, run spp_multi_str1_trace), so no later
+hour was needed.
+
+The observation file of the rover STR1 has 6398 records, and the stored data set
+(both files) is 3935460 bytes. The folder testdata/ is about 5.3 MB (du -sk).
+
+
+9. Runs on the multi-system data set
+
+The working folder is the repository root. <bin>, <out> and the line ends are as in
+section 4. NAV and OBS are:
+
+  OBS = testdata/rinex/STR100AUS_R_20263000000_01H_30S_MO.rnx
+  NAV = testdata/rinex/STR100AUS_R_20263000000_01D_MN.rnx
+
+-sys is a list separated by commas (G,R,E,J,C): the program stops reading the list at
+the first letter that has no comma after it, so -sys GREJC would give GPS only.
+Satellite systems: G GPS, R GLONASS, E Galileo, J QZSS, C BeiDou. The satellites of
+NavIC (I) are in the observation file. They are read, and then the program leaves them
+out, because I is not in the list of -sys. The satellite C56 of BeiDou is read by no
+run: the program has the BeiDou numbers 1 to 50 only (MAXPRNCMP 50 in src/rtklib.h),
+so decode_obsdata in src/rinex.c rejects it ("unsupported sat").
+
+Run spp_multi_str1
+  Purpose:    single point positioning with five systems, all epochs, other options
+              at the defaults of rnx2rtkp.
+  Command:    <bin>/rnx2rtkp -p 0 -sys G,R,E,J,C -o <out>/spp_multi_str1.pos OBS NAV
+  Stored:     testdata/reference/spp_multi_str1.pos, 120 solution lines (one per
+              epoch), all with Q=5, ns from 33 to 37.
+              SHA-256 06ee9467e985e9097c2b3e2023dc9978aca10e5faf402834f0fff492fafcb427
+  Not stored: <out>/spp_multi_str1_events.pos (header lines only, as in section 6).
+
+Run spp_multi_str1_trace
+  Purpose:    the same run with the trace on (-x 4).
+  Command:    <bin>/rnx2rtkp -x 4 -p 0 -sys G,R,E,J,C -o <out>/spp_multi_str1.pos OBS NAV
+  Filter:     grep -E '^(4 readrnxobs: nobs=|4 uniqeph: n=|4 uniqgeph: ng=|3 satposs : teph=|4 satposs: |2 [0-9:.]+: point pos error)' <out>/spp_multi_str1.pos.trace > testdata/reference/spp_multi_str1_trace.txt
+  Stored:     testdata/reference/spp_multi_str1_trace.txt. It is the exact output of
+              the filter, not edited. 6094 lines, line ends LF, 824576 bytes.
+              SHA-256 979ea19a7a37710fd6378c647c8655c038b1a010e86a57ac16eeabc6bd020f37
+  Not stored: the full trace (19723186 bytes, with run times in it), and rnx2rtkp.trace
+              in the working folder (delete it after the run). The .pos of this run
+              is byte equal to the stored spp_multi_str1.pos.
+
+  Counts in the file:
+              1 line "4 readrnxobs: nobs=6278 stat=1"
+              1 line "4 uniqeph: n=3010"
+              1 line "4 uniqgeph: ng=450"
+              120 lines "3 satposs", one per epoch, 00:00:00 to 00:59:30
+              5971 lines "4 satposs"
+              0 lines "2 ... point pos error" (all 120 epochs have a solution)
+  "4 satposs" lines per system (lines, and epochs with at least one line of 120):
+              G 1287 lines, 120 epochs
+              R 1126 lines, 120 epochs
+              E  818 lines, 120 epochs
+              J  720 lines, 120 epochs
+              C 2020 lines, 120 epochs
+  The system of a line comes from the satellite number (see below).
+
+  Order of the lines: the same as in section 6: first "readrnxobs", "uniqeph" and
+  "uniqgeph", then one block per epoch ("3 satposs" line, then its "4 satposs" lines).
+  A satellite without a pseudorange, a clock or an ephemeris has no "4 satposs" line.
+
+  Satellite numbers of the program in the "4 satposs" lines (src/rtkcmn.c, function
+  satno, with the defines of the build): GPS 1 to 32 is the PRN. GLONASS is 32 plus the
+  slot number (33 to 59). Galileo is 59 plus the PRN (60 to 95). QZSS is the PRN minus
+  97 (PRN 193 is 96; 96 to 105). BeiDou is 105 plus the PRN (106 to 155). NavIC is 155
+  plus the PRN. The data of this set has no SBAS satellite.
+
+  Kept line kinds. The kinds (b) to (e) are as in section 6; the changes are named.
+  (a) 4 readrnxobs: nobs=<int> stat=<int>
+              As in section 6. Here nobs=6278 is the 6398 records of the file minus
+              the 120 records of C56. It still has the 120 records of NavIC.
+              Source: readrnxobs in src/rinex.c.
+  (b) 4 uniqeph: n=<int>
+              As in section 6. n is the number of broadcast ephemerides of GPS,
+              Galileo, QZSS, BeiDou and NavIC (not GLONASS) after sort and removal of
+              doubles. The file has 3017 such records (G 185, E 2230, C 458, J 132,
+              I 12); the program keeps 3010. The 7 that are gone were not examined.
+              Source: uniqeph in src/rtkcmn.c.
+  (b2) 4 uniqgeph: ng=<int>
+              ng: the number of GLONASS broadcast ephemerides (geph_t) after sort and
+              removal of doubles. Here 450, the number of R records of the file.
+              Source: uniqgeph in src/rtkcmn.c.
+  (c) 3 satposs : teph=<yyyy/mm/dd hh:mm:ss.sss> n=<int> ephopt=<int>
+              As in section 6. teph is GPS time. n is the number of satellite records
+              of the epoch after the program kept only the systems of -sys (the
+              filter on navsys in the function that calls pntpos, src/postpos.c).
+              So n is 50 for the first epoch, which has 52 records: the NavIC
+              record and the record of C56 are not in it. The sum of n over the 120
+              epochs is 6158 (6278 minus the 120 NavIC records).
+              Source: satposs in src/ephemeris.c.
+  (d) 4 satposs: <sat>,time=<f> dt=<f> pr=<f> rs=<x> <y> <z> dts=<f> var=<f>
+              As in section 6: sat is the number of the program (see above), time is
+              the fraction of the second of the transmission time in s, dt the
+              satellite clock correction in s, pr the pseudorange in m, rs the
+              position in m (ECEF), dts the clock bias in ns and var the variance in
+              m2. The field widths are as in section 6. For GLONASS, Galileo, QZSS
+              and BeiDou the C program uses the ephemeris of the system (function
+              satpos in src/ephemeris.c).
+              Source: satposs in src/ephemeris.c.
+  (e) 2 <hh:mm:ss.ss>: point pos error (<message>)
+              As in section 6. This file has no line of this kind.
+              Source: errmsg in src/rtkpos.c, valsol in src/pntpos.c.
+
+Run spp_nogps_str1
+  Purpose:    single point positioning without GPS. In this case the C program keeps
+              the clock state of GPS at 0.
+  Command:    <bin>/rnx2rtkp -p 0 -sys R,E,J,C -o <out>/spp_nogps_str1.pos OBS NAV
+  Stored:     testdata/reference/spp_nogps_str1.pos, 120 solution lines, all with
+              Q=5, ns from 25 to 28.
+              SHA-256 e6f0eebe9f2f3bc8a1701f4b89b68547986142e8fe7d5ad0431666e4b83560c9
+  Not stored: <out>/spp_nogps_str1_events.pos (header lines only).
+
+Run spp_vel_str1
+  Purpose:    the run spp_multi_str1 with the output of the receiver velocity.
+  Option file: testdata/reference/spp_vel.conf, two lines (line ends LF):
+                out-outvel         =on
+                out-timeform       =tow
+              -k loads the file after it sets all options to the defaults of the
+              library. Its default time format is hms, so the file sets tow.
+  Command:    <bin>/rnx2rtkp -k testdata/reference/spp_vel.conf -p 0 -sys G,R,E,J,C -o <out>/spp_vel_str1.pos OBS NAV
+  Stored:     testdata/reference/spp_vel_str1.pos, 120 solution lines.
+              SHA-256 174f924c9bbfa78eece4ad005a338059f4e668149f50947320edc383d1ce8cb6
+  Not stored: <out>/spp_vel_str1_events.pos (header lines only).
+  Difference to spp_multi_str1.pos: the first 132 characters of every solution line
+              (the 15 fields of section 6) are byte equal to the line of
+              spp_multi_str1.pos, line by line (checked: cut -c1-132 of the solution
+              lines without CR, then cmp). The header differs: the line "% program"
+              says "RTKLIB ver.EX 2.5.1" and not "rnx2rtkp ver.EX 2.5.1" (after -k
+              the program name of the options is empty, src/postpos.c), and the
+              column legend has the 9 names of the velocity columns at its end.
+  Velocity columns, after the 15 fields (src/solution.c, function outpos; all in the
+              local frame east-north-up at the position of the epoch; they are
+              separated by one space, and each has a fixed width):
+              vn     north velocity, m/s, %10.5f
+              ve     east velocity, m/s, %10.5f
+              vu     up velocity, m/s, %10.5f
+              sdvn   standard deviation of the north velocity, m/s, %9.5f
+              sdve   standard deviation of the east velocity, m/s, %8.5f
+              sdvu   standard deviation of the up velocity, m/s, %8.5f
+              sdvne  covariance of north and east velocity, m2/s2, %8.5f. It is a
+                     signed square root: sign(c)*sqrt(|c|), so the unit is m/s.
+              sdveu  the same for east and up
+              sdvun  the same for up and north
+              The velocity is estimated from the Doppler observations by estvel in
+              src/pntpos.c, called by pntpos after a good position. The time of the
+              line is the time of the solution, the same as in spp_multi_str1.pos
+              (GPS week and second of week, because of out-timeform=tow). The
+              standard deviations are in the same frame as sdn, sde and sdu.
+
+Run glo2_count
+  Purpose:    the number of GLONASS broadcast ephemerides of the RINEX 2 file.
+              The observation file has no GLONASS data and the run has no solution;
+              only the trace line is used.
+  Command:    <bin>/rnx2rtkp -x 4 -p 0 -sys R -o <out>/glo2.pos testdata/rinex/07590920.05o testdata/rinex/brdc0910.09g
+  Filter:     grep -E '^4 uniqgeph: ng=' <out>/glo2.pos.trace > testdata/reference/glo2_brdc0910_trace.txt
+  Stored:     testdata/reference/glo2_brdc0910_trace.txt, one line (19 bytes):
+              "4 uniqgeph: ng=912". The template is (b2) above. 912 is the number of
+              records of the file (3648 record lines divided by 4).
+              SHA-256 2b21e3738ab95bcb0b66f64e58e954c887b68802ff7ca04790d84b5c96947c29
+  Not stored: <out>/glo2.pos (header lines only, no solution line), its events file,
+              the full trace and rnx2rtkp.trace in the working folder (delete it).
