@@ -183,9 +183,13 @@ type Values = [f64; RECORD_VALUES];
 /// - A value of a record that starts behind the end of its line is 0.0 (a blank value).
 ///   C calls `str2num(p,0,19)` with `p` behind the end of the line (`src/rinex.c:1458`);
 ///   with a start of 0 `str2num` skips the length check (`src/rtkcmn.c:1583`) and reads
-///   the bytes that an earlier `fgets` left in the line buffer (the bytes of the earlier
-///   lines at the same columns). The same holds for the time of clock of a
-///   line that is shorter than column 3 (`str2time`, `src/rinex.c:1447`). A value that
+///   bytes that are not of this line. On lines 2 to 8 of a record these are the bytes
+///   that an earlier `fgets` left in the buffer. `buff` is a local array of
+///   `readrnxnavb` (`src/rinex.c:1406`), and every record starts a new call
+///   (`src/rinex.c:1544`), so on line 1 of a record the buffer is not set and the
+///   result is undefined. The same holds for the time of clock (`str2time`,
+///   `src/rinex.c:1447`) and the values `f0` to `f2` of a first line that is shorter
+///   than their columns. A value that
 ///   starts exactly at the end of the line is not this case: C reads the line end and
 ///   gets 0.0, as here. In the stored file this concerns only the values 29 and 30,
 ///   which no field uses; the fit interval (value 28) starts at the end of its line.
@@ -206,10 +210,10 @@ type Values = [f64; RECORD_VALUES];
 ///   The satellite system letter in column 40 is not read; C uses it to choose the
 ///   record layout (`src/rinex.c:698-711` and `:1421`). Slice S3 adds these.
 ///
-/// A blank line after a record is skipped, as in C: C reads the time of clock from the
-/// bytes that the last line of the record left in its buffer, which hold one number,
-/// so the time does not parse and C goes on (`src/rinex.c:1447-1449`). For a blank line
-/// before the first record the buffer of C is not set, so its result is undefined.
+/// A blank line of 3 or more columns between records is skipped, as in C: `fgets` puts
+/// the line end at column 3 or later, C reads it as the time of clock, the time does not
+/// parse and C goes on (`src/rinex.c:1447-1449`). For a line of fewer than 3 columns C
+/// reads a buffer that is not set (`src/rinex.c:1406`), which is undefined.
 ///
 /// ```
 /// use rtklib2_formats::rinex::read_nav;

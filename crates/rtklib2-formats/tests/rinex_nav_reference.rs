@@ -557,19 +557,21 @@ fn bytes_that_are_not_utf8_never_panic() {
     ));
 }
 
-// Source: C reads the time of clock of a blank line after a record from the bytes that
-// the last line of the record left in its buffer (`src/rinex.c:1447`; `str2time` with a
-// start of 0 has no length check, `src/rtkcmn.c:1600`). Those bytes hold one number,
-// `sscanf` finds fewer than 6 and `str2time` fails, so C skips the line
-// (`src/rinex.c:1447-1449`). Both blank lines here come after a record, so C agrees. A
-// blank line before the first record is not tested: C's buffer is not set there. A last
-// line without a line end: C `fgets` gives the text without `\n`, and the field of the
-// value 28 starts at the NUL, so it reads 0.0 (`src/rtkcmn.c:1583-1591`).
+// Source: C reads the time of clock of a line that starts a record from `buff+3`
+// (`src/rinex.c:1447`). For a blank line of 3 or more columns `fgets` puts the line end
+// at column 3 or later, so C reads "\n" (`str2time` copies up to the NUL, `src/rtkcmn.c:1600`),
+// `sscanf` finds fewer than 6 numbers and `str2time` fails; C skips the line and goes on
+// (`src/rinex.c:1447-1449`). Both blank lines here have 3 columns, so C agrees. A line of
+// fewer than 3 columns is not tested: `buff` is a local array of `readrnxnavb`
+// (`src/rinex.c:1406`) with a new call for each record (`src/rinex.c:1544`), so C reads
+// a buffer that is not set. A last line without a line end: C `fgets` gives the text
+// without `\n`, and the field of the value 28 starts at the NUL, so it reads 0.0
+// (`src/rtkcmn.c:1583-1591`).
 #[test]
 fn blank_lines_after_a_record_and_no_final_line_end() {
     let mut text = standard_header();
     text.push_str(&G03_RECORD.concat());
-    text.push_str("   \n\n");
+    text.push_str("   \n   \n");
     text.push_str(&G03_RECORD.concat());
     // No line end after the last line.
     text.pop();
