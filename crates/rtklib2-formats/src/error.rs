@@ -32,6 +32,15 @@ pub enum Error {
         /// The file type letter of the file (a blank when the line has none).
         found: char,
     },
+    /// A UBX message cannot be read or built.
+    Ubx {
+        /// Class of the message.
+        class: u8,
+        /// Id of the message.
+        id: u8,
+        /// What is wrong.
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for Error {
@@ -44,6 +53,9 @@ impl fmt::Display for Error {
                 write!(f, "unsupported RINEX version {version}")
             }
             Error::WrongFileType { found } => write!(f, "wrong RINEX file type '{found}'"),
+            Error::Ubx { class, id, reason } => {
+                write!(f, "UBX message {class:#04x} {id:#04x}: {reason}")
+            }
         }
     }
 }
