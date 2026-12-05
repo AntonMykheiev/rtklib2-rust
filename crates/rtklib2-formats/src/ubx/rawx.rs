@@ -32,10 +32,10 @@
 //! [`ids::signal`] gives for a signal of GPS, GLONASS, Galileo, QZSS, NavIC and SBAS,
 //! because the extra slots hold GPS and QZSS L2 CM, Galileo E1 B and E5b I and QZSS L1S
 //! (`src/rcv/ublox.c:289-297`) and every other code has a frequency index below 4
-//! (`src/rtkcmn.c:611-706`, the last function is `code2freq_IRN`). It drops one case: BeiDou `1P` and `1D` (sigId 5 and 6),
-//! because the frequency index of BeiDou B1C is 4 (`src/rtkcmn.c:690`). The decoder
-//! drops them too. It also drops a signal that [`ids::signal`] does not list, as C does
-//! (`CODE_NONE` has no frequency index).
+//! (`src/rtkcmn.c:611-706`, the last function is `code2freq_IRN`). It drops one case:
+//! BeiDou `1P` and `1D` (sigId 5 and 6), because the frequency index of BeiDou B1C is 4
+//! (`src/rtkcmn.c:690`). The decoder drops them too. It also drops a signal that
+//! [`ids::signal`] does not list, as C does (`CODE_NONE` has no frequency index).
 //!
 //! # Known differences from C
 //!
@@ -48,8 +48,10 @@
 //!   `src/rtklib.h:253`, `src/rcv/ublox.c:443`; `n` grows at `src/rcv/ublox.c:532`).
 //!   There is no limit here (the same as known difference K8 of the RINEX reader).
 //! - K3. A time of week that is not finite or is outside +-1E9 s gives no epoch, and no
-//!   state is changed, because [`Time::from_gps_week`] rejects it. C uses tow 0 for such
-//!   a value (`src/rtkcmn.c:1672`), still runs the loop and updates its state.
+//!   state is changed, because [`Time::from_gps_week`] rejects it. C uses tow 0 for a
+//!   value outside +-1E9, which covers +-infinity (`src/rtkcmn.c:1676`), still runs the
+//!   loop and updates its state. A NaN passes the C test, and its conversion with `(int)`
+//!   (`src/rtkcmn.c:1677`) is undefined in C.
 //! - K4. A GLONASS frequency channel that does not fit [`i8`] after `freqId - 7` is not
 //!   stored. The valid range of `freqId` is 0 to 13 (3.17.6).
 //!
@@ -876,7 +878,9 @@ mod tests {
 
     #[test]
     fn bad_time_of_week_changes_no_state() {
-        // K3. C would run the loop with tow 0; this decoder returns before the loop.
+        // K3. C uses tow 0 for a value outside +-1E9 (`src/rtkcmn.c:1676`) and runs the
+        // loop; for NaN the test is false and the `(int)` conversion is undefined. This
+        // decoder returns before the loop, and the test proves that no state changes.
         // First a good epoch: GPS 1 L1 C/A with lock time 5000 ms.
         let mut d = RawxDecoder::new();
         let mut good = meas(GPS, 1);
@@ -895,13 +899,21 @@ mod tests {
         r.rcv_tow_s = f64::NAN;
         assert!(d.decode(&r).is_none());
         assert_eq!(d.glonass_channel(sat(System::Glonass, 8)), None);
-        // Lock time 5000 again: with the state kept it is no fall (a stored 9000
-        // would give a slip, line 503), and cpStdev 6 is still invalid (Gen 8 limit
-        // 5, lines 421-423; a Gen 9 flag would make it valid).
-        let mut again = good;
+        // Lock time 5000 again with cpStdev 6: the phase is still invalid (Gen 8 limit
+        // 5, lines 421-423; a Gen 9 flag would make it valid). This epoch alone does
+        // not show the lock time: a stored 9000 would only set the pending slip
+        // (lines 503 and 506), and the phase is invalid, so line 516 does not report it.
+        let mut again = good.clone();
         again.cp_std_index = 6;
         let s = next(&mut d, again);
         assert_eq!((s.phase, s.lli), (None, 0));
+        // Lock time 6000 with a valid phase: no fall from the kept 5000, nothing
+        // pending, LLI 0. With 9000 stored by the bad message, line 503 gives a slip at
+        // the epoch before, and line 516 reports it here.
+        let mut last = good;
+        last.locktime_ms = 6000;
+        let s = next(&mut d, last);
+        assert_eq!((s.phase.is_some(), s.lli), (true, 0));
     }
 
     #[test]
