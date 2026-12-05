@@ -748,7 +748,8 @@ fn last_non_empty_value_of_a_kind_wins_from_version_2_12() {
 
 // Known difference K8, version 2.11 or lower, two types of one code. Source: `convcode`
 // (`src/rinex.c:266`): `C5` and `P5` both give the GPS code 5X as a pseudorange (the
-// pair `C6`/`P6`, `C7`/`P7`, `C8`/`P8` for the systems that have these bands is the same).
+// pair `C7`/`P7` of the systems that have this band is the same; `C6`/`P6` and
+// `C8`/`P8` have the frequency index 3 and 4: see the test after this one).
 // C chain: `decode_obsdata` takes the path `ver<=2.11` (`src/rinex.c:858`); for a pair of
 // pseudoranges of equal priority it puts the first value in the primary slot and the
 // second in the extra slot (`NEXOBS=3`, `src/rinex.c:873`); the third-frequency branch
@@ -1219,10 +1220,17 @@ fn k8_flag_2_special_records_are_header_lines() {
 }
 
 // Known difference K8, blank epoch time. RINEX 2.11 document: the epoch time of a
-// record with the flags 2 to 5 may be blank. C chain: for the flags 3 to 5
-// `decode_obsepoch` returns before it reads the time (`src/rinex.c:752-754`), so C
-// agrees; for flag 2 `str2time` fails (`src/rinex.c:756`) and C skips the line, and
-// then reads the special record line as an epoch line. This reader reads all four.
+// record with the flags 2 to 5 may be blank. C chain, for this file (the record is
+// the first one, then an epoch at 30 s with G 3): flags 3 and 4: `decode_obsepoch`
+// returns before it reads the time (`src/rinex.c:752-754`), the special line is
+// decoded as a header line, and the epoch at 30 s is read: 1 epoch. Flag 2:
+// `str2time` fails (`src/rinex.c:756`), the line is skipped, the special line is read
+// as an epoch line and skipped (no count, `src/rinex.c:752`): 1 epoch. Flag 5:
+// `readrnxobsb` returns at `src/rinex.c:1108-1111`; `readrnxobs` reads the epoch at
+// 30 s (the special line is skipped as above); `time1` is 0 at the start of the
+// file, so |dt - dtime1| >= DTTOL and it reads once more (`src/rinex.c:1149-1153`),
+// reaching the end of the file: no epoch. This reader reads one epoch for all four
+// flags.
 #[test]
 fn k8_blank_time_with_flags_2_to_5() {
     for flag in ['2', '3', '4', '5'] {
@@ -1314,4 +1322,44 @@ fn k8_doppler_and_strength_are_kept_as_f64() {
     assert_eq!(signal.snr, Some(45.123));
     assert_ne!(f64::from(0.123_f32), 0.123);
     assert_ne!(f64::from(45.123_f32), 45.123);
+}
+
+// Known difference K8, two pseudoranges of one code outside the slots 0 to 2. Source:
+// `convcode` (`src/rinex.c:266`): in a version 2.11 file the Galileo types `C8` and
+// `P8` both give the code 8X as a pseudorange; `code2freq_GAL` gives the frequency
+// index 4 for it (`src/rtkcmn.c:643-655`, `code2idx` at `src/rtkcmn.c:722`). C chain:
+// `decode_obsdata` takes the path `ver<=2.11` (`src/rinex.c:858`), but its priority
+// code handles only the slots 0 to 2 (`src/rinex.c:858-910`), so both types write
+// their value to `P[4]` and the last one stays (`src/rinex.c:912-926`); the reference
+// build has NFREQ=4 and NEXOBS=3, so `P[4]` is inside the array (`commands.txt`);
+// `sortobs` and `inputobs` pass the value. C result of this file: E 5 has 6.0 in `P[4]`;
+// E 6 (C8 blank) has 6.0; E 7 (P8 is 0.000) has 5.0. This reader keeps the first
+// non-empty value: 5.0, 6.0, 5.0.
+#[test]
+fn k8_version_2_11_pair_outside_the_first_three_slots() {
+    let pair = |first: &str, second: &str| {
+        [obs_field(first, ' ', ' '), obs_field(second, ' ', ' ')].concat()
+    };
+    let text = format!(
+        "{}{}  0  3E 5E 6E 7\n{}\n{}\n{}\n",
+        header_with_types("2.11", &["C8", "P8"]),
+        epoch_time("0.0000000"),
+        pair("5.000", "6.000"),
+        pair("", "6.000"),
+        pair("5.000", "0.000"),
+    );
+    let obs = parse(&text).unwrap();
+    let values: Vec<_> = obs.epochs[0]
+        .satellites
+        .iter()
+        .map(|s| (s.signals[0].code, s.signals[0].pseudorange))
+        .collect();
+    assert_eq!(
+        values,
+        [
+            (Code::L8X, Some(5.0)),
+            (Code::L8X, Some(6.0)),
+            (Code::L8X, Some(5.0))
+        ]
+    );
 }

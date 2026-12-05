@@ -174,8 +174,8 @@ pub struct RinexObs {
 /// A file that ends inside an epoch gives the epochs before it; the last, incomplete
 /// epoch is dropped, as in C.
 ///
-/// Each satellite has one [`SignalObs`] per observation code, in the order of the
-/// header types. The names of RINEX 2 are converted to RINEX 3 codes for the system
+/// Each satellite has one [`SignalObs`] per observation code, in the order in which
+/// the codes first have a non-empty field in the record. The names of RINEX 2 are converted to RINEX 3 codes for the system
 /// of the satellite (C: `convcode`, `src/rinex.c:266`; for example `C1` is `1C` and
 /// `P2` is `2W` for GPS). A pseudorange, phase, Doppler and strength of one code are in
 /// one signal. When two types of one kind give the same code (for example `C2`
@@ -224,11 +224,18 @@ pub struct RinexObs {
 ///      (`src/rinex.c:924-925`, `src/rtklib.h:596-597`).
 ///   8. An epoch has no limit of satellites. C reads at most 96 (`MAXOBS`,
 ///      `src/rtklib.h:253`) and drops the rest (`src/rinex.c:765` and `:1113`).
-///   9. For version 2.11 or lower, two pseudorange types of one code (`C5` and `P5`,
-///      `C6` and `P6`, `C7` and `P7`, `C8` and `P8`, from `convcode`,
+///   9. For version 2.11 or lower, two pseudorange types of one code in the frequency
+///      slots 0 to 2 (`C5` and `P5`, `C7` and `P7`, from `convcode`,
 ///      `src/rinex.c:266`) give two values in C: the first in the primary slot and the
 ///      second in an extra slot (`NEXOBS`, `src/rinex.c:873`). This reader keeps the
 ///      first value only. Positioning in C uses the first value.
+///  10. For version 2.11 or lower, two pseudorange types of one code outside the slots
+///      0 to 2 (`C6` and `P6`, frequency index 3 for Galileo, QZSS and BeiDou; `C8`
+///      and `P8`, index 4 for Galileo; `code2idx`, `src/rtkcmn.c:722`) are not handled
+///      by the priority code of C (`src/rinex.c:858-910` knows the slots 0 to 2), so C
+///      keeps the last value (`src/rinex.c:912-926`). This reader keeps the first
+///      value. The reference build (`NFREQ=4`, `NEXOBS=3`) writes inside `P[]`; a
+///      build with the default `NFREQ=3` and `NEXOBS=1` writes outside it for index 4.
 ///
 /// # Limit of slice S2
 ///
