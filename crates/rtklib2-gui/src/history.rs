@@ -175,7 +175,10 @@ impl History {
     }
 
     /// The epoch samples inside the window at `view_time`.
-    pub(crate) fn epochs(&self, view_time: Instant) -> impl Iterator<Item = &(Instant, EpochSample)> {
+    pub(crate) fn epochs(
+        &self,
+        view_time: Instant,
+    ) -> impl Iterator<Item = &(Instant, EpochSample)> {
         self.epochs.window(view_time)
     }
 
@@ -185,7 +188,10 @@ impl History {
     }
 
     /// The position samples inside the window at `view_time`.
-    pub(crate) fn positions(&self, view_time: Instant) -> impl Iterator<Item = &(Instant, GeoPoint)> {
+    pub(crate) fn positions(
+        &self,
+        view_time: Instant,
+    ) -> impl Iterator<Item = &(Instant, GeoPoint)> {
         self.positions.window(view_time)
     }
 
@@ -324,7 +330,11 @@ mod tests {
         series.push(at(base, 600), 600);
         assert_eq!(series.samples.len(), 2);
         series.push(at(base, 600) + Duration::from_millis(1), 1);
-        assert_eq!(series.samples.len(), 2, "the sample at 0 s is 600.001 s old");
+        assert_eq!(
+            series.samples.len(),
+            2,
+            "the sample at 0 s is 600.001 s old"
+        );
     }
 
     // The memory bound: one more sample than the bound, all inside the window.
@@ -346,7 +356,8 @@ mod tests {
         let mut series = Series::default();
         series.push(at(base, 0), 0);
         series.push(at(base, 100), 100);
-        let values = |view: u64| -> Vec<i32> { series.window(at(base, view)).map(|s| s.1).collect() };
+        let values =
+            |view: u64| -> Vec<i32> { series.window(at(base, view)).map(|s| s.1).collect() };
         assert_eq!(values(600), [0, 100]);
         assert_eq!(values(601), [100]);
         assert_eq!(values(700), [100]);
@@ -543,11 +554,7 @@ mod tests {
         ];
         for (pvt, hp) in cases {
             let mut history = History::default();
-            history.observe(&live_with(
-                Some((pvt, base)),
-                Some((hp, base)),
-                None,
-            ));
+            history.observe(&live_with(Some((pvt, base)), Some((hp, base)), None));
             assert_eq!(history.positions(base).count(), 0);
             assert_eq!(history.first_position(), None);
         }
@@ -640,6 +647,9 @@ mod tests {
     fn statistics_of_no_point_and_of_one_point() {
         assert_eq!(statistics(&[]), None);
         let one = statistics(&[[4.0, 5.0, 6.0]]).unwrap();
-        assert_eq!((one.n, one.mean, one.std_dev), (1, [4.0, 5.0, 6.0], [0.0; 3]));
+        assert_eq!(
+            (one.n, one.mean, one.std_dev),
+            (1, [4.0, 5.0, 6.0], [0.0; 3])
+        );
     }
 }

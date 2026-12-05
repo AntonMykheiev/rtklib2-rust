@@ -7,6 +7,8 @@ use rtklib2_formats::ubx::ids;
 use rtklib2_formats::ubx::nav_sat::{Health, SignalQuality};
 
 pub(crate) mod connection;
+pub(crate) mod dashboard;
+pub(crate) mod device;
 pub(crate) mod fix;
 pub(crate) mod messages;
 pub(crate) mod signals;
