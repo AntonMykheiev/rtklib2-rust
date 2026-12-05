@@ -26,12 +26,14 @@ const SELECTION_SYSTEMS: usize = 7;
 /// C: the code of the slot. `set_index` (`src/rinex.c:990-1063`) gives the slot `i` of
 /// each system to the code with the highest priority among the codes of the type list
 /// that have the frequency index `i` (`src/rinex.c:1026-1032`; a code counts only with a
-/// priority above 0, `:1028`). The other codes with a priority go to extra slots in
-/// list order (`NFREQ+i`, `src/rinex.c:1039-1048`). C `satposs` reads only the slots
-/// below `NFREQ` (`src/ephemeris.c:797`) and `prange` only the slot 0
-/// (`src/pntpos.c:118`), so a satellite that has a value only in a code that is not
-/// selected has no pseudorange at that index. This type holds only the indexes 0 to 3,
-/// not the extra slots.
+/// priority above 0, `:1028`). The first `NEXOBS` of the other codes with a priority go
+/// to extra slots in list order (`NFREQ+i`, `for (i=0;i<NEXOBS;i++)`,
+/// `src/rinex.c:1039-1048`); `NEXOBS` is 0 in `src/rtklib.h:164` and 3 in the reference
+/// build. C `satposs` reads only the slots below `NFREQ` (`src/ephemeris.c:797`) and
+/// `prange` only the slot 0 (`src/pntpos.c:118`) and, in the iono-free mode, the slot
+/// `f2` (`P2=obs->P[f2];`, `:120`, needed at `:123`; `f2` is below `NFREQ`), so a
+/// satellite that has a value only in a code that is not selected has no pseudorange at
+/// that index. This type holds only the indexes 0 to 3, not the extra slots.
 ///
 /// The RINEX reader of `rtklib2-formats` makes one selection for each epoch of a file
 /// of a version later than 2.11, from the type list that is valid for that epoch (all

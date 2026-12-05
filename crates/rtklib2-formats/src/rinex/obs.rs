@@ -361,9 +361,9 @@ pub struct RinexObs {
 ///      empty name (`for (i=n=0;*tobs[i];i++,n++)`, `src/rinex.c:999`), so C loses the
 ///      later types of a malformed header. This reader reads them.
 ///  13. Two types of one code (for example `C2` and `P2` of RINEX 2.12, both `2W`) where
-///      the second has a blank value and an LLI digit: C writes 0.0 over the first value
-///      (`src/rinex.c:914` lets the field pass, `:916` stores it). This reader keeps the
-///      first value.
+///      the second has a blank value and an LLI digit with one of its two low bits set: C
+///      writes 0.0 over the first value (`src/rinex.c:834` keeps `&3` of the digit, `:914`
+///      lets the field pass, `:916` stores it). This reader keeps the first value.
 ///
 /// A pseudorange or Doppler field with a blank value and LLI bits gives no value; C
 /// stores 0.0 (`src/rinex.c:916-917` and `:924`), which every C user reads as no value.

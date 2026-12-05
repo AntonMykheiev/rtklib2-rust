@@ -20,8 +20,9 @@ use std::io::BufRead;
 /// First RINEX version that the readers accept (RINEX 2).
 pub(crate) const FIRST_VERSION: f64 = 2.0;
 
-/// Last RINEX version that the readers accept. C: `ver<=2.99` selects the RINEX 2
-/// layout of the observation reader (`src/rinex.c:460`, `:743`) and `ver>=3.0` the
+/// Last RINEX 2 version. [`parse_version_line`] accepts up to it (the navigation reader);
+/// the observation reader accepts up to its own, larger limit. C: `ver<=2.99` selects the
+/// RINEX 2 layout of the observation reader (`src/rinex.c:460`, `:743`) and `ver>=3.0` the
 /// RINEX 3 layout of the navigation reader (`src/rinex.c:1421`).
 pub(crate) const LAST_VERSION: f64 = 2.99;
 
