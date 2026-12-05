@@ -416,6 +416,10 @@ fn record_reader_read_panics_with_p1_for_bytes_that_are_not_utf8() {
     let text = any_panic_text(result);
     assert!(text.contains("rtklib2-made-up-not-utf8-"), "{text}");
     assert!(text.contains("P1 the bytes are not ASCII"), "{text}");
+    // A lossy copy of the bytes or the `Debug` text of the `FromUtf8Error` would show
+    // them (N6 of the review of RR-29, stage 1).
+    assert!(!text.contains('\u{fffd}'), "{text}");
+    assert!(!text.contains("bytes: ["), "{text}");
 }
 
 /// The files of a data set: 9 paths from the repository root, named from the set name,
@@ -462,4 +466,57 @@ fn record_reader_table_of_the_first_data_set() {
     }
     let sizes: Vec<usize> = table.iter().map(|(_, n)| *n).collect();
     assert_eq!(sizes, [2, 7, 7, 1, 7, 2, 2, 7, 2, 9, 3, 3, 7, 7, 7, 3]);
+}
+
+/// The named path helpers of a data set give the file names of section 10 of
+/// `testdata/reference/commands.txt` (the variables `F`, `P3`, `P4` and `P5` and the log
+/// `testdata-local/ubx/<name>.ubx` of its script), written here by hand for the made-up
+/// set `s1`.
+#[test]
+fn record_reader_path_helpers_name_the_files_of_section_10() {
+    assert_eq!(local_record::ubx_log_relative("s1"), "ubx/s1.ubx");
+    assert_eq!(
+        local_record::rinex2_gnav_relative("s1"),
+        "reference/s1.gnav"
+    );
+    assert_eq!(local_record::rinex2_nav_relative("s1"), "reference/s1.nav");
+    assert_eq!(local_record::rinex2_obs_relative("s1"), "reference/s1.obs");
+    assert_eq!(
+        local_record::rinex3_nav_relative("s1"),
+        "reference/s1_304.nav"
+    );
+    assert_eq!(
+        local_record::rinex3_obs_relative("s1"),
+        "reference/s1_304.obs"
+    );
+    assert_eq!(
+        local_record::spp_all_pos_relative("s1"),
+        "reference/s1_304_spp_all.pos"
+    );
+    assert_eq!(
+        local_record::spp_gre_pos_relative("s1"),
+        "reference/s1_304_spp_gre.pos"
+    );
+    assert_eq!(
+        local_record::spp_gps_pos_relative("s1"),
+        "reference/s1_spp_gps.pos"
+    );
+}
+
+/// `local_file` gives the path of an existing file, and panics with a fixed text for a
+/// missing file. The text holds neither the folder nor the file name.
+#[test]
+fn record_reader_local_file_checks_that_the_file_exists() {
+    let folder = std::env::temp_dir();
+    let name = format!("rtklib2-made-up-local-file-{}.txt", std::process::id());
+    std::fs::write(folder.join(&name), b"made up\n").expect("write a temp file");
+    let found = catch_unwind(|| local_record::local_file(&folder, &name));
+    std::fs::remove_file(folder.join(&name)).expect("remove the temp file");
+    assert_eq!(found.expect("the file exists"), folder.join(&name));
+
+    let missing = format!("rtklib2-made-up-missing-{}.txt", std::process::id());
+    let text = panic_text(catch_unwind(|| local_record::local_file(&folder, &missing)));
+    assert!(text.contains("does not exist"), "{text}");
+    assert!(!text.contains(&missing), "{text}");
+    assert!(!text.contains(&*folder.to_string_lossy()), "{text}");
 }

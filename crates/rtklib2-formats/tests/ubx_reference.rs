@@ -12,7 +12,7 @@ mod local_record;
 
 use local_record::{
     LOCAL_FOLDER_PREFIX, LOCAL_RECORD, ZEDF9P_20261205, ZEDF9P_20261205_COUNTS, data_set_files,
-    read_local_record,
+    local_file, read_local_record,
 };
 
 /// Sets a panic hook that writes only the location of the panic. So no text of an
@@ -31,15 +31,14 @@ fn quiet_panics() {
 /// is in the local folder with the size of its line. The SHA-256 values are checked by
 /// the tester, not by a test.
 ///
-/// The existence of each file is checked here, on a line of its own, so the location of
-/// a failure names the cause (the helpers of `common` panic on one line for all files).
+/// The existence of each file is checked by `local_file`, which is `#[track_caller]`, so
+/// the location of a failure names the line of the call.
 #[test]
 #[ignore = "local data (Q3)"]
 fn local_record() {
     quiet_panics();
     let folder = common::local_testdata_dir();
-    let record_file = folder.join(LOCAL_RECORD);
-    assert!(record_file.is_file(), "R4 the record file exists");
+    let record_file = local_file(&folder, LOCAL_RECORD);
     let record = read_local_record(&record_file, ZEDF9P_20261205, &ZEDF9P_20261205_COUNTS);
     let listed: Vec<String> = record.files().map(|(path, _)| path.to_string()).collect();
     assert!(
@@ -52,8 +51,7 @@ fn local_record() {
             relative.is_some(),
             "R4 the path starts with the local folder"
         );
-        let on_disk = folder.join(relative.unwrap_or_default());
-        assert!(on_disk.is_file(), "R4 a listed file exists");
+        let on_disk = local_file(&folder, relative.unwrap_or_default());
         let metadata = std::fs::metadata(on_disk);
         assert!(metadata.is_ok(), "R4 the file has metadata");
         let on_disk_size = metadata.map_or(0, |m| m.len());

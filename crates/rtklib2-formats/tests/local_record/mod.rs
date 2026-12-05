@@ -12,7 +12,7 @@
 // Each test crate uses a part of this module.
 #![allow(dead_code)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Path of the record file inside the local test data folder.
 pub const LOCAL_RECORD: &str = "reference/local-record.txt";
@@ -247,22 +247,94 @@ pub fn parse_local_record(
     found.ok_or_else(|| "P10 the text has no block of the wanted set".to_string())
 }
 
+/// Builds a path in the folder `reference/` of the local folder, from the set name and
+/// the ending of the file name (the variables `F`, `P3`, `P4` and `P5` of the record
+/// script of section 10 of `testdata/reference/commands.txt`).
+fn reference_relative(set: &str, ending: &str) -> String {
+    format!("reference/{set}{ending}")
+}
+
+/// The UBX log of the set, relative to the local folder (`testdata-local/ubx/<name>.ubx`,
+/// the input of the runs of section 10). The one place where this name is written.
+pub fn ubx_log_relative(set: &str) -> String {
+    format!("ubx/{set}.ubx")
+}
+
+/// The GLONASS navigation file of run 1 (`-g`), relative to the local folder.
+pub fn rinex2_gnav_relative(set: &str) -> String {
+    reference_relative(set, ".gnav")
+}
+
+/// The 2.11 GPS navigation file of run 1 (`-n`), relative to the local folder.
+pub fn rinex2_nav_relative(set: &str) -> String {
+    reference_relative(set, ".nav")
+}
+
+/// The 2.11 observation file of run 1 (`-o`), relative to the local folder.
+pub fn rinex2_obs_relative(set: &str) -> String {
+    reference_relative(set, ".obs")
+}
+
+/// The 3.04 navigation file of run 2, relative to the local folder.
+pub fn rinex3_nav_relative(set: &str) -> String {
+    reference_relative(set, "_304.nav")
+}
+
+/// The 3.04 observation file of run 2, relative to the local folder.
+pub fn rinex3_obs_relative(set: &str) -> String {
+    reference_relative(set, "_304.obs")
+}
+
+/// The solution file of run 5 (`-sys G,R,E,J,C`, the variable `P5`), relative to the
+/// local folder.
+pub fn spp_all_pos_relative(set: &str) -> String {
+    reference_relative(set, "_304_spp_all.pos")
+}
+
+/// The solution file of run 4 (`-sys G,R,E`, the variable `P4`), relative to the local
+/// folder.
+pub fn spp_gre_pos_relative(set: &str) -> String {
+    reference_relative(set, "_304_spp_gre.pos")
+}
+
+/// The solution file of run 3 (`-sys G`, the variable `P3`), relative to the local
+/// folder.
+pub fn spp_gps_pos_relative(set: &str) -> String {
+    reference_relative(set, "_spp_gps.pos")
+}
+
 /// The files of a local data set, as the record script of section 10 of
 /// `testdata/reference/commands.txt` writes them: 9 paths from the repository root, in
-/// byte order (the order the record keeps, rule P8). The names come from the set name.
+/// byte order (the order the record keeps, rule P8). The names come from the helpers
+/// above, which are the one owner of the names.
 pub fn data_set_files(set: &str) -> Vec<String> {
-    let reference = format!("{LOCAL_FOLDER_PREFIX}reference/{set}");
-    vec![
-        format!("{reference}.gnav"),
-        format!("{reference}.nav"),
-        format!("{reference}.obs"),
-        format!("{reference}_304.nav"),
-        format!("{reference}_304.obs"),
-        format!("{reference}_304_spp_all.pos"),
-        format!("{reference}_304_spp_gre.pos"),
-        format!("{reference}_spp_gps.pos"),
-        format!("{LOCAL_FOLDER_PREFIX}ubx/{set}.ubx"),
+    [
+        rinex2_gnav_relative(set),
+        rinex2_nav_relative(set),
+        rinex2_obs_relative(set),
+        rinex3_nav_relative(set),
+        rinex3_obs_relative(set),
+        spp_all_pos_relative(set),
+        spp_gre_pos_relative(set),
+        spp_gps_pos_relative(set),
+        ubx_log_relative(set),
     ]
+    .iter()
+    .map(|relative| format!("{LOCAL_FOLDER_PREFIX}{relative}"))
+    .collect()
+}
+
+/// The path of a file in the local folder. Panics when the file does not exist. The
+/// text is fixed and holds no path, and `#[track_caller]` gives the location of the
+/// caller, so a failing local test names the call that opened the file.
+#[track_caller]
+pub fn local_file(folder: &Path, relative: &str) -> PathBuf {
+    let path = folder.join(relative);
+    assert!(
+        path.is_file(),
+        "the local test data file does not exist (Q3)"
+    );
+    path
 }
 
 /// Panics with the path, the set and the error text. Each caller line is its own
@@ -273,7 +345,7 @@ fn rule_panic(path: &Path, set: &str, error: &str) -> ! {
 }
 
 /// Reads and parses the record file. Panics with a text that names the path, the set
-/// and the error text. Each rule id (P1 to P11) panics on a line of its own below, and
+/// and the error text. Each rule id (P1 to P11 except P3, which is no error) panics on a line of its own below, and
 /// a read error and a byte error have lines of their own, so the location of the panic
 /// names the cause.
 pub fn read_local_record(path: &Path, set: &str, counts: &[(&str, usize)]) -> LocalRecord {
