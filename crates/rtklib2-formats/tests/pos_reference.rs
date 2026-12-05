@@ -14,9 +14,7 @@
 
 mod common;
 
-use common::{
-    DEVIATION_BOUND, POS_COLUMN_NAMES, POS_DEVIATION_COLUMNS, pos_field_differences, testdata,
-};
+use common::{POS_COLUMN_NAMES, POS_DEVIATION_COLUMNS, pos_field_differences, testdata};
 use rtklib2_core::ephemeris::Navigation;
 use rtklib2_core::spp::{Solution, Spp, SppOptions};
 use rtklib2_formats::pos::{PosHeader, PosWriter};
@@ -31,6 +29,13 @@ const PROGRAM: &str = "rtklib2 test";
 const OBS_INPUT: &str = "testdata/rinex/07590920.05o";
 const NAV_INPUT: &str = "testdata/rinex/07590920.05n";
 
+/// One print step of a standard deviation (m): 4 decimals, `%8.4f`
+/// (`src/solution.c:1259`).
+const PRINT_STEP: f64 = 0.0001;
+
+/// Float margin of the difference of two printed numbers (m).
+const STEP_MARGIN: f64 = 1e-9;
+
 /// Number of lines of the stored file: 8 header lines and 115 solution lines.
 const LINES: usize = 123;
 
@@ -41,9 +46,10 @@ const HEADER_LINES: usize = 8;
 const SOLUTIONS: usize = 115;
 
 fn solutions() -> (PosHeader, Vec<Solution>) {
-    let obs = read_obs_file(testdata("rinex/07590920.05o")).expect("stored observation file");
+    let obs =
+        read_obs_file(testdata("rinex").join("07590920.05o")).expect("stored observation file");
     let nav: Navigation =
-        read_nav_file(testdata("rinex/07590920.05n")).expect("stored navigation file");
+        read_nav_file(testdata("rinex").join("07590920.05n")).expect("stored navigation file");
     let header = PosHeader {
         program: PROGRAM.to_string(),
         inputs: vec![OBS_INPUT.to_string(), NAV_INPUT.to_string()],
@@ -76,7 +82,7 @@ fn lines_of(bytes: &[u8]) -> Vec<&[u8]> {
 /// Outcome rule 2 of RR-11 and the decision of the second amendment.
 #[test]
 fn written_file_matches_the_c_file() {
-    let stored_path = testdata("reference/spp_gps_0759.pos");
+    let stored_path = testdata("reference").join("spp_gps_0759.pos");
     let stored = std::fs::read(&stored_path).expect("stored file");
     let bytes = written();
     let ours = lines_of(&bytes);
@@ -133,9 +139,9 @@ fn written_file_matches_the_c_file() {
     }
 
     for (line, difference) in &differing_fields {
-        // Only a standard deviation may differ, by one print step (0.0001 m): the two
-        // texts differ, so the difference is at least one step, and the bound allows
-        // one step and a float margin only.
+        // Only a standard deviation may differ, and only by exactly one print step
+        // (0.0001 m, K10): the difference of the two printed numbers must lie within
+        // a float margin of one step. `-0.0000` against `0.0000` (difference 0) fails.
         assert!(
             POS_DEVIATION_COLUMNS.contains(&difference.column),
             "line {line}: column {} ({}) differs: written {}, C {}",
@@ -146,9 +152,10 @@ fn written_file_matches_the_c_file() {
         );
         let a: f64 = difference.first.parse().expect("number");
         let b: f64 = difference.second.parse().expect("number");
+        let step = (a - b).abs();
         assert!(
-            (a - b).abs() <= DEVIATION_BOUND,
-            "line {line}: {} differs by more than one print step: {a} against {b}",
+            (step - PRINT_STEP).abs() <= STEP_MARGIN,
+            "line {line}: {} differs by {step}, not by one print step: {a} against {b}",
             POS_COLUMN_NAMES[difference.column]
         );
     }

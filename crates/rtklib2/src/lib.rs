@@ -32,7 +32,7 @@
 //! use rtklib2::pos::{PosHeader, PosWriter};
 //! use rtklib2::rinex::{read_nav_file, read_obs_file};
 //! use rtklib2::spp::{Spp, SppOptions};
-//! use std::io::BufWriter;
+//! use std::io::{BufWriter, Write};
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let obs = read_obs_file("rover.05o")?;
@@ -59,6 +59,8 @@
 //!             Err(_) => {} // this epoch has no solution
 //!         }
 //!     }
+//!     // Flush the buffer and return the error: a drop of the `BufWriter` would lose it.
+//!     writer.into_inner().flush()?;
 //!     Ok(())
 //! }
 //! ```

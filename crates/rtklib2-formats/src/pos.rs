@@ -40,9 +40,21 @@
 //!   longer; nothing is cut and no value is clamped. C writes into a buffer of
 //!   `MAXSOLMSG` bytes (`src/rtklib.h:288`) and the writer builds a `String`, so the
 //!   writer has no limit of the line length.
-//! - A week that is negative: the writer prints the week of [`Time::to_gps_week`] (a
-//!   negative week and a time of week in `0..604800`, known difference K4); C divides
-//!   toward zero and prints week 0 with a negative time of week.
+//! - A time before the GPS start: the writer prints the week of [`Time::to_gps_week`],
+//!   which uses floor division (a negative week and a time of week in `0..604800`,
+//!   known difference K4). C `time2gpst` (`src/rtkcmn.c:1687-1695`) divides toward zero:
+//!   for a time less than one week before the GPS start it prints week 0 with a
+//!   negative time of week, for an earlier time a negative week with a time of week
+//!   from -604800 (not included) to 0.
+//! - A time whose week does not fit `i32` (known difference K12): [`Time::to_gps_week`]
+//!   stops the week at `i32::MIN` or `i32::MAX`, and the time of week still comes from
+//!   the whole number of seconds, so the pair is not a valid week and time of week.
+//!   The writer prints these two numbers. C casts the week to `int` (`src/rtkcmn.c:1691`),
+//!   which is undefined for such a value.
+//! - An empty program text (known difference K12): the writer prints it as it is, the
+//!   line `% program   : `. C prints `RTKLIB ver.<version> <patch level>` then
+//!   (`src/postpos.c:150-152`); `rnx2rtkp` always sets the text
+//!   (`app/consapp/rnx2rtkp/rnx2rtkp.c:115`), so this case does not occur in C runs.
 //! - The week rollover (see below) at the largest `i32` week prints the week as a
 //!   number one above it; C overflows an `int` there, which is undefined.
 //!
@@ -102,7 +114,7 @@ const SEPARATOR: &str = " ";
 const HEADER_TIME_DECIMALS: usize = 1;
 
 /// Name of the time system in the lines `obs start` and `obs end`. C: `s1[]`,
-/// `src/postpos.c:139`, index `TIMES_GPST` of `solopt_default` (`src/rtkcmn.c:228`).
+/// `src/postpos.c:138`, index `TIMES_GPST` of `solopt_default` (`src/rtkcmn.c:228`).
 const HEADER_TIME_SYSTEM: &str = "GPST";
 
 /// Width of the week in the header (`%04d`, zero filled). C: `src/postpos.c:176`.
@@ -112,6 +124,18 @@ const HEADER_WEEK_WIDTH: usize = 4;
 /// `src/postpos.c:176`.
 const HEADER_TOW_WIDTH: usize = 8;
 const HEADER_TOW_DECIMALS: usize = 1;
+
+/// The label of the program line. C: `src/postpos.c:154`.
+const PROGRAM_LABEL: &str = "program   :";
+
+/// The label of an input file line. C: `src/postpos.c:157`.
+const INPUT_LABEL: &str = "inp file  :";
+
+/// The label of the line of the first observation. C: `src/postpos.c:176`.
+const OBS_START_LABEL: &str = "obs start :";
+
+/// The label of the line of the last observation. C: `src/postpos.c:177`.
+const OBS_END_LABEL: &str = "obs end   :";
 
 /// The first legend line. C: `outsolheads`, `src/solution.c:1647-1652`: the text
 /// `% (`, then `lat/lon/height=WGS84/ellipsoidal` (line 1651, `s1[0]` and `s2[0]`, the
@@ -157,20 +181,20 @@ const HEIGHT_DECIMALS: usize = 4;
 /// Width of Q and of the number of satellites (`%3d`). C: `src/solution.c:1259`.
 const COUNT_WIDTH: usize = 3;
 
-/// Width and decimals of a standard deviation (`%8.4f`). C: `src/solution.c:1259-1263`.
+/// Width and decimals of a standard deviation (`%8.4f`). C: `src/solution.c:1259`.
 const DEVIATION_WIDTH: usize = 8;
 const DEVIATION_DECIMALS: usize = 4;
 
-/// Width and decimals of the age (`%6.2f`). C: `src/solution.c:1263`.
+/// Width and decimals of the age (`%6.2f`). C: `src/solution.c:1260`.
 const AGE_WIDTH: usize = 6;
 const AGE_DECIMALS: usize = 2;
 
-/// Width and decimals of the ratio (`%6.1f`). C: `src/solution.c:1263`.
+/// Width and decimals of the ratio (`%6.1f`). C: `src/solution.c:1260`.
 const RATIO_WIDTH: usize = 6;
 const RATIO_DECIMALS: usize = 1;
 
 /// The names of the columns after the time, with the width of each column. C:
-/// `outsolheads`, `src/solution.c:1666-1672`: the format
+/// `outsolheads`, `src/solution.c:1667-1672`: the format
 /// `%14s %14s %10s %3s %3s %8s %8s %8s %8s %8s %8s %6s %6s` and these names.
 const LEGEND_COLUMNS: [(&str, usize); 13] = [
     ("latitude(deg)", ANGLE_WIDTH),
@@ -193,11 +217,14 @@ const LEGEND_COLUMNS: [(&str, usize); 13] = [
 /// C: `outheader`, `src/postpos.c:135`. The texts are written as given. The first and
 /// the last epoch are the times of the first and the last observation epoch of the
 /// rover, also epochs without a solution (C: `obss.data[i].time` and
-/// `obss.data[j].time`, `src/postpos.c:162-168`).
+/// `obss.data[j].time`, `src/postpos.c:159-163`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PosHeader {
     /// The program name of the line `% program   :`. C: `sopt->prog`,
-    /// `src/postpos.c:154`.
+    /// `src/postpos.c:154`. An empty text is printed as it is; C prints
+    /// `RTKLIB ver.<version> <patch level>` then (`src/postpos.c:150-152`), and
+    /// `rnx2rtkp` always sets the text (`app/consapp/rnx2rtkp/rnx2rtkp.c:115`). Known
+    /// difference K12.
     pub program: String,
     /// The input files, one line `% inp file  :` each, in this order and as given.
     /// C: `file[i]`, `src/postpos.c:156-158`.
@@ -264,12 +291,15 @@ impl<W: Write> PosWriter<W> {
 /// The header lines of `outheader` (LF line ends), the last one is the line `%`
 /// (`src/postpos.c:187`).
 fn header_text(header: &PosHeader) -> String {
-    let mut text = format!("{COMMENT} program   : {}{HEADER_LINE_END}", header.program);
+    let mut text = format!(
+        "{COMMENT} {PROGRAM_LABEL} {}{HEADER_LINE_END}",
+        header.program
+    );
     for input in &header.inputs {
-        text.push_str(&format!("{COMMENT} inp file  : {input}{HEADER_LINE_END}"));
+        text.push_str(&format!("{COMMENT} {INPUT_LABEL} {input}{HEADER_LINE_END}"));
     }
-    text.push_str(&time_line("obs start :", header.first_epoch));
-    text.push_str(&time_line("obs end   :", header.last_epoch));
+    text.push_str(&time_line(OBS_START_LABEL, header.first_epoch));
+    text.push_str(&time_line(OBS_END_LABEL, header.last_epoch));
     text.push_str(&format!("{COMMENT}{HEADER_LINE_END}"));
     text
 }
@@ -289,7 +319,7 @@ fn time_line(label: &str, time: Time) -> String {
 }
 
 /// The two legend lines of `outsolheads` (CR LF line ends). C:
-/// `src/solution.c:1647-1652`, `:1654-1656` and `:1666-1672`.
+/// `src/solution.c:1647-1652`, `:1654-1655` and `:1667-1672`.
 fn legend_text() -> String {
     let mut text = format!("{LEGEND_FIRST}{SOLUTION_LINE_END}");
     text.push_str(&format!(
@@ -309,7 +339,7 @@ fn number(value: f64, width: usize, decimals: usize) -> String {
     format!("{value:width$.decimals$}")
 }
 
-/// One solution line. C: `outsols` (`src/solution.c:1745-1762`) for the time and
+/// One solution line. C: `outsols` (`src/solution.c:1748-1762`) for the time and
 /// `outpos` (`src/solution.c:1234-1263`) for the other fields.
 fn solution_text(solution: &Solution) -> String {
     let (week, mut tow) = solution.time.to_gps_week();
@@ -462,7 +492,7 @@ mod tests {
         assert!(line.ends_with("   2.5000   1.25    6.5\r\n"), "{line:?}");
     }
 
-    /// Source: `outpos` (`src/solution.c:1263`): C prints the value 0 of a single point
+    /// Source: `outpos` (`src/solution.c:1260`): C prints the value 0 of a single point
     /// solution as `%6.2f` and `%6.1f`.
     #[test]
     fn missing_age_and_ratio_print_as_zero() {

@@ -184,7 +184,7 @@ pub fn parse_trace_extract(text: &str) -> TraceExtract {
 
 /// Reads `testdata/reference/spp_gps_0759_trace.txt` and parses it.
 pub fn read_trace_extract() -> TraceExtract {
-    let path = testdata("reference/spp_gps_0759_trace.txt");
+    let path = testdata("reference").join("spp_gps_0759_trace.txt");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
     parse_trace_extract(&text)
@@ -325,7 +325,7 @@ pub fn parse_pos_lines(text: &str) -> Vec<PosLine> {
 
 /// Reads `testdata/reference/spp_gps_0759.pos` and parses its solution lines.
 pub fn read_pos_lines() -> Vec<PosLine> {
-    let path = testdata("reference/spp_gps_0759.pos");
+    let path = testdata("reference").join("spp_gps_0759.pos");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
     parse_pos_lines(&text)

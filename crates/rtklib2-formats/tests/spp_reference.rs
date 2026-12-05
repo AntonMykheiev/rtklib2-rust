@@ -58,13 +58,13 @@ fn gps(prn: u8) -> Satellite {
 }
 
 fn stored_epochs() -> Vec<ObsEpoch> {
-    read_obs_file(testdata("rinex/07590920.05o"))
+    read_obs_file(testdata("rinex").join("07590920.05o"))
         .expect("stored observation file")
         .epochs
 }
 
 fn stored_nav() -> Navigation {
-    read_nav_file(testdata("rinex/07590920.05n")).expect("stored navigation file")
+    read_nav_file(testdata("rinex").join("07590920.05n")).expect("stored navigation file")
 }
 
 /// The result of one run of one `Spp` with the default options over all epochs.

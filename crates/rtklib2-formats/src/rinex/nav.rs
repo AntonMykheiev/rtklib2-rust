@@ -210,11 +210,14 @@ type Values = [f64; RECORD_VALUES];
 ///   The satellite system letter in column 40 is not read; C uses it to choose the
 ///   record layout (`src/rinex.c:698-711` and `:1421`). Slice S3 adds these.
 ///
-/// A blank line of 2 or more columns between records is skipped, as in C: `fgets` puts
-/// the line end at column 2 or later, so the text at `buff+3` is empty or is the line
-/// end, the time of clock does not parse and C goes on (`src/rinex.c:1447-1449`). For a
-/// line of fewer than 2 columns (0 or 1) `buff+3` lies behind the end of the text, in a
-/// buffer that is not set (`src/rinex.c:1406`), which is undefined.
+/// A blank line of 2 or more columns between records is skipped, as in C: C reads the
+/// line with `fgets` into `buff` (the line end and then a NUL follow the blanks) and
+/// decodes the time of clock from `buff+3` (`src/rinex.c:1447`). For a line of 2 columns
+/// the NUL is at `buff[3]`, so C reads an empty text; for 3 columns it reads the line
+/// end; for 4 or more columns it reads blanks and then the line end. In all three cases
+/// the time does not parse and C goes on (`src/rinex.c:1447-1449`). For a line of fewer
+/// than 2 columns (0 or 1) `buff+3` lies behind the NUL, in a buffer that is not set
+/// (`src/rinex.c:1406`), which is undefined.
 ///
 /// ```
 /// use rtklib2_formats::rinex::read_nav;
