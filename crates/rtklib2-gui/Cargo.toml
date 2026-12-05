@@ -1,0 +1,13 @@
+[package]
+name = "rtklib2-gui"
+description = "A desktop program for u-blox receivers with live rtklib2 positioning."
+version.workspace = true
+edition.workspace = true
+# The GUI crate needs Rust 1.95 (eframe 0.38.0). The library crates keep 1.89.
+rust-version = "1.95"
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+eframe = "0.38.0"
