@@ -1825,8 +1825,8 @@ mod tests {
     }
 
     /// A GLONASS record that is far below the horizon of the receiver: the point opposite to
-    /// it on the Earth (35 S, 41 W), so its elevation is about -90 degrees, whatever the
-    /// first steps of the iteration do. Its pseudorange is consistent with the true receiver.
+    /// it on the Earth (35 S, 41 W), so it is below the mask at every later position (the
+    /// test result shows it). Its pseudorange is consistent with the true receiver.
     fn below_the_horizon(number: u8, clock: f64) -> SatData {
         let rr = receiver();
         let rs = satellite_above(-35.0, -41.0);
@@ -1844,8 +1844,8 @@ mod tests {
     /// at the origin (0, 0, 0), where every satellite has the elevation PI/2 (`satazel`,
     /// `src/rtkcmn.c:3620-3622`), so the GLONASS satellite that is below the horizon of the
     /// receiver is used in the iteration 0. From the iteration 1 on the elevation is that of
-    /// the position found, about -90 degrees, below the mask: `satazel(...)<opt->elmin`
-    /// skips it (`src/pntpos.c:311`), so `mask[1]` stays 0 and C ties column 4 with a
+    /// the position found, below the mask (the test result shows it):
+    /// `satazel(...)<opt->elmin` skips it (`src/pntpos.c:311`), so `mask[1]` stays 0 and C ties column 4 with a
     /// constraint row (`src/pntpos.c:362-367`). By hand, in the last iteration: 5 GPS rows
     /// and 5 constraint rows give `nv` = 10, not below `NX` = 9 (`src/pntpos.c:421`); the
     /// count `ns` of used satellites is 5 (`src/pntpos.c:353`). The group is not in the
@@ -1861,6 +1861,14 @@ mod tests {
             (Gps, 4, 300.0),
         ]);
         sats.push(below_the_horizon(1, 1300.0));
+        // Premise: at the origin every satellite is seen at PI/2 (`src/rtkcmn.c:3620-3622`),
+        // so the mask drops no row (`src/pntpos.c:311`): 6 rows in the iteration 0.
+        assert_eq!(
+            rescode(0, &sats, &[0.0; NX], epoch_time(), None, MASK)
+                .0
+                .len(),
+            6
+        );
         let solution = Spp::new(SppOptions::default())
             .estimate(epoch_time(), &sats, None)
             .expect("a solution");
@@ -1886,6 +1894,13 @@ mod tests {
             (Glonass, 2, 1300.0),
         ]);
         sats.push(below_the_horizon(2, 1300.0));
+        // Premise: at the origin the mask drops no row (see the test above): 5 rows.
+        assert_eq!(
+            rescode(0, &sats, &[0.0; NX], epoch_time(), None, MASK)
+                .0
+                .len(),
+            5
+        );
         let result = Spp::new(SppOptions::default()).estimate(epoch_time(), &sats, None);
         assert_eq!(
             result.map(|s| s.satellites),
