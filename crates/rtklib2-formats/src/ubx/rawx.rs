@@ -86,8 +86,6 @@
 //! assert!(epoch.satellites.is_empty());
 //! ```
 
-extern crate alloc;
-
 use alloc::collections::BTreeMap;
 
 use rtklib2_core::obs::{ObsEpoch, SatObs, SignalObs};
@@ -289,6 +287,7 @@ fn measurement(fields: &Fields<'_>, n: usize) -> Result<RawxMeasurement, Error> 
 impl Message for Rawx {
     const CLASS: u8 = CLASS_RXM;
     const ID: u8 = ID_RAWX;
+    const NAME: &'static str = "RXM-RAWX";
 
     /// Reads the message. C: the length checks of `decode_rxmrawx`
     /// (`src/rcv/ublox.c:390` and `399`, where C counts 8 bytes of frame more than the
