@@ -44,7 +44,11 @@ pub struct SignalObs {
     pub doppler: Option<f64>,
     /// Signal strength (dB-Hz).
     pub snr: Option<f64>,
-    /// Loss of lock indicator as in the file (0 when blank).
+    /// Loss of lock indicator with the bits of RTKLIB (`src/rtklib.h:528-532`): 0x01
+    /// cycle slip, 0x02 half-cycle not resolved, 0x04 BOC tracking, 0x40 half-cycle
+    /// added, 0x80 half-cycle subtracted. A file reader gives the digit of the file (0
+    /// when blank). A decoder of receiver data sets the bits as C does: UBX-RXM-RAWX
+    /// sets 0x01, 0x02 and 0x40 (`src/rcv/ublox.c:505-516`).
     pub lli: u8,
 }
 
