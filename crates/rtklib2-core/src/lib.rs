@@ -7,7 +7,10 @@
 
 mod error;
 
+pub mod atmos;
 pub mod consts;
+pub mod coord;
+pub mod geometry;
 
 pub mod time;
 

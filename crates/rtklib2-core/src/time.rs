@@ -11,7 +11,7 @@ use std::ops::{Add, RangeInclusive, Sub};
 const GPS_EPOCH_SECS: i64 = 315_964_800;
 
 /// Seconds of a day. C: `86400`, `src/rtkcmn.c:1631`.
-const SECS_PER_DAY: i64 = 86_400;
+pub(crate) const SECS_PER_DAY: i64 = 86_400;
 
 /// Seconds of an hour. C: `3600`, `src/rtkcmn.c:1631`.
 const SECS_PER_HOUR: i64 = 3_600;
