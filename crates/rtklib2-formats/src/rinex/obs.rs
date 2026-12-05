@@ -175,8 +175,8 @@ pub struct RinexObs {
 /// epoch is dropped, as in C.
 ///
 /// Each satellite has one [`SignalObs`] per observation code, in the order in which
-/// the codes first have a non-empty field in the record. The names of RINEX 2 are converted to RINEX 3 codes for the system
-/// of the satellite (C: `convcode`, `src/rinex.c:266`; for example `C1` is `1C` and
+/// the codes first have a non-empty field in the record. The names of RINEX 2 are
+/// converted to RINEX 3 codes for the system of the satellite (C: `convcode`, `src/rinex.c:266`; for example `C1` is `1C` and
 /// `P2` is `2W` for GPS). A pseudorange, phase, Doppler and strength of one code are in
 /// one signal. When two types of one kind give the same code (for example `C2`
 /// and `P2` of a version 2.12 file, both `2W`), the last non-empty value wins, as in
@@ -234,8 +234,11 @@ pub struct RinexObs {
 ///      and `P8`, index 4 for Galileo; `code2idx`, `src/rtkcmn.c:722`) are not handled
 ///      by the priority code of C (`src/rinex.c:858-910` knows the slots 0 to 2), so C
 ///      keeps the last value (`src/rinex.c:912-926`). This reader keeps the first
-///      value. The reference build (`NFREQ=4`, `NEXOBS=3`) writes inside `P[]`; a
-///      build with the default `NFREQ=3` and `NEXOBS=1` writes outside it for index 4.
+///      value. The reference build (`NFREQ=4`, `NEXOBS=3`) writes inside `P[]`. A build
+///      with the header defaults `NFREQ=3` and `NEXOBS=0` (`src/rtklib.h:159` and
+///      `:164`) has `P[3]` (`src/rtklib.h:595`), and the save loop has no upper check
+///      of the slot (`src/rinex.c:912-926`), so it writes outside `P[]` for the
+///      indexes 3 and 4.
 ///
 /// # Limit of slice S2
 ///
