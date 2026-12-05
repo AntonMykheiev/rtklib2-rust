@@ -162,6 +162,10 @@ pub(crate) struct AckReport {
     pub(crate) id: u8,
     /// How the wait ended.
     pub(crate) outcome: AckOutcome,
+    /// The outcome is `Acked` or `Rejected`, but an earlier frame of the same class and
+    /// id of this session had no answer. An UBX-ACK names only class and id (3.9), so
+    /// it may be the late answer of the earlier frame: the outcome is not certain.
+    pub(crate) uncertain: bool,
 }
 
 /// What the I/O thread tells the user interface.
@@ -245,6 +249,8 @@ pub(crate) struct SessionCore {
     queue: VecDeque<Frame>,
     /// Class and id of the frame that the waiter waits for.
     waiting: Option<(u8, u8)>,
+    /// Class and id of every frame of this session whose wait ended with `NoAnswer`.
+    unanswered: Vec<(u8, u8)>,
 }
 
 impl SessionCore {
@@ -257,6 +263,7 @@ impl SessionCore {
             waiter: AckWaiter::new(DEFAULT_ACK_TIMEOUT),
             queue: VecDeque::new(),
             waiting: None,
+            unanswered: Vec::new(),
         }
     }
 
@@ -274,7 +281,21 @@ impl SessionCore {
     /// The report of an outcome of the waiter: the frame that waited ends its wait.
     fn report(&mut self, outcome: AckOutcome) -> Option<AckReport> {
         let (class, id) = self.waiting.take()?;
-        Some(AckReport { class, id, outcome })
+        let uncertain = match outcome {
+            AckOutcome::NoAnswer => {
+                if !self.unanswered.contains(&(class, id)) {
+                    self.unanswered.push((class, id));
+                }
+                false
+            }
+            AckOutcome::Acked | AckOutcome::Rejected => self.unanswered.contains(&(class, id)),
+        };
+        Some(AckReport {
+            class,
+            id,
+            outcome,
+            uncertain,
+        })
     }
 
     /// Takes bytes from the port that arrived at `now` (time since the connect) and
@@ -1217,6 +1238,7 @@ mod tests {
             class: VALSET.0,
             id: VALSET.1,
             outcome: AckOutcome::Acked,
+            uncertain: false,
         })));
         assert_eq!(
             events.iter().filter(|e| matches!(e, Event::Ack(_))).count(),
@@ -1237,6 +1259,7 @@ mod tests {
             class: VALSET.0,
             id: VALSET.1,
             outcome: AckOutcome::Rejected,
+            uncertain: false,
         })));
         let mut both = gui_messages_frame().unwrap().to_bytes();
         both.extend_from_slice(&mon_ver_poll().to_bytes());
@@ -1266,6 +1289,7 @@ mod tests {
             class: VALSET.0,
             id: VALSET.1,
             outcome: AckOutcome::NoAnswer,
+            uncertain: false,
         })));
     }
 
@@ -1337,6 +1361,130 @@ mod tests {
         session.finish("gone".to_owned());
         assert_eq!(written.lock().unwrap().len(), before);
         assert_eq!(SessionCore::new().queued(), 0);
+    }
+
+    /// Runs two CFG frames after each other: `first` gets no answer (timeout), then
+    /// `second` goes out and gets an UBX-ACK-ACK (`ack`) or UBX-ACK-NAK of its own
+    /// class and id. Returns the outcome reports of both.
+    fn two_writes(first: Frame, second: Frame, ack: bool) -> Vec<AckReport> {
+        let answer = ack_bytes(ack, second.class(), second.id());
+        let (link, _) = FakeLink::new(vec![Ok(Vec::new()), Ok(Vec::new()), Ok(answer)]);
+        let (mut session, events, commands) = make_session_with(link, 64, vec![first]);
+        let now = Cell::new(Duration::ZERO);
+        session.start_with(&|| now.get());
+        // The timeout ends the wait of `first`.
+        now.set(DEFAULT_ACK_TIMEOUT);
+        session.step_with(&|| now.get());
+        // `second` goes out in the next turn, then its answer comes.
+        commands.send(Command::SendUbx(second)).unwrap();
+        now.set(DEFAULT_ACK_TIMEOUT + Duration::from_millis(100));
+        session.step_with(&|| now.get());
+        now.set(DEFAULT_ACK_TIMEOUT + Duration::from_millis(200));
+        session.step_with(&|| now.get());
+        drain(&events)
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Ack(report) => Some(report),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn report(class: u8, id: u8, outcome: AckOutcome, uncertain: bool) -> AckReport {
+        AckReport {
+            class,
+            id,
+            outcome,
+            uncertain,
+        }
+    }
+
+    // After `NoAnswer` of a VALSET, an ACK-ACK of the next VALSET may be the late answer
+    // of the first (an ACK names only class and id, 3.9): the report is uncertain.
+    #[test]
+    fn an_ack_after_a_missed_answer_of_the_same_kind_is_uncertain() {
+        let reports = two_writes(
+            gui_messages_frame().unwrap(),
+            raw_measurements_frame().unwrap(),
+            true,
+        );
+        assert_eq!(
+            reports,
+            [
+                report(VALSET.0, VALSET.1, AckOutcome::NoAnswer, false),
+                report(VALSET.0, VALSET.1, AckOutcome::Acked, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_nak_after_a_missed_answer_of_the_same_kind_is_uncertain() {
+        let reports = two_writes(
+            gui_messages_frame().unwrap(),
+            raw_measurements_frame().unwrap(),
+            false,
+        );
+        assert_eq!(
+            reports,
+            [
+                report(VALSET.0, VALSET.1, AckOutcome::NoAnswer, false),
+                report(VALSET.0, VALSET.1, AckOutcome::Rejected, true),
+            ]
+        );
+    }
+
+    // A missed answer of CFG-VALGET (0x06 0x8b, 3.10.25) does not make a VALSET
+    // (0x06 0x8a) uncertain: the class and id differ.
+    #[test]
+    fn a_missed_answer_of_another_kind_does_not_make_a_write_uncertain() {
+        let valget = cfg::valget(cfg::Layer::Ram, 0, &[cfg::KeyId::new(0x2091_0009)]).unwrap();
+        assert_eq!((valget.class(), valget.id()), (0x06, 0x8b));
+        let reports = two_writes(valget, gui_messages_frame().unwrap(), true);
+        assert_eq!(
+            reports,
+            [
+                report(0x06, 0x8b, AckOutcome::NoAnswer, false),
+                report(VALSET.0, VALSET.1, AckOutcome::Acked, false),
+            ]
+        );
+    }
+
+    // Without an earlier `NoAnswer` the answer is certain.
+    #[test]
+    fn a_plain_answer_is_certain() {
+        let (link, _) = FakeLink::new(vec![Ok(ack_bytes(true, VALSET.0, VALSET.1))]);
+        let (mut session, events, _commands) =
+            make_session_with(link, 64, vec![gui_messages_frame().unwrap()]);
+        let now = Cell::new(Duration::ZERO);
+        session.start_with(&|| now.get());
+        now.set(Duration::from_millis(50));
+        session.step_with(&|| now.get());
+        assert!(drain(&events).contains(&Event::Ack(report(
+            VALSET.0,
+            VALSET.1,
+            AckOutcome::Acked,
+            false
+        ))));
+    }
+
+    // A failed write of a queued frame inside `step` (not in `start`) ends the
+    // session with the write error.
+    #[test]
+    fn a_failed_write_of_a_queued_frame_in_step_ends_the_session() {
+        let (link, _) = FakeLink::new(vec![]);
+        let (mut session, _events, commands) = make_session(link, 64);
+        assert_eq!(session.start_with(&|| Duration::ZERO), Flow::Continue);
+        session.link.fail_writes = true;
+        commands
+            .send(Command::SendUbx(Frame::poll(0x0a, 0x38)))
+            .unwrap();
+        match session.step_with(&|| Duration::ZERO) {
+            Flow::Stop(text) => assert!(
+                text.starts_with("Disconnected: the write failed: "),
+                "{text}"
+            ),
+            Flow::Continue => panic!("the failed write must end the session"),
+        }
     }
 
     // A path that is not a device: the thread reports one `Disconnected` event that

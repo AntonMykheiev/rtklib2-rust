@@ -134,6 +134,21 @@ pub(crate) struct LiveData {
 }
 
 impl LiveData {
+    /// True when at least one of the five messages is not stale at `now`. Only then can
+    /// the window change by itself (a value turns grey).
+    pub(crate) fn any_fresh(&self, now: Instant) -> bool {
+        let ages = [
+            self.pvt.as_ref().map(|l| l.at),
+            self.hp_pos.as_ref().map(|l| l.at),
+            self.dop.as_ref().map(|l| l.at),
+            self.sat.as_ref().map(|l| l.at),
+            self.sig.as_ref().map(|l| l.at),
+        ];
+        ages.into_iter()
+            .flatten()
+            .any(|at| !is_stale(at, now, STALE_LIMIT))
+    }
+
     /// Keeps `decoded` when it is one of the five messages and returns `None`; gives
     /// any other message back.
     pub(crate) fn take(&mut self, decoded: Decoded, at: Instant) -> Option<Decoded> {
@@ -416,6 +431,27 @@ mod tests {
         assert!(live.take(Decoded::from_frame(&dop), at(4)).is_none());
         assert!(!live.dop.as_ref().unwrap().is_stale(at(4)));
         assert!(live.dop.as_ref().unwrap().is_stale(at(8)));
+    }
+
+    #[test]
+    fn any_fresh_looks_at_all_five_messages() {
+        let base = Instant::now();
+        let at = |s: u64| base + Duration::from_secs(s);
+        let frames = [
+            frame_with_payload(0x01, 0x07, &[0u8; 92]),
+            frame_with_payload(0x01, 0x14, &[0u8; 36]),
+            frame_with_payload(0x01, 0x04, &[0u8; 18]),
+            frame_with_payload(0x01, 0x35, &[0, 0, 0, 0, 1, 0, 0, 0]),
+            frame_with_payload(0x01, 0x43, &[0u8; 8]),
+        ];
+        assert!(!LiveData::default().any_fresh(at(0)));
+        for frame in &frames {
+            // One message only, arrived at 0 s: fresh at 3 s, stale at 4 s.
+            let mut live = LiveData::default();
+            live.take(Decoded::from_frame(frame), at(0));
+            assert!(live.any_fresh(at(3)));
+            assert!(!live.any_fresh(at(4)));
+        }
     }
 
     #[test]

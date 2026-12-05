@@ -29,6 +29,12 @@ const PURPOSE_GUI_MESSAGES: &str = "GUI messages in RAM";
 /// What the status bar calls the write of the raw measurements.
 const PURPOSE_RAW_MEASUREMENTS: &str = "Raw measurements in RAM";
 
+/// Added to the status text of an answer that may belong to an earlier write.
+const UNCERTAIN_CLAUSE: &str = " (not certain: an earlier write of the same kind had no answer)";
+
+/// Said on both switches: the program writes to RAM only and never turns off.
+const OUTPUTS_STAY_TEXT: &str = "The receiver keeps these outputs until it restarts or loses power. The program does not turn them off.";
+
 /// How often the window is painted again while a port is open, so that "since last"
 /// moves also when no data comes.
 const IDLE_REPAINT: Duration = Duration::from_millis(250);
@@ -77,16 +83,22 @@ impl Model {
         self.queued_writes.push_back(purpose);
     }
 
-    /// The status text of the answer to a CFG frame. The text does not claim more than
-    /// is known: after "no answer" the receiver may still have processed the frame.
+    /// The status text of the answer to a CFG frame. An answer that may belong to an
+    /// earlier frame of the same kind (`uncertain`, see `AckReport`) gets a clause that
+    /// says so. "No answer" says only that no answer came in time.
     fn ack_status(&mut self, report: AckReport) -> String {
         let what = self.queued_writes.pop_front().map_or_else(
             || format!("Message 0x{:02x} 0x{:02x}", report.class, report.id),
             str::to_owned,
         );
+        let clause = if report.uncertain {
+            UNCERTAIN_CLAUSE
+        } else {
+            ""
+        };
         match report.outcome {
-            AckOutcome::Acked => format!("{what}: acknowledged by the receiver"),
-            AckOutcome::Rejected => format!("{what}: rejected by the receiver"),
+            AckOutcome::Acked => format!("{what}: acknowledged by the receiver{clause}"),
+            AckOutcome::Rejected => format!("{what}: rejected by the receiver{clause}"),
             AckOutcome::NoAnswer => format!(
                 "{what}: no answer from the receiver within {} s",
                 DEFAULT_ACK_TIMEOUT.as_secs()
@@ -178,6 +190,31 @@ impl Default for DeviceOptions {
     }
 }
 
+/// The frame that the program writes when the port opens: the GUI messages, only when
+/// their switch is on.
+fn startup_frame(options: DeviceOptions) -> Option<Result<Frame, rtklib2_formats::Error>> {
+    options.gui_messages.then(gui_messages_frame)
+}
+
+/// The frame that the program queues after `event`: the raw measurements, only after a
+/// recording has started and only when their switch is on. A failed recording starts
+/// nothing.
+fn frame_after_event(
+    event: &Event,
+    options: DeviceOptions,
+) -> Option<Result<Frame, rtklib2_formats::Error>> {
+    (options.raw_measurements && matches!(event, Event::RecordingStarted(_)))
+        .then(raw_measurements_frame)
+}
+
+/// True when the window must be painted again without input: a session lives (its
+/// events and the "since last" times move), or a value of the panels is not stale yet
+/// (it will turn grey). eframe paints only after input or `request_repaint`, so after a
+/// disconnect the last repaint comes when the last value has turned grey.
+fn wants_idle_repaint(has_session: bool, live: &LiveData, now: Instant) -> bool {
+    has_session || live.any_fresh(now)
+}
+
 /// The views of the central panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
@@ -224,11 +261,10 @@ impl App {
         let ctx = self.ctx.clone();
         let mut startup = Vec::new();
         let mut note = None;
-        if self.options.gui_messages {
-            match gui_messages_frame() {
-                Ok(frame) => startup.push(frame),
-                Err(error) => note = Some(format!("Cannot make the message switch: {error}")),
-            }
+        match startup_frame(self.options) {
+            Some(Ok(frame)) => startup.push(frame),
+            Some(Err(error)) => note = Some(format!("Cannot make the message switch: {error}")),
+            None => (),
         }
         let wrote = !startup.is_empty();
         match SessionHandle::spawn(
@@ -262,8 +298,8 @@ impl App {
     }
 
     /// Queues the VALSET that turns on RXM-RAWX and RXM-SFRBX, in RAM.
-    fn queue_raw_measurements(&mut self) {
-        match raw_measurements_frame() {
+    fn queue_raw_measurements(&mut self, frame: Result<Frame, rtklib2_formats::Error>) {
+        match frame {
             Ok(frame) => self.queue_write(frame, PURPOSE_RAW_MEASUREMENTS),
             Err(error) => {
                 self.model.status = format!("Cannot make the raw measurement switch: {error}");
@@ -309,13 +345,12 @@ impl eframe::App for App {
                     }
                 }
             }
-            ctx.request_repaint_after(IDLE_REPAINT);
         }
         for event in events {
-            let recording_started = matches!(event, Event::RecordingStarted(_));
+            let raw_frame = frame_after_event(&event, self.options);
             ended |= self.model.apply(event);
-            if recording_started && self.options.raw_measurements {
-                self.queue_raw_measurements();
+            if let Some(frame) = raw_frame {
+                self.queue_raw_measurements(frame);
             }
         }
         if thread_gone {
@@ -326,6 +361,9 @@ impl eframe::App for App {
         }
         if ended {
             self.session = None;
+        }
+        if wants_idle_repaint(self.session.is_some(), &self.model.live, Instant::now()) {
+            ctx.request_repaint_after(IDLE_REPAINT);
         }
     }
 
@@ -359,12 +397,12 @@ impl eframe::App for App {
                     "Turn on the GUI messages in RAM",
                 ),
             )
-            .on_hover_text("Used when the port opens.");
+            .on_hover_text(format!("Used when the port opens. {OUTPUTS_STAY_TEXT}"));
             ui.checkbox(
                 &mut self.options.raw_measurements,
                 "Turn on raw measurements in RAM",
             )
-            .on_hover_text("Used when a recording starts.");
+            .on_hover_text(format!("Used when a recording starts. {OUTPUTS_STAY_TEXT}"));
         });
         let now = Instant::now();
         egui::CentralPanel::default().show(ui, |ui| {
@@ -476,6 +514,7 @@ mod tests {
                 class: 0x06,
                 id: 0x8a,
                 outcome,
+                uncertain: false,
             })
         };
         model.apply(report(AckOutcome::Acked));
@@ -511,6 +550,7 @@ mod tests {
             class: 6,
             id: 0x8a,
             outcome: AckOutcome::Rejected,
+            uncertain: false,
         }));
         assert_eq!(
             model.status,
@@ -535,6 +575,103 @@ mod tests {
         let options = DeviceOptions::default();
         assert!(options.gui_messages);
         assert!(options.raw_measurements);
+    }
+
+    // An uncertain answer says so; "no answer" has no clause.
+    #[test]
+    fn an_uncertain_answer_has_the_clause() {
+        let mut model = Model::new();
+        let uncertain = |outcome| {
+            Event::Ack(AckReport {
+                class: 0x06,
+                id: 0x8a,
+                outcome,
+                uncertain: true,
+            })
+        };
+        model.expect_ack(PURPOSE_RAW_MEASUREMENTS);
+        model.apply(uncertain(AckOutcome::Acked));
+        assert_eq!(
+            model.status,
+            "Raw measurements in RAM: acknowledged by the receiver (not certain: an earlier write of the same kind had no answer)"
+        );
+        model.expect_ack(PURPOSE_RAW_MEASUREMENTS);
+        model.apply(uncertain(AckOutcome::Rejected));
+        assert_eq!(
+            model.status,
+            "Raw measurements in RAM: rejected by the receiver (not certain: an earlier write of the same kind had no answer)"
+        );
+    }
+
+    // MT1: which frames the program queues, as pure functions of the switches and the
+    // event. The frames themselves are the two builders of the session.
+    #[test]
+    fn the_gui_valset_is_a_startup_frame_only_when_its_switch_is_on() {
+        let on = DeviceOptions {
+            gui_messages: true,
+            raw_measurements: false,
+        };
+        let off = DeviceOptions {
+            gui_messages: false,
+            raw_measurements: true,
+        };
+        assert_eq!(
+            startup_frame(on).unwrap().unwrap(),
+            gui_messages_frame().unwrap()
+        );
+        assert!(startup_frame(off).is_none());
+    }
+
+    #[test]
+    fn the_raw_valset_follows_a_started_recording_only_when_its_switch_is_on() {
+        let on = DeviceOptions {
+            gui_messages: false,
+            raw_measurements: true,
+        };
+        let off = DeviceOptions {
+            gui_messages: true,
+            raw_measurements: false,
+        };
+        let started = Event::RecordingStarted(PathBuf::from("a.ubx"));
+        assert_eq!(
+            frame_after_event(&started, on).unwrap().unwrap(),
+            raw_measurements_frame().unwrap()
+        );
+        assert!(frame_after_event(&started, off).is_none());
+        // No other event queues it, in particular not a failed recording.
+        let others = [
+            Event::RecordingFailed("Cannot create a.ubx".to_owned()),
+            Event::RecordingStopped {
+                path: PathBuf::from("a.ubx"),
+                bytes: 0,
+            },
+            Event::Opened,
+            Event::Disconnected("gone".to_owned()),
+        ];
+        for event in &others {
+            assert!(frame_after_event(event, on).is_none(), "{event:?}");
+        }
+    }
+
+    // B3: with no session, a repaint is asked for while a value is younger than 3 s.
+    #[test]
+    fn idle_repaint_follows_the_session_and_the_fresh_values() {
+        let base = Instant::now();
+        let at = |s: u64| base + Duration::from_secs(s);
+        let mut live = LiveData::default();
+        assert!(!wants_idle_repaint(false, &live, at(0)), "no data");
+        assert!(wants_idle_repaint(true, &live, at(0)), "a session lives");
+        live.take(
+            Decoded::from_frame(&Frame::new(0x01, 0x04, vec![0u8; 18]).unwrap()),
+            at(0),
+        );
+        assert!(wants_idle_repaint(false, &live, at(2)), "younger than 3 s");
+        assert!(
+            wants_idle_repaint(false, &live, at(3)),
+            "exactly 3 s is fresh"
+        );
+        assert!(!wants_idle_repaint(false, &live, at(4)), "all stale");
+        assert!(wants_idle_repaint(true, &live, at(4)), "a session lives");
     }
 
     #[test]
