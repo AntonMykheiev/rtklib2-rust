@@ -259,16 +259,17 @@ impl SolutionStatus {
 }
 
 /// The clock value of a system other than GPS and SBAS, from [`Solution::time_offsets`]: its
-/// offset from the clock of GPS, or, without a used GPS or SBAS satellite, its whole receiver
-/// clock bias.
+/// offset from the clock of GPS, or, without a used GPS or SBAS satellite in any iteration,
+/// its whole receiver clock bias.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TimeOffset {
     /// The system.
     pub system: System,
     /// The value (s). C: `dtr[1]` to `dtr[5]`, `src/pntpos.c:443-448`. The residual of a
     /// satellite of this system takes [`Solution::clock_bias`] plus this value, so the value
-    /// is the offset of the system from GPS. When no GPS or SBAS satellite is used,
-    /// `clock_bias` is 0.0 and this value is the whole receiver clock bias of the system.
+    /// is the offset of the system from GPS. When no GPS or SBAS satellite is used in any
+    /// iteration, `clock_bias` is 0.0 and this value is the whole receiver clock bias of the
+    /// system.
     pub offset: f64,
 }
 
@@ -276,7 +277,7 @@ pub struct TimeOffset {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Solution {
     /// Time of the solution: the observation time minus `clock_bias`, so it is the
-    /// observation time when no GPS or SBAS satellite is used.
+    /// observation time when no GPS or SBAS satellite is used in any iteration.
     pub time: Time,
     /// Receiver position in ECEF (m).
     pub position: [f64; 3],
@@ -294,8 +295,8 @@ pub struct Solution {
     /// convergence, in the order GLONASS, Galileo, BeiDou, NavIC, QZSS. C: `dtr[1]` to
     /// `dtr[5]`, `src/pntpos.c:443-448`; C also gives the value of a system without a
     /// satellite, which is not meaningful and is not listed here. With a used GPS or SBAS
-    /// satellite each value is the offset from `clock_bias`; without one, `clock_bias` is
-    /// 0.0 and each value is the whole receiver clock bias of its system (see
+    /// satellite each value is the offset from `clock_bias`; without one in any iteration,
+    /// `clock_bias` is 0.0 and each value is the whole receiver clock bias of its system (see
     /// [`TimeOffset`]).
     pub time_offsets: Vec<TimeOffset>,
     /// The status of the solution.
@@ -653,9 +654,9 @@ impl Spp {
     /// one of them is used, and the clock value of each other group that has a used
     /// satellite. The residual of a satellite takes the clock of GPS and SBAS and the value of
     /// its group (C: `src/pntpos.c:335` and `344-350`). When no GPS or SBAS satellite is
-    /// used, the clock of GPS is not estimated: `clock_bias` is 0.0, the time of the
-    /// solution is the observation time, and each value of [`Solution::time_offsets`] is the
-    /// whole receiver clock bias of its system.
+    /// used in any iteration, the clock of GPS is not estimated: `clock_bias` is 0.0, the
+    /// time of the solution is the observation time, and each value of
+    /// [`Solution::time_offsets`] is the whole receiver clock bias of its system.
     ///
     /// Errors: [`Error::NoObservations`] when no record of the epoch belongs to a system of
     /// the options (C: `n<=0`, `src/pntpos.c:659`); [`Error::TooFewSatellites`] when an
