@@ -1,6 +1,6 @@
-//! Physical constants. Names and values are the ones of the C library.
-
 // Derived from RTKLIB-EX (commit 62d4677), Copyright (c) 2007-2020, T. Takasu. BSD 2-Clause license, see LICENSE.
+
+//! Physical constants. Names and values are the ones of the C library.
 
 /// Speed of light (m/s). C: `CLIGHT`, `src/rtklib.h:89`.
 pub const CLIGHT: f64 = 299792458.0;

@@ -5,8 +5,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-pub mod consts;
 mod error;
+
+pub mod consts;
+
 pub mod time;
 
 pub use error::Error;

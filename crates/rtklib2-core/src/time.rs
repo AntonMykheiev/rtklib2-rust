@@ -1,20 +1,29 @@
-//! GPS time with the precision of the C type `gtime_t`.
-
 // Derived from RTKLIB-EX (commit 62d4677), Copyright (c) 2007-2020, T. Takasu. BSD 2-Clause license, see LICENSE.
+
+//! GPS time with the precision of the C type `gtime_t`.
 
 use crate::Error;
 use std::cmp::Ordering;
-use std::ops::{Add, Sub};
+use std::ops::{Add, RangeInclusive, Sub};
 
 /// Seconds from 1970-01-01 00:00:00 to the GPS time origin 1980-01-06 00:00:00.
 /// C: `epoch2time(gpst0)`, `gpst0` at `src/rtkcmn.c:167`.
 const GPS_EPOCH_SECS: i64 = 315_964_800;
 
-/// Seconds of a day.
+/// Seconds of a day. C: `86400`, `src/rtkcmn.c:1631`.
 const SECS_PER_DAY: i64 = 86_400;
 
-/// Seconds of a GPS week. C: `86400*7` in `time2gpst`, `src/rtkcmn.c:1692`.
-const SECS_PER_WEEK: i64 = 7 * SECS_PER_DAY;
+/// Seconds of an hour. C: `3600`, `src/rtkcmn.c:1631`.
+const SECS_PER_HOUR: i64 = 3_600;
+
+/// Seconds of a minute. C: `60`, `src/rtkcmn.c:1631`.
+const SECS_PER_MIN: i64 = 60;
+
+/// Days of a GPS week. C: `7` in `86400*7`, `src/rtkcmn.c:1691`.
+const DAYS_PER_WEEK: i64 = 7;
+
+/// Seconds of a GPS week. C: `86400*7`, `src/rtkcmn.c:1691`.
+const SECS_PER_WEEK: i64 = DAYS_PER_WEEK * SECS_PER_DAY;
 
 /// Half a GPS week (s). C: `302400.0` in `adjweek`, `src/rinex.c:164`.
 const HALF_WEEK: f64 = 302_400.0;
@@ -22,23 +31,62 @@ const HALF_WEEK: f64 = 302_400.0;
 /// Largest absolute time of week that `gpst2time` accepts (s). C: `1E9`, `src/rtkcmn.c:1676`.
 const MAX_TOW: f64 = 1e9;
 
-/// First and last year that `epoch2time` accepts. C: `src/rtkcmn.c:1628`.
-const YEAR_RANGE: std::ops::RangeInclusive<i32> = 1970..=2099;
-
 /// First year of the calendar tables of `epoch2time` and `time2epoch`.
+/// C: `1970`, `src/rtkcmn.c:1626` and `1656`.
 const BASE_YEAR: i32 = 1970;
 
-/// Days of four years including one leap year. C: `1461`, `src/rtkcmn.c:1650`.
+/// Last year that `epoch2time` accepts. C: `2099`, `src/rtkcmn.c:1626`.
+const LAST_YEAR: i32 = 2099;
+
+/// Years that `epoch2time` accepts. C: `src/rtkcmn.c:1626`.
+const YEAR_RANGE: RangeInclusive<i32> = BASE_YEAR..=LAST_YEAR;
+
+/// Months of a year. C: `12`, `src/rtkcmn.c:1626` and `1656`.
+const MONTHS_PER_YEAR: i32 = 12;
+
+/// First month and first day of a month have the number 1. C: `src/rtkcmn.c:1626`
+/// and `1656`.
+const FIRST_NUMBER: i32 = 1;
+
+/// Days of a common year. C: `365`, `src/rtkcmn.c:1629`.
+const DAYS_PER_YEAR: i64 = 365;
+
+/// Years between two leap days. C: `4`, `src/rtkcmn.c:1629` and `1656`.
+const YEARS_PER_LEAP_CYCLE: i32 = 4;
+
+/// The year before `BASE_YEAR`, base of the leap days count. C: `1969`, `src/rtkcmn.c:1629`.
+const LEAP_COUNT_BASE_YEAR: i32 = BASE_YEAR - 1;
+
+/// First month after the leap day (March). C: `mon>=3`, `src/rtkcmn.c:1629`.
+const MARCH: i32 = 3;
+
+/// Correction of the day count: `doy` and the day of the month both start at 1.
+/// C: `-2`, `src/rtkcmn.c:1629`.
+const DAY_COUNT_CORRECTION: i64 = 2;
+
+/// Days of four years including one leap year. C: `1461`, `src/rtkcmn.c:1653`.
 const DAYS_PER_4_YEARS: i64 = 1461;
 
-/// Largest number of decimals of `format`. C: `src/rtkcmn.c:2006`.
+/// Largest number of decimals of `format`. C: `12`, `src/rtkcmn.c:2004`.
 const MAX_DECIMALS: usize = 12;
 
-/// Day of year of the first day of each month in a non-leap year.
+/// Base of the decimals. C: `10.0` in `pow(10.0,n)`, `src/rtkcmn.c:2005`.
+const DECIMAL_BASE: f64 = 10.0;
+
+/// Half of the last printed decimal unit. C: `0.5` in `0.5/pow(10.0,n)`, `src/rtkcmn.c:2005`.
+const HALF_UNIT: f64 = 0.5;
+
+/// Digits of the whole seconds in the text. C: `%02.0f` and `n<=0?2:n+3`, `src/rtkcmn.c:2007-2008`.
+const SEC_INT_DIGITS: usize = 2;
+
+/// Width of the decimal point in the text. C: the `3` of `n+3`, `src/rtkcmn.c:2008`.
+const POINT_WIDTH: usize = 1;
+
+/// Day of year of the first day of each month in a common year.
 /// C: `doy` in `epoch2time`, `src/rtkcmn.c:1622`.
 const DOY: [i32; 12] = [1, 32, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335];
 
-/// Days of each month over four years, starting with a leap-free year after 1970.
+/// Days of each month over four years, starting with a common year after 1970.
 /// C: `mday` in `time2epoch`, `src/rtkcmn.c:1644`.
 const MDAY: [i64; 48] = [
     31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31,
@@ -51,8 +99,13 @@ const MDAY: [i64; 48] = [
 /// as in C, rounding can give exactly `1.0`. The valid calendar range is the years
 /// 1970 to 2099.
 ///
-/// Comparison (`==`, `<`, ...) uses the difference of the two times, as C code
-/// compares times with `timediff`.
+/// Comparison (`==`, `<`, ...) follows C `timediff`: the sign of the difference of
+/// the two times, so it is not a total order. A NaN fraction compares as
+/// unordered, and a fraction of `1.0` against a tiny fraction of the next second
+/// can compare as equal or in the wrong order, because of the rounding of the sum.
+/// For this reason `Time` has no `Eq`, `Ord` or `Hash` on purpose.
+///
+/// There is no "no time" value: use `Option<Time>`.
 ///
 /// ```
 /// use rtklib2_core::time::Time;
@@ -75,7 +128,8 @@ impl Time {
     ///
     /// C: `epoch2time`, `src/rtkcmn.c:1620`. C returns time 0 for a year outside
     /// 1970..=2099 or a month outside 1..=12; this function returns
-    /// [`Error::InvalidTime`] for these, and for a value that is not finite.
+    /// [`Error::InvalidTime`] for these, for a value that is not finite, and for a
+    /// second value whose whole part does not fit in 64 bits.
     pub fn from_calendar(ep: [f64; 6]) -> Result<Time, Error> {
         if ep.iter().any(|v| !v.is_finite()) {
             return Err(Error::InvalidTime);
@@ -84,32 +138,38 @@ impl Time {
         let year = ep[0] as i32;
         let mon = ep[1] as i32;
         let day = ep[2] as i32;
-        if !YEAR_RANGE.contains(&year) || !(1..=12).contains(&mon) {
+        if !YEAR_RANGE.contains(&year) || !(FIRST_NUMBER..=MONTHS_PER_YEAR).contains(&mon) {
             return Err(Error::InvalidTime);
         }
         // leap year if year%4==0 in 1901-2099
-        let days = i64::from(year - BASE_YEAR) * 365
-            + i64::from((year - 1969) / 4)
-            + i64::from(DOY[(mon - 1) as usize])
+        let days = i64::from(year - BASE_YEAR) * DAYS_PER_YEAR
+            + i64::from((year - LEAP_COUNT_BASE_YEAR) / YEARS_PER_LEAP_CYCLE)
+            + i64::from(DOY[(mon - FIRST_NUMBER) as usize])
             + i64::from(day)
-            - 2
-            + i64::from(year % 4 == 0 && mon >= 3);
+            - DAY_COUNT_CORRECTION
+            + i64::from(year % YEARS_PER_LEAP_CYCLE == 0 && mon >= MARCH);
         let sec = ep[5].floor();
+        let frac = ep[5] - sec;
+        // The whole seconds must fit in 64 bits (the cast below would saturate).
+        if !(i64::MIN as f64..i64::MAX as f64).contains(&sec) {
+            return Err(Error::InvalidTime);
+        }
         let secs = days
             .saturating_mul(SECS_PER_DAY)
-            .saturating_add(i64::from(ep[3] as i32) * 3600)
-            .saturating_add(i64::from(ep[4] as i32) * 60)
+            .saturating_add(i64::from(ep[3] as i32) * SECS_PER_HOUR)
+            .saturating_add(i64::from(ep[4] as i32) * SECS_PER_MIN)
             .saturating_add(sec as i64);
-        Ok(Time {
-            secs,
-            frac: ep[5] - sec,
-        })
+        Ok(Time { secs, frac })
     }
 
     /// Converts the time to a calendar time `[year, month, day, hour, minute, second]`.
     ///
-    /// C: `time2epoch`, `src/rtkcmn.c:1642`. Correct for 1970 to 2099. Unlike C,
-    /// a time before 1970 uses floor division, so the time of day stays in range.
+    /// C: `time2epoch`, `src/rtkcmn.c:1642`. Correct for 1970 to 2099.
+    ///
+    /// Known difference K4: C divides toward zero (`src/rtkcmn.c:1651-1656`), so a
+    /// time before 1970 gives a wrong date there. This function uses floor division
+    /// and gives the true date of the proleptic Gregorian calendar (the year is
+    /// right while the leap rule of 1901-2099 holds).
     pub fn to_calendar(self) -> [f64; 6] {
         // leap year if year%4==0 in 1901-2099
         let days = self.secs.div_euclid(SECS_PER_DAY);
@@ -125,13 +185,17 @@ impl Time {
             mon += 1;
         }
         let mon = mon as i64;
+        let months = i64::from(MONTHS_PER_YEAR);
+        let first = i64::from(FIRST_NUMBER);
         [
-            (i64::from(BASE_YEAR) + days.div_euclid(DAYS_PER_4_YEARS) * 4 + mon / 12) as f64,
-            (mon % 12 + 1) as f64,
-            (day + 1) as f64,
-            (sec / 3600) as f64,
-            (sec % 3600 / 60) as f64,
-            (sec % 60) as f64 + self.frac,
+            (i64::from(BASE_YEAR)
+                + days.div_euclid(DAYS_PER_4_YEARS) * i64::from(YEARS_PER_LEAP_CYCLE)
+                + mon / months) as f64,
+            (mon % months + first) as f64,
+            (day + first) as f64,
+            (sec / SECS_PER_HOUR) as f64,
+            (sec % SECS_PER_HOUR / SECS_PER_MIN) as f64,
+            (sec % SECS_PER_MIN) as f64 + self.frac,
         ]
     }
 
@@ -141,7 +205,7 @@ impl Time {
     /// below -1E9 or above 1E9; this function returns [`Error::InvalidTime`] for
     /// that, and for a value that is not finite. For a negative time of week with a
     /// fraction the whole seconds are rounded down (C truncates and keeps a negative
-    /// fraction); the value is the same.
+    /// fraction); the result is the same time up to the rounding of the fraction.
     pub fn from_gps_week(week: i32, tow: f64) -> Result<Time, Error> {
         if !tow.is_finite() || !(-MAX_TOW..=MAX_TOW).contains(&tow) {
             return Err(Error::InvalidTime);
@@ -155,13 +219,17 @@ impl Time {
 
     /// Returns the GPS week number and the time of week (s).
     ///
-    /// C: `time2gpst`, `src/rtkcmn.c:1687`. Unlike C, a time before the GPS origin
-    /// gives a negative week and a time of week of 0 or more.
+    /// C: `time2gpst`, `src/rtkcmn.c:1687`.
+    ///
+    /// Known difference K4: C divides toward zero (`src/rtkcmn.c:1690-1694`), so a
+    /// time before the GPS origin gives a week 0 and a negative time of week there.
+    /// This function uses floor division: the week is negative and the time of week
+    /// is in `0..604800` (plus the fraction). The week saturates at the `i32` limits.
     pub fn to_gps_week(self) -> (i32, f64) {
         let sec = self.secs.saturating_sub(GPS_EPOCH_SECS);
         let w = sec.div_euclid(SECS_PER_WEEK);
         let week = i32::try_from(w).unwrap_or(if w < 0 { i32::MIN } else { i32::MAX });
-        (week, (sec - w * SECS_PER_WEEK) as f64 + self.frac)
+        (week, sec.rem_euclid(SECS_PER_WEEK) as f64 + self.frac)
     }
 
     /// Whole seconds since 1970-01-01 00:00:00 (`gtime_t.time`).
@@ -174,7 +242,7 @@ impl Time {
         self.frac
     }
 
-    /// Moves the time by whole weeks so that it is at most half a week from `reference`.
+    /// Moves the time by one week so that it is at most half a week from `reference`.
     ///
     /// C: `adjweek`, `src/rinex.c:161`. It moves by one week only, as C does.
     pub fn adjust_week(self, reference: Time) -> Time {
@@ -191,16 +259,20 @@ impl Time {
     /// Formats the time as `yyyy/mm/dd hh:mm:ss.sss` with `decimals` decimals (at most 12).
     ///
     /// C: `time2str`, `src/rtkcmn.c:2000`. When the fraction rounds up to the next
-    /// second, the second is increased first, as in C.
+    /// second, the second is increased first, as in C (`src/rtkcmn.c:2005`).
     pub fn format(self, decimals: usize) -> String {
         let n = decimals.min(MAX_DECIMALS);
         let mut t = self;
-        if 1.0 - t.frac < 0.5 / 10f64.powi(n as i32) {
+        if 1.0 - t.frac < HALF_UNIT / DECIMAL_BASE.powi(n as i32) {
             t.secs = t.secs.saturating_add(1);
             t.frac = 0.0;
         }
         let ep = t.to_calendar();
-        let width = if n == 0 { 2 } else { n + 3 };
+        let width = if n == 0 {
+            SEC_INT_DIGITS
+        } else {
+            n + SEC_INT_DIGITS + POINT_WIDTH
+        };
         format!(
             "{:04.0}/{:02.0}/{:02.0} {:02.0}:{:02.0}:{:0width$.n$}",
             ep[0], ep[1], ep[2], ep[3], ep[4], ep[5]
@@ -212,6 +284,9 @@ impl Add<f64> for Time {
     type Output = Time;
 
     /// Adds `dt` seconds. C: `timeadd`, `src/rtkcmn.c:1762`.
+    ///
+    /// The whole seconds saturate at the `i64` limits. A `dt` that is not finite
+    /// gives a time with a NaN fraction.
     fn add(self, dt: f64) -> Time {
         let mut t = self;
         t.frac += dt;
@@ -225,7 +300,7 @@ impl Add<f64> for Time {
 impl Sub<f64> for Time {
     type Output = Time;
 
-    /// Subtracts `dt` seconds: `self + (-dt)`.
+    /// Subtracts `dt` seconds: `self + (-dt)`. The whole seconds saturate, as in `Add<f64>`.
     fn sub(self, dt: f64) -> Time {
         self + (-dt)
     }
@@ -268,33 +343,33 @@ mod tests {
     #[test]
     fn utest3_calendar_round_trip() {
         let near = |a: f64, b: f64| (a - b).abs() < 1e-14;
-        // t_time.c:70-71 ep0
+        // t_time.c:71-72 ep0
         let ep = cal([1980.0, 1.0, 6.0, 0.0, 0.0, 0.0]).to_calendar();
         assert_eq!(ep, [1980.0, 1.0, 6.0, 0.0, 0.0, 0.0]);
-        // t_time.c:72-73 ep1, tolerance 1E-14
+        // t_time.c:73-74 ep1, tolerance 1E-14
         let ep = cal([2004.0, 2.0, 28.0, 2.0, 0.0, 59.999999]).to_calendar();
         assert_eq!(ep[..5], [2004.0, 2.0, 28.0, 2.0, 0.0]);
         assert!(near(ep[5], 59.999999));
-        // t_time.c:74-75 ep2
+        // t_time.c:75-76 ep2
         let ep = cal([2004.0, 2.0, 29.0, 2.0, 0.0, 30.0]).to_calendar();
         assert_eq!(ep, [2004.0, 2.0, 29.0, 2.0, 0.0, 30.0]);
-        // t_time.c:76-77 ep3
+        // t_time.c:77-78 ep3
         let ep = cal([2004.0, 12.0, 31.0, 23.0, 59.0, 59.999999]).to_calendar();
         assert_eq!(ep[..5], [2004.0, 12.0, 31.0, 23.0, 59.0]);
         assert!(near(ep[5], 59.999999));
-        // t_time.c:78-79 ep4
+        // t_time.c:79-80 ep4
         let ep = cal([2037.0, 10.0, 1.0, 0.0, 0.0, 0.0]).to_calendar();
         assert_eq!(ep, [2037.0, 10.0, 1.0, 0.0, 0.0, 0.0]);
-        // t_time.c:81-82 ep5
+        // t_time.c:82-83 ep5
         let ep = cal([2049.0, 2.0, 3.0, 4.0, 5.0, 6.0]).to_calendar();
         assert_eq!(ep, [2049.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
-        // t_time.c:83-84 ep6
+        // t_time.c:84-85 ep6
         let ep = cal([2099.0, 12.0, 31.0, 23.0, 59.0, 59.999999]).to_calendar();
         assert_eq!(ep[..5], [2099.0, 12.0, 31.0, 23.0, 59.0]);
         assert!(near(ep[5], 59.999999));
     }
 
-    /// t_time.c:87-103 utest3 loop over every day of 1970..=2099.
+    /// t_time.c:89-105 utest3 loop over every day of 1970..=2099.
     #[test]
     fn utest3_every_day() {
         let mut mday = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
@@ -312,33 +387,33 @@ mod tests {
         }
     }
 
-    /// t_time.c:109-143 utest4, explicit values.
+    /// t_time.c:109-142 utest4, explicit values.
     #[test]
     fn utest4_gps_week_to_calendar() {
-        // t_time.c:117-118
+        // t_time.c:115-116
         let t = Time::from_gps_week(0, 0.0).unwrap();
         assert_eq!(t.to_calendar(), [1980.0, 1.0, 6.0, 0.0, 0.0, 0.0]);
-        // t_time.c:119-120
+        // t_time.c:117-118
         let t = Time::from_gps_week(1400, 86400.0).unwrap();
         assert_eq!(t.to_calendar(), [2006.0, 11.0, 6.0, 0.0, 0.0, 0.0]);
-        // t_time.c:121-122
+        // t_time.c:119-120
         let t = Time::from_gps_week(1400, 86400.0 * 7.0 - 1.0).unwrap();
         assert_eq!(t.to_calendar(), [2006.0, 11.0, 11.0, 23.0, 59.0, 59.0]);
-        // t_time.c:123-124
+        // t_time.c:121-122
         let t = Time::from_gps_week(1400, 86400.0 * 7.0).unwrap();
         assert_eq!(t.to_calendar(), [2006.0, 11.0, 12.0, 0.0, 0.0, 0.0]);
-        // t_time.c:125-126
+        // t_time.c:123-124
         let t = Time::from_gps_week(1401, 0.0).unwrap();
         assert_eq!(t.to_calendar(), [2006.0, 11.0, 12.0, 0.0, 0.0, 0.0]);
-        // t_time.c:128-129
+        // t_time.c:126-127
         let t = Time::from_gps_week(4000, 0.0).unwrap();
         assert_eq!(t.to_calendar(), [2056.0, 9.0, 3.0, 0.0, 0.0, 0.0]);
-        // t_time.c:130-131
+        // t_time.c:128-129
         let t = Time::from_gps_week(6260, 345600.0).unwrap();
         assert_eq!(t.to_calendar(), [2099.0, 12.0, 31.0, 0.0, 0.0, 0.0]);
     }
 
-    /// t_time.c:135-141 utest4 loop, weeks 1000..=6260, step 3600 s.
+    /// t_time.c:133-141 utest4 loop, weeks 1000..=6260, step 3600 s.
     #[test]
     fn utest4_gps_week_round_trip() {
         for w in 1000..=6260 {
@@ -391,7 +466,7 @@ mod tests {
         );
     }
 
-    /// t_time.c:167-189 utest6.
+    /// t_time.c:167-187 utest6.
     #[test]
     fn utest6_diff() {
         let ep0 = [2003.0, 12.0, 31.0, 23.0, 59.0, 59.0];
@@ -409,19 +484,21 @@ mod tests {
     /// t_time.c:232-265 utest9.
     #[test]
     fn utest9_format() {
+        // t_time.c:233 has 59.1234567890123456. This literal is the same f64 with
+        // 17 significant digits, because clippy rejects the longer text.
         let ep0 = [1970.0, 12.0, 31.0, 23.0, 59.0, 59.123_456_789_012_344];
         let ep1 = [2004.0, 1.0, 1.0, 0.0, 0.0, 0.0];
         let ep2 = [2006.0, 2.0, 28.0, 23.0, 59.0, 59.9999995];
-        assert_eq!(cal(ep0).format(0), "1970/12/31 23:59:59"); // t_time.c:244-246
-        // t_time.c:247-249, n = -1 is clamped to 0 in C. The argument is usize here,
+        assert_eq!(cal(ep0).format(0), "1970/12/31 23:59:59"); // t_time.c:239-241
+        // t_time.c:242-244, n = -1 is clamped to 0 in C. The argument is usize here,
         // so this case is covered by decimals 0.
-        assert_eq!(cal(ep0).format(10), "1970/12/31 23:59:59.1234567890"); // t_time.c:250-252
-        assert_eq!(cal(ep1).format(0), "2004/01/01 00:00:00"); // t_time.c:253-255
-        // t_time.c:256-258, n = 16 is clamped to 12.
+        assert_eq!(cal(ep0).format(10), "1970/12/31 23:59:59.1234567890"); // t_time.c:245-247
+        assert_eq!(cal(ep1).format(0), "2004/01/01 00:00:00"); // t_time.c:248-250
+        // t_time.c:251-253, n = 16 is clamped to 12.
         assert_eq!(cal(ep1).format(16), "2004/01/01 00:00:00.000000000000");
-        assert_eq!(cal(ep2).format(0), "2006/03/01 00:00:00"); // t_time.c:259-261
-        assert_eq!(cal(ep2).format(6), "2006/03/01 00:00:00.000000"); // t_time.c:262-264
-        assert_eq!(cal(ep2).format(7), "2006/02/28 23:59:59.9999995"); // t_time.c:265-266
+        assert_eq!(cal(ep2).format(0), "2006/03/01 00:00:00"); // t_time.c:254-256
+        assert_eq!(cal(ep2).format(6), "2006/03/01 00:00:00.000000"); // t_time.c:257-259
+        assert_eq!(cal(ep2).format(7), "2006/02/28 23:59:59.9999995"); // t_time.c:260-262
     }
 
     /// `epoch2time` returns time 0 in C for these inputs: rtkcmn.c:1626.
@@ -466,7 +543,8 @@ mod tests {
         assert_eq!(t + 0.5 - t, 0.5);
     }
 
-    /// `timeadd` normalizes the fraction: negative fraction borrows a second.
+    /// `timeadd` normalizes the fraction (`floor` of the sum, rtkcmn.c:1766): a negative
+    /// fraction borrows a second. Expected values: the rule of that line.
     #[test]
     fn add_keeps_fraction_in_range() {
         let t = cal([2000.0, 1.0, 1.0, 0.0, 0.0, 0.0]) + -0.25;
@@ -474,7 +552,8 @@ mod tests {
         assert_eq!(t.frac(), 0.75);
     }
 
-    /// Comparison is the sign of the difference (`timediff`).
+    /// Comparison is the sign of the difference: `timediff`, rtkcmn.c:1776, as C code
+    /// compares times. Expected values: the rule of that line.
     #[test]
     fn ordering_uses_difference() {
         let a = cal([2000.0, 1.0, 1.0, 0.0, 0.0, 0.5]);
@@ -491,9 +570,9 @@ mod tests {
     #[test]
     fn adjust_week_moves_by_one_week() {
         let r = cal([2020.0, 6.0, 15.0, 12.0, 0.0, 0.0]);
-        // More than half a week later: moves one week back (rinex.c:164).
+        // More than half a week later: moves one week back (rinex.c:165).
         assert_eq!((r + 302401.0).adjust_week(r), r + 302401.0 - 604800.0);
-        // More than half a week earlier: moves one week forward (rinex.c:163).
+        // More than half a week earlier: moves one week forward (rinex.c:164).
         assert_eq!((r - 302401.0).adjust_week(r), r - 302401.0 + 604800.0);
         // Exactly half a week, and inside the window, stay.
         assert_eq!((r + 302400.0).adjust_week(r), r + 302400.0);
@@ -501,7 +580,7 @@ mod tests {
         assert_eq!((r + 10.0).adjust_week(r), r + 10.0);
     }
 
-    /// `time2str` rolls the second when the fraction rounds to 1: rtkcmn.c:2007.
+    /// `time2str` rolls the second when the fraction rounds to 1: rtkcmn.c:2005.
     #[test]
     fn format_rounds_up_to_next_second() {
         let t = cal([2000.0, 1.0, 1.0, 0.0, 0.0, 0.9999]);
@@ -514,15 +593,105 @@ mod tests {
         assert_eq!(t.format(3), "2000/01/01 00:01:00.000");
     }
 
-    /// Times before 1970 do not panic and the calendar round trip holds.
+    /// Times at the limits of the `i64` range give no panic and no wrap (RR-4-F1).
     #[test]
-    fn times_before_epoch_do_not_panic() {
-        let t = cal([1970.0, 1.0, 1.0, 0.0, 0.0, 0.0]) + -1.5;
-        let _ = t.to_calendar();
-        let _ = t.to_gps_week();
-        let _ = t.format(3);
-        let _ = (t + 1e300).to_calendar();
-        let _ = (t + f64::NAN).secs();
+    fn extreme_times_do_not_panic() {
+        let base = cal([1975.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
+        for dt in [
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NAN,
+            -1e19,
+            1e19,
+            -1e300,
+            1e300,
+            -9.2e18,
+            9.2e18,
+        ] {
+            for t in [base + dt, base - dt, (base + dt) + dt] {
+                let (week, tow) = t.to_gps_week();
+                if !t.frac().is_nan() {
+                    assert!((0.0..=604_801.0).contains(&tow), "tow {tow} for dt {dt}");
+                }
+                let _ = week;
+                let _ = t.to_calendar();
+                let _ = t.format(3);
+                let _ = t.format(0);
+                let _ = t - base;
+                let _ = t.partial_cmp(&base);
+            }
+        }
+        assert_eq!(
+            Time::from_calendar([2000.0, 1.0, 1.0, 0.0, 0.0, 1e300]),
+            Err(Error::InvalidTime)
+        );
+        let _ = Time::from_calendar([2000.0, 1.0, 1.0, 1e300, -1e300, 0.0]);
+    }
+
+    /// Known difference K4: `to_calendar` and `to_gps_week` use floor division.
+    /// C divides toward zero (rtkcmn.c:1651-1656 and 1690-1694), which is wrong
+    /// before 1970 and before the GPS origin. The expected values for the times
+    /// before 1970 come from the POSIX definition of the time: 86400 s per day,
+    /// proleptic Gregorian calendar, second 0 is 1970-01-01 00:00:00.
+    #[test]
+    fn k4_times_before_1970_and_before_gps_origin() {
+        let epoch = cal([1970.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
+        // C rule, 1970 or later: the second 951868800 is 2000-03-01 00:00:00
+        // (10957 days to 2000-01-01, 31 + 29 days more, times 86400).
+        let t = epoch + 951_868_800.0;
+        assert_eq!(t.secs(), 951_868_800);
+        assert_eq!(t.to_calendar(), [2000.0, 3.0, 1.0, 0.0, 0.0, 0.0]);
+        // C rule: week = sec / 604800, tow = sec - week * 604800 (rtkcmn.c:1691-1694).
+        // 1980-01-13 00:00:00.5 is one week and 0.5 s after the GPS origin.
+        let t = cal([1980.0, 1.0, 13.0, 0.0, 0.0, 0.5]);
+        assert_eq!(t.to_gps_week(), (1, 0.5));
+        // POSIX: -1 s is 1969-12-31 23:59:59.
+        let t = epoch + -1.0;
+        assert_eq!(t.secs(), -1);
+        assert_eq!(t.to_calendar(), [1969.0, 12.0, 31.0, 23.0, 59.0, 59.0]);
+        assert_eq!(t.format(3), "1969/12/31 23:59:59.000");
+        // POSIX: -1.25 s is 1969-12-31 23:59:58.75.
+        let t = epoch + -1.25;
+        assert_eq!(t.to_calendar(), [1969.0, 12.0, 31.0, 23.0, 59.0, 58.75]);
+        assert_eq!(t.format(3), "1969/12/31 23:59:58.750");
+        // POSIX: 1968 is a leap year, 1968-01-01 is day -731, so 1968-02-29 is day
+        // -672. Add 1 h 1 min 1 s.
+        let t = epoch + (-672.0 * 86400.0 + 3661.0);
+        assert_eq!(t.to_calendar(), [1968.0, 2.0, 29.0, 1.0, 1.0, 1.0]);
+        assert_eq!(t.format(0), "1968/02/29 01:01:01");
+        // The second before the GPS origin is week -1, tow 604799.
+        let origin = Time::from_gps_week(0, 0.0).unwrap();
+        let t = origin + -1.0;
+        assert_eq!(t.to_gps_week(), (-1, 604_799.0));
+        assert_eq!(t.to_calendar(), [1980.0, 1.0, 5.0, 23.0, 59.0, 59.0]);
+        // One week and half a second before the origin is week -2, tow 604799.5.
+        let t = origin + -(604_800.0 + 0.5);
+        assert_eq!(t.to_gps_week(), (-2, 604_799.5));
+    }
+
+    /// A fraction of exactly 1.0 rolls the second in `format`: `time2str`, rtkcmn.c:2005
+    /// (`1.0-t.sec` is 0, below `0.5/pow(10.0,n)`).
+    #[test]
+    fn format_fraction_one_rolls_over() {
+        let t = cal([2000.0, 1.0, 1.0, 0.0, 0.0, -1e-20]);
+        assert_eq!(t.frac(), 1.0);
+        assert_eq!(t.secs(), 946_684_799);
+        assert_eq!(t.format(3), "2000/01/01 00:00:00.000");
+        assert_eq!(t.format(0), "2000/01/01 00:00:00");
+        assert_eq!(t.format(12), "2000/01/01 00:00:00.000000000000");
+    }
+
+    /// A negative time of week with a fraction (`gpst2time`, rtkcmn.c:1672-1679):
+    /// the time minus the time of the same week with tow 0 equals the tow, within
+    /// the tolerance of utest4 (t_time.c:78 uses 1E-14).
+    #[test]
+    fn gps_week_negative_tow_with_fraction() {
+        for (week, tow) in [(1000, -0.25), (1000, -1.5), (2000, -86400.75), (0, -0.1)] {
+            let t = Time::from_gps_week(week, tow).unwrap();
+            let t0 = Time::from_gps_week(week, 0.0).unwrap();
+            assert!(((t - t0) - tow).abs() < 1e-14, "week {week} tow {tow}");
+            assert!((0.0..=1.0).contains(&t.frac()));
+        }
     }
 
     #[test]
