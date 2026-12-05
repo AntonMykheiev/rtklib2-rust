@@ -24,13 +24,15 @@
 //! # The signals that C drops
 //!
 //! C drops a signal when `sig_idx` gives a negative index (`src/rcv/ublox.c:284-300`,
-//! `src/rcv/ublox.c:485-488`). The reference build of `rnx2rtkp` and `convbin` has
-//! `NFREQ=4` and `NEXOBS=3` (`testdata/reference/commands.txt`, not the defaults 3 and 0
-//! of `src/rtklib.h:159-164`). With these values `sig_idx` keeps every code that
+//! `src/rcv/ublox.c:485-488`). The reference build of `rnx2rtkp` has `NFREQ=4` and
+//! `NEXOBS=3` (`testdata/reference/commands.txt`, not the defaults 3 and 0 of
+//! `src/rtklib.h:159-164`). That file holds no `convbin` build: a `convbin` that is used
+//! for a comparison with this decoder must be built with the same `-DNFREQ=4
+//! -DNEXOBS=3`. With these values `sig_idx` keeps every code that
 //! [`ids::signal`] gives for a signal of GPS, GLONASS, Galileo, QZSS, NavIC and SBAS,
 //! because the extra slots hold GPS and QZSS L2 CM, Galileo E1 B and E5b I and QZSS L1S
 //! (`src/rcv/ublox.c:289-297`) and every other code has a frequency index below 4
-//! (`src/rtkcmn.c:611-694`). It drops one case: BeiDou `1P` and `1D` (sigId 5 and 6),
+//! (`src/rtkcmn.c:611-706`, the last function is `code2freq_IRN`). It drops one case: BeiDou `1P` and `1D` (sigId 5 and 6),
 //! because the frequency index of BeiDou B1C is 4 (`src/rtkcmn.c:690`). The decoder
 //! drops them too. It also drops a signal that [`ids::signal`] does not list, as C does
 //! (`CODE_NONE` has no frequency index).
@@ -39,18 +41,24 @@
 //!
 //! - K1. The state of C is kept for each frequency slot (`raw->lockt[sat-1][idx]`). The
 //!   state here is kept for each satellite and code. The two differ only when two codes
-//!   of one satellite share a slot (GPS L5 I and L5 Q, for example). A receiver does not
-//!   send both, and when it does, C keeps one of them (the later one) and this decoder
-//!   keeps both.
-//! - K2. C reads at most `MAXOBS` measurements (`src/rtklib.h:253`, `src/rcv/ublox.c:443`).
+//!   of one satellite share a slot (GPS L5 I and L5 Q, for example): C then keeps one
+//!   value for both (the later one wins), and this decoder keeps both codes. No source
+//!   says whether a receiver sends two such signals in one epoch.
+//! - K2. C stops when `obs.data` holds `MAXOBS` satellite records (`n<MAXOBS`,
+//!   `src/rtklib.h:253`, `src/rcv/ublox.c:443`; `n` grows at `src/rcv/ublox.c:532`).
 //!   There is no limit here (the same as known difference K8 of the RINEX reader).
-//! - K3. A time of week that is not finite or is outside +-1E9 s gives no epoch, because
-//!   [`Time::from_gps_week`] rejects it. C uses 0 for the values outside +-1E9
-//!   (`src/rtkcmn.c:1672`).
+//! - K3. A time of week that is not finite or is outside +-1E9 s gives no epoch, and no
+//!   state is changed, because [`Time::from_gps_week`] rejects it. C uses tow 0 for such
+//!   a value (`src/rtkcmn.c:1672`), still runs the loop and updates its state.
 //! - K4. A GLONASS frequency channel that does not fit [`i8`] after `freqId - 7` is not
 //!   stored. The valid range of `freqId` is 0 to 13 (3.17.6).
-//! - K5. A message that is longer than 16 + 32 * numMeas bytes is accepted, as in C
-//!   (`src/rcv/ublox.c:399`).
+//!
+//! # Length of the payload
+//!
+//! 3.17.6 gives the length 16 + numMeas * 32, and the other decoders of this crate
+//! require the exact length. [`Rawx::from_payload`] accepts a longer payload and
+//! ignores the bytes after the last measurement, as C does (`src/rcv/ublox.c:399` tests
+//! only for too few bytes). A shorter payload is an error.
 //!
 //! # Values that are not there
 //!
@@ -60,8 +68,9 @@
 //! no signal strength. The LLI is always set.
 //!
 //! The satellites of the epoch are in the order of their first measurement in the
-//! message, and the signals of a satellite likewise, as in `obs.data` of C
-//! (`src/rcv/ublox.c:518-533`).
+//! message, as in `obs.data` of C (`src/rcv/ublox.c:518-533`). C puts each signal into
+//! a slot of the satellite that `sig_idx` chooses (`src/rcv/ublox.c:485`, `534-541`);
+//! here the signals of a satellite are in the order of their first measurement.
 //!
 //! ```
 //! use rtklib2_formats::ubx::rawx::{Rawx, RawxDecoder};
@@ -284,7 +293,8 @@ impl Message for Rawx {
     /// Reads the message. C: the length checks of `decode_rxmrawx`
     /// (`src/rcv/ublox.c:390` and `399`, where C counts 8 bytes of frame more than the
     /// payload): a payload shorter than 16 bytes, or shorter than 16 + 32 * numMeas,
-    /// gives [`Error::Ubx`]. A longer payload is accepted (known difference K5).
+    /// gives [`Error::Ubx`]. A longer payload is accepted (see "Length of the payload"
+    /// in the module documentation).
     fn from_payload(payload: &[u8]) -> Result<Rawx, Error> {
         let fields = Fields::new(CLASS_RXM, ID_RAWX, payload);
         fields.expect_min_len(HEADER_LEN)?;
@@ -381,7 +391,8 @@ impl RawxDecoder {
     ///
     /// Returns `None` when the message gives no epoch: week 0 (`src/rcv/ublox.c:403`,
     /// the state is not changed) or a time of week that [`Time::from_gps_week`]
-    /// rejects (known difference K3). A message with no usable measurement gives an
+    /// rejects (known difference K3; C changes its state in this case, this decoder
+    /// does not). A message with no usable measurement gives an
     /// epoch with no satellite, as C gives `obs.n=0` (`src/rcv/ublox.c:545`).
     pub fn decode(&mut self, rawx: &Rawx) -> Option<ObsEpoch> {
         if rawx.week == 0 {
@@ -762,7 +773,7 @@ mod tests {
                 "length {len}"
             );
         }
-        // Exact length and a longer payload (K5, C accepts it).
+        // Exact length and a longer payload (C accepts it, line 399).
         assert_eq!(Rawx::from_payload(&full).unwrap().measurements.len(), 2);
         let mut longer = full.clone();
         longer.extend([0xaa; 7]);
@@ -823,6 +834,38 @@ mod tests {
     }
 
     #[test]
+    fn trk_stat_bits_are_separate() {
+        // 3.17.6: trkStat is the byte at 16 + 30 of the payload for the first
+        // measurement; bit 0 prValid, bit 1 cpValid, bit 2 halfCyc, bit 3 subHalfCyc.
+        // The bytes are written by hand, one flag bit at a time, and every other
+        // byte of the payload is 0.
+        const TRK_STAT_BYTE: usize = 16 + 30;
+        let rows: [(u8, [bool; 4]); 5] = [
+            (0b0000, [false, false, false, false]),
+            (0b0001, [true, false, false, false]),
+            (0b0010, [false, true, false, false]),
+            (0b0100, [false, false, true, false]),
+            (0b1000, [false, false, false, true]),
+        ];
+        for (track, expected) in rows {
+            let mut bytes = vec![0u8; 16 + 32];
+            bytes[11] = 1; // numMeas
+            bytes[TRK_STAT_BYTE] = track;
+            let m = &Rawx::from_payload(&bytes).unwrap().measurements[0];
+            assert_eq!(
+                [
+                    m.pr_valid,
+                    m.cp_valid,
+                    m.half_cycle_valid,
+                    m.half_cycle_subtracted
+                ],
+                expected,
+                "trkStat {track:#06b}"
+            );
+        }
+    }
+
+    #[test]
     fn bad_time_of_week_gives_no_epoch() {
         // K3.
         for tow in [f64::NAN, f64::INFINITY, 2.0e9, -2.0e9] {
@@ -830,6 +873,50 @@ mod tests {
             r.rcv_tow_s = tow;
             assert!(RawxDecoder::new().decode(&r).is_none(), "{tow}");
         }
+    }
+
+    #[test]
+    fn bad_time_of_week_changes_no_state() {
+        // K3. C would run the loop with tow 0; this decoder returns before the loop.
+        // First a good epoch: GPS 1 L1 C/A with lock time 5000 ms.
+        let mut d = RawxDecoder::new();
+        let mut good = meas(GPS, 1);
+        good.locktime_ms = 5000;
+        assert_eq!(next(&mut d, good.clone()).lli, 0);
+        // A message with a bad time, sigId 3 (above 1, line 458, would set the Gen 9
+        // flag) and a lock time of 9000 ms for the same signal (line 507 would store
+        // it), and a GLONASS channel (line 473).
+        let mut bad_sig = meas(GPS, 1);
+        bad_sig.sig_id = 3;
+        let mut bad_lock = meas(GPS, 1);
+        bad_lock.locktime_ms = 9000;
+        let mut glonass = meas(GLONASS, 8);
+        glonass.freq_id = 13;
+        let mut r = rawx(1, vec![bad_sig, bad_lock, glonass]);
+        r.rcv_tow_s = f64::NAN;
+        assert!(d.decode(&r).is_none());
+        assert_eq!(d.glonass_channel(sat(System::Glonass, 8)), None);
+        // Lock time 5000 again: with the state kept it is no fall (a stored 9000
+        // would give a slip, line 503), and cpStdev 6 is still invalid (Gen 8 limit
+        // 5, lines 421-423; a Gen 9 flag would make it valid).
+        let mut again = good;
+        again.cp_std_index = 6;
+        let s = next(&mut d, again);
+        assert_eq!((s.phase, s.lli), (None, 0));
+    }
+
+    #[test]
+    fn glonass_channel_is_set_for_a_signal_that_is_dropped() {
+        // C line 473 sets the channel before `sig_idx` (line 485) drops the signal.
+        // `ubx_sig` (lines 187-190) has GLONASS sigId 0 and 2 only, so sigId 1 gives
+        // CODE_NONE, which has no frequency index: `sig_idx` returns -1.
+        let mut d = RawxDecoder::new();
+        let mut m = meas(GLONASS, 8);
+        m.sig_id = 1;
+        m.freq_id = 12; // slot 5
+        let epoch = d.decode(&rawx(1, vec![m])).unwrap();
+        assert!(epoch.satellites.is_empty());
+        assert_eq!(d.glonass_channel(sat(System::Glonass, 8)), Some(5));
     }
 
     #[test]
