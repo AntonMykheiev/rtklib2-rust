@@ -761,7 +761,8 @@ mod tests {
         w.finish()
     }
 
-    /// All flags set; every field has its own value; signed fields are negative.
+    /// All flags set; every field has its own value; signed fields are negative,
+    /// except `lon` (negative in `nav_pvt_extreme_signed_values`).
     fn pvt_distinct() -> PvtRaw {
         PvtRaw {
             itow: 345_600_123,
