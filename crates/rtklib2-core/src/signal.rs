@@ -97,6 +97,9 @@ impl Code {
     /// The index of the carrier frequency of the code in the system: 0 is L1, 1 is
     /// L2, 2 is L5 for GPS. C: `code2idx`, `src/rtkcmn.c:722`.
     ///
+    /// A code of a band that the system does not have (for example `L7Q` for GPS)
+    /// gives `None`.
+    ///
     /// Slice S2 covers GPS only. For every other system the result is `None`; slice
     /// S3 adds them in this function.
     pub fn frequency_index(self, system: System) -> Option<usize> {
@@ -107,7 +110,9 @@ impl Code {
     }
 
     /// The carrier frequency (Hz) of the code in the system. C: `code2freq`,
-    /// `src/rtkcmn.c:744`. `None` replaces the C result `0.0` for an unknown code.
+    /// `src/rtkcmn.c:744`. `None` replaces the C result `0.0`.
+    /// A code of a band that the system does not have (for example `L7Q` for GPS)
+    /// gives `None`.
     ///
     /// Slice S2 covers GPS only. For every other system the result is `None`; slice
     /// S3 adds them in this function.
