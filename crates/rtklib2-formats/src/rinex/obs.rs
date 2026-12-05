@@ -7,7 +7,8 @@
 //! positions are the ones of the RINEX 2.11 document.
 
 use super::{
-    EPOCH_TIME_WIDTH, Line, Lines, field, header_label, label_has, parse_number, parse_time,
+    EPOCH_TIME_WIDTH, FIRST_VERSION, Line, Lines, field, header_label, label_has, parse_number,
+    parse_time, parse_version_line,
 };
 use crate::Error;
 use rtklib2_core::obs::{ObsEpoch, SatObs, SignalObs};
@@ -17,22 +18,9 @@ use std::cmp::Ordering;
 use std::io::BufRead;
 use std::path::Path;
 
-/// First RINEX version that the reader accepts (RINEX 2).
-const FIRST_VERSION: f64 = 2.0;
-
-/// Last RINEX version that the reader accepts. C: `ver<=2.99`, `src/rinex.c:460`.
-const LAST_VERSION: f64 = 2.99;
-
 /// First version with the RINEX 2.12 type names. C: `ver>=2.12`, `convcode`,
 /// `src/rinex.c:279`.
 const VERSION_2_12: f64 = 2.12;
-
-/// Column and width of the version. C: `str2num(buff,0,9)`, `src/rinex.c:673`.
-const VERSION_COLUMN: usize = 0;
-const VERSION_WIDTH: usize = 9;
-
-/// Column of the file type letter. C: `buff[20]`, `src/rinex.c:693`.
-const FILE_TYPE_COLUMN: usize = 20;
 
 /// File type letter of an observation file. C: `case 'O'`, `src/rinex.c:721`.
 const OBSERVATION_FILE_TYPE: u8 = b'O';
@@ -634,19 +622,7 @@ impl<R: BufRead> Decoder<R> {
 
     /// The line `RINEX VERSION / TYPE`. C: `readrnxh`, `src/rinex.c:672-712`.
     fn apply_version(&mut self, line: &Line) -> Result<(), Fail> {
-        let file_type = line.bytes.get(FILE_TYPE_COLUMN).copied().unwrap_or(b' ');
-        if file_type != OBSERVATION_FILE_TYPE {
-            return Err(Fail::Error(Error::WrongFileType {
-                found: char::from(file_type),
-            }));
-        }
-        let version = parse_number(field(&line.bytes, VERSION_COLUMN, VERSION_WIDTH))
-            .ok()
-            .flatten()
-            .ok_or_else(|| header_error(line.number, "the RINEX version does not parse"))?;
-        if !(FIRST_VERSION..=LAST_VERSION).contains(&version) {
-            return Err(Fail::Error(Error::UnsupportedVersion { version }));
-        }
+        let version = parse_version_line(line, OBSERVATION_FILE_TYPE)?;
         self.version = version;
         self.version_seen = true;
         // The system letter sets the default time system (`src/rinex.c:698-710`).
