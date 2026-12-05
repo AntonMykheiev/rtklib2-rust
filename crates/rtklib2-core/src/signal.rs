@@ -64,7 +64,9 @@ const GLONASS_MAX_CHANNEL: i32 = 6;
 enum Carrier {
     /// One frequency (Hz) for every satellite.
     Fixed(f64),
-    /// GLONASS FDMA: `base + step * channel` (Hz). C: `FREQ1_GLO+DFRQ1_GLO*fcn` and `FREQ2_GLO+DFRQ2_GLO*fcn`, `src/rtkcmn.c:630` and `634`.
+    /// GLONASS FDMA: `base + step * channel` (Hz).
+    /// C: `FREQ1_GLO+DFRQ1_GLO*fcn` and `FREQ2_GLO+DFRQ2_GLO*fcn`,
+    /// `src/rtkcmn.c:630` and `634`.
     Fdma { base: f64, step: f64 },
 }
 
