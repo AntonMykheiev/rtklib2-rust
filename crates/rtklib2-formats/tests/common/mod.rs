@@ -253,9 +253,7 @@ pub const POS_COLUMN_NAMES: [&str; POS_COLUMNS] = [
 pub const POS_DEVIATION_COLUMNS: std::ops::Range<usize> = 7..13;
 
 /// Bound of a standard deviation (m): the `.pos` file prints 4 decimals (one print step
-/// is 0.0001 m); the margin covers the `float` storage of C (K10). It is also the bound
-/// of the difference of two printed standard deviations, which differ by one print step
-/// at most. `untested`.
+/// is 0.0001 m); the margin covers the `float` storage of C (K10). `untested`.
 pub const DEVIATION_BOUND: f64 = 0.0001 + 1e-9;
 
 /// The 15 whitespace separated fields of a solution line, as text.

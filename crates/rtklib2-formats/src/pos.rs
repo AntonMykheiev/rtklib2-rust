@@ -44,13 +44,14 @@
 //!   which uses floor division (a negative week and a time of week in `0..604800`,
 //!   known difference K4). C `time2gpst` (`src/rtkcmn.c:1687-1695`) divides toward zero:
 //!   for a time less than one week before the GPS start it prints week 0 with a
-//!   negative time of week, for an earlier time a negative week with a time of week
-//!   from -604800 (not included) to 0.
+//!   negative time of week (the whole seconds are negative and the fraction `t.sec`,
+//!   below 1, is added after them, so the sum stays below 0), for an earlier time a
+//!   negative week with a time of week from -604800 (not included) to below 1.
 //! - A time whose week does not fit `i32` (known difference K12): [`Time::to_gps_week`]
 //!   stops the week at `i32::MIN` or `i32::MAX`, and the time of week still comes from
 //!   the whole number of seconds, so the pair is not a valid week and time of week.
 //!   The writer prints these two numbers. C casts the week to `int` (`src/rtkcmn.c:1691`),
-//!   which is undefined for such a value.
+//!   which is implementation-defined for such a value (C11 6.3.1.3 paragraph 3).
 //! - An empty program text (known difference K12): the writer prints it as it is, the
 //!   line `% program   : `. C prints `RTKLIB ver.<version> <patch level>` then
 //!   (`src/postpos.c:150-152`); `rnx2rtkp` always sets the text
