@@ -6,6 +6,7 @@ use rtklib2_core::sat::{Satellite, System};
 use rtklib2_formats::ubx::ids;
 use rtklib2_formats::ubx::nav_sat::{Health, SignalQuality};
 
+pub(crate) mod config;
 pub(crate) mod connection;
 pub(crate) mod dashboard;
 pub(crate) mod device;
