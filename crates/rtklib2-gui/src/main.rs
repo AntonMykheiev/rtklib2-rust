@@ -3,6 +3,10 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod message;
+mod panels;
+mod recorder;
+mod session;
 
 /// Title of the main window.
 const WINDOW_TITLE: &str = "rtklib2 GUI";
@@ -11,6 +15,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         WINDOW_TITLE,
         eframe::NativeOptions::default(),
-        Box::new(|_creation_context| Ok(Box::new(app::App))),
+        Box::new(|creation_context| Ok(Box::new(app::App::new(creation_context.egui_ctx.clone())))),
     )
 }
