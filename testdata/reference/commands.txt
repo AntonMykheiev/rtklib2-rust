@@ -456,9 +456,13 @@ Run spp_multi_str1_trace
               and the same IODnav, and a ttr that is 1 s earlier. The twin stays, the
               dropped record is the one with the later ttr. The two are next to each
               other in the sorted list because no record of another satellite has a
-              ttr between them (the 7 pairs are at the list positions 522-523,
-              579-580, 610-611, 1793-1794, 1852-1853, 1890-1891 and 1894-1895, counted
-              from 0). The lines are the first lines of the records in
+              ttr between them. The list positions are counted from 0 in the sorted
+              list of all 3017 records before the removal (the list after qsort,
+              with the BeiDou times as the C reader makes them: bdt2time with the
+              origin 2006-01-01 and bdt2gpst, rinex.c lines 1277 and 1278, so the
+              BeiDou records do not sort first). The 7 pairs are at the positions
+              82-83, 157-158, 188-189, 1589-1590, 1664-1665, 1702-1703 and
+              1706-1707. The lines are the first lines of the records in
               testdata/rinex/STR100AUS_R_20263000000_01D_MN.rnx. The date of all
               records is 2026-10-27, and toc is the time of the file:
                   dropped E14 toc 00:30:00 line 745   stays line 737    IODnav  37
@@ -477,30 +481,33 @@ Run spp_multi_str1_trace
               satellite, the same toc, the same toe, the same IODnav and a ttr that is
               1 s apart, and BOTH stay, because records of other satellites sort
               between them. Lines are the first lines of the records:
-                  E23 toc 00:30:00 lines 689 and 713   IODnav  37  (positions 515, 519)
-                  E26 toc 00:30:00 lines 697 and 729   IODnav  37  (positions 516, 520)
-                  E33 toc 00:30:00 lines 681 and 721   IODnav  37  (positions 518, 521)
-                  E16 toc 12:20:00 lines 13657 and 13697  IODnav 108  (positions 1784, 1789)
-                  E34 toc 12:20:00 lines 13665 and 13705  IODnav 108  (positions 1786, 1791)
-                  E06 toc 12:20:00 lines 13673 and 13713  IODnav 108  (positions 1783, 1788)
-                  E25 toc 12:20:00 lines 13681 and 13721  IODnav 108  (positions 1785, 1790)
-                  E03 toc 12:20:00 lines 13689 and 13729  IODnav 108  (positions 1782, 1787)
-              Example, the sorted list from position 515 (the number after "ttr" is
+                  E23 toc 00:30:00 lines 689 and 713   IODnav  37  (positions 75, 79)
+                  E26 toc 00:30:00 lines 697 and 729   IODnav  37  (positions 76, 80)
+                  E33 toc 00:30:00 lines 681 and 721   IODnav  37  (positions 78, 81)
+                  E16 toc 12:20:00 lines 13657 and 13697  IODnav 108  (positions 1580, 1585)
+                  E34 toc 12:20:00 lines 13665 and 13705  IODnav 108  (positions 1582, 1587)
+                  E06 toc 12:20:00 lines 13673 and 13713  IODnav 108  (positions 1579, 1584)
+                  E25 toc 12:20:00 lines 13681 and 13721  IODnav 108  (positions 1581, 1586)
+                  E03 toc 12:20:00 lines 13689 and 13729  IODnav 108  (positions 1578, 1583)
+              Example, the sorted list from position 75 (the number after "ttr" is
               the transmission time as seconds since the start of GPS week 0; all
-              have the same toe): 515 E23 (line 689, ttr 1477096865), 516 E26, 517
-              E31, 518 E33 (all four with ttr 1477096865), then 519 E23 (line 713,
-              ttr 1477096866). The record at 519 is compared with the last kept
-              record, E33 at 518, so it is kept, although E23 at 515 has the same
+              have the same toe): 75 E23 (line 689, ttr 1477096865), 76 E26, 77
+              E31, 78 E33 (all four with ttr 1477096865), then 79 E23 (line 713,
+              ttr 1477096866). The record at 79 is compared with the last kept
+              record, E33 at 78, so it is kept, although E23 at 75 has the same
               toe and IODnav.
               Of the 3010 records, 2223 are Galileo (the file has 2230, and 7 are
               dropped). The 12 NavIC records are part of the 3010 (none of them is
               dropped); uniqeph does not look at the systems of -sys.
               Facts for the use of these records (C source lines printed from the
               reference commit; the facts are not a judgment of the rules):
-              - Galileo records by (satellite, toe) in the 2223 kept records: 1156
-                groups. 1059 groups have one I/NAV and one F/NAV record (data source
-                517 and 258), 8 groups have two I/NAV records (the 8 pairs above),
-                89 groups have one record. seleph (src/ephemeris.c) uses the
+              - Galileo records by (satellite, toe) in the 2223 kept records (1164
+                I/NAV records, data source 517, and 1059 F/NAV records, 258): 1156
+                groups. 1051 groups have exactly one I/NAV and one F/NAV record (2102
+                records), 8 groups have three records, two I/NAV (the 8 pairs above)
+                and one F/NAV (24 records), and 97 groups have one I/NAV record only
+                (97 records). 1051 + 8 + 97 = 1156 groups, and 2102 + 24 + 97 = 2223
+                records. seleph (src/ephemeris.c) uses the
                 switch getseleph(SYS_GAL) (lines 455 to 457): the default of the
                 selection is 0 (eph_sel, lines 109 to 111), so there is no choice
                 between I/NAV and F/NAV. Line 458 skips a Galileo record whose toe is
