@@ -121,10 +121,13 @@ type Values = [f64; RECORD_VALUES];
 /// [`Error::WrongFileType`]; GLONASS (`G`) and SBAS (`H`) files are for a later slice.
 /// A missing `RINEX VERSION / TYPE` or `END OF HEADER` gives [`Error::Header`]. The
 /// Klobuchar parameters are read from the lines `ION ALPHA` and `ION BETA`
-/// (`decode_navh`, `src/rinex.c:523`): [`Navigation::klobuchar`] is `Some` when one of
-/// the two lines is present (a missing line gives four 0.0 values, as in C, where the
-/// four values of `nav->ion_gps` stay 0.0) and `None` when both are missing. The
-/// lines `DELTA-UTC: A0,A1,T,W` and `LEAP SECONDS` are not used.
+/// (`decode_navh`, `src/rinex.c:523`, writes `nav->ion_gps[0..4]` at `:532` and
+/// `nav->ion_gps[4..8]` at `:537`). When both lines are missing, [`Navigation::klobuchar`]
+/// is `None`: in C the eight values stay 0.0 (`navs` is a static, zeroed variable,
+/// `src/postpos.c:61`), and the model then uses its default parameters (`ionmodel`,
+/// `src/rtkcmn.c:3686`, when `norm(ion,8)<=0.0`; called from `ionocorr`,
+/// `src/pntpos.c:232`). When one line is missing, the result is `Some` and the four
+/// values of the missing line are 0.0, as in C. The lines `DELTA-UTC: A0,A1,T,W` and `LEAP SECONDS` are not used.
 ///
 /// # Records
 ///
@@ -143,18 +146,19 @@ type Values = [f64; RECORD_VALUES];
 /// `code`, `flag` and `svh` are the whole part of their values (the C cast to `int`).
 /// A record whose PRN is not a GPS PRN (1 to 32) is skipped.
 ///
-/// # Known differences from C
+/// # Known difference K7
 ///
-/// - K7: a field that does not parse gives [`Error::Record`] (or [`Error::Header`] in
-///   the header) with the line number, also for a value that C does not use. C reads
-///   the prefix of the text or 0.0 (`str2num`, `src/rtkcmn.c:1576`); for a time of
-///   clock that does not parse, C ends the record at once (`src/rinex.c:1447-1449`) and
-///   reads the next line as the first line of a new record. A valid file gives the
-///   same data. The same holds for a PRN that is not a number (C: 0, the record is
-///   skipped by `decode_eph`, `src/rinex.c:1207`).
+/// The reader gives an error with the line number where C skips, drops or reads 0.0:
+///
+/// - A field that does not parse gives [`Error::Record`] (or [`Error::Header`] in the
+///   header), also for a value that C does not use. C reads the prefix of the text or
+///   0.0 (`str2num`, `src/rtkcmn.c:1576`); for a time of clock that does not parse, C
+///   ends the record at once (`src/rinex.c:1447-1449`) and reads the next line as the
+///   first line of a new record. A PRN that is not a number is the same case (C: 0, and
+///   `decode_eph` skips the record, `src/rinex.c:1207`).
 /// - A value that does not fit its type gives [`Error::Record`]: `iode`, `iodc`, `week`,
-///   `code` and `flag` outside the range of `i32`, a negative or too large `svh`, and
-///   a time of week of 1e9 s or more in absolute value (`toes` and value 27). C casts a
+///   `code` and `flag` outside the range of `i32`, a negative or too large `svh`, and a
+///   time of week of 1e9 s or more in absolute value (`toes` and value 27). C casts a
 ///   double that is out of range to `int`, which is undefined behavior
 ///   (`src/rinex.c:1225-1245`), stores a negative `svh` as it is, and replaces such a
 ///   time of week by 0.0 (`gpst2time`, `src/rtkcmn.c:1676`). This reader does not clamp
@@ -163,18 +167,27 @@ type Values = [f64; RECORD_VALUES];
 ///   the first line of the record. C drops that record without a message: `fgets`
 ///   fails and `readrnxnavb` returns -1 (`src/rinex.c:1479`), and `readrnxnav` ends
 ///   the loop (`src/rinex.c:1544`).
+/// - A file without `RINEX VERSION / TYPE` or without `END OF HEADER` gives
+///   [`Error::Header`]. C ignores such a file (`readrnxh` returns 0, `src/rinex.c:732`).
+/// - A file with no record is an empty [`Navigation`]. C `readrnxnav` returns 0 for it
+///   (`src/rinex.c:1556`) and the caller reports that there is no data.
+///
+/// A valid file gives the same data as in C.
+///
+/// # Limits of slice S2
+///
 /// - A PRN from 93 to 97 (the QZSS extension of RINEX 2) skips the record. C stores it
 ///   as a QZSS record (`satno(SYS_QZS,prn+100)`, `src/rinex.c:1442`; `decode_eph`
-///   accepts QZSS, `src/rinex.c:1207`). Slice S3 adds QZSS.
+///   accepts QZSS, `src/rinex.c:1207`). A PRN outside 1 to 32 is skipped by C too.
+///   Slice S3 adds QZSS.
 /// - The version must be 2.00 to 2.99 and the file type must be `N`. `readrnxh`
 ///   (`src/rinex.c:657`) has no such check: it reads any version, and the letters
 ///   `G`, `H`, `J` and `L` select the other navigation layouts (`src/rinex.c:722-726`).
-///   C ignores a file without `RINEX VERSION / TYPE` or without `END OF HEADER`
-///   (`readrnxh` returns 0, `src/rinex.c:732`); this reader gives [`Error::Header`].
 ///   The satellite system letter in column 40 is not read; C uses it to choose the
-///   record layout (`src/rinex.c:698-711` and `:1421`).
-/// - A file with no record is an empty [`Navigation`]. C `readrnxnav` returns 0 for it
-///   (`src/rinex.c:1556`) and the caller reports a failure.
+///   record layout (`src/rinex.c:698-711` and `:1421`). Slice S3 adds these.
+///
+/// A blank line between records is skipped, as in C (the time of clock of a blank line
+/// does not parse, and C goes on, `src/rinex.c:1447-1449`).
 ///
 /// ```
 /// use rtklib2_formats::rinex::read_nav;
