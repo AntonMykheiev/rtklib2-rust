@@ -12,6 +12,8 @@ use super::{
 };
 use crate::Error;
 use rtklib2_core::obs::{CodeSelection, ObsEpoch, SatObs, SignalObs};
+#[cfg(doc)]
+use rtklib2_core::sat::Satellite;
 use rtklib2_core::sat::System;
 use rtklib2_core::signal::Code;
 use std::cmp::Ordering;
