@@ -7,7 +7,7 @@
 //! The C call chain is `procpos` and `inputobs` (`src/postpos.c`), `rtkpos`, `pntpos`
 //! (`src/pntpos.c:646`) with `satposs` (`src/ephemeris.c:781`), `estpos` (`src/pntpos.c:401`),
 //! `rescode` (`:277`), `prange` (`:110`) and `valsol` (`:371`), `satexclude`
-//! (`src/rtkcmn.c:531`), and `outsols` (`src/solution.c:1745`) with `outpos`. The runs are
+//! (`src/rtkcmn.c:531`), and `outsols` (`src/solution.c:1725`) with `outpos`. The runs are
 //! described in `testdata/reference/commands.txt`, sections 8 and 9. The data is the station
 //! STR1: `testdata/rinex/STR100AUS_R_20263000000_01H_30S_MO.rnx` and
 //! `testdata/rinex/STR100AUS_R_20263000000_01D_MN.rnx`.
@@ -164,7 +164,8 @@ fn compare_run(name: &str, systems: &[System]) -> Vec<Solution> {
         largest.position[0], largest.position[1], largest.position[2]
     );
     println!(
-        "largest deviation difference sdn, sde, sdu, sdne, sdeu, sdun: {:.3e} {:.3e} {:.3e} {:.3e} {:.3e} {:.3e} m",
+        "largest deviation difference sdn, sde, sdu, sdne, sdeu, sdun: \
+         {:.3e} {:.3e} {:.3e} {:.3e} {:.3e} {:.3e} m",
         largest.deviations[0],
         largest.deviations[1],
         largest.deviations[2],
@@ -204,12 +205,14 @@ fn five_systems_agree_with_the_c_program() {
 }
 
 /// Rule 2: `spp_nogps_str1.pos`, the systems of `-sys R,E,J,C`: no GPS satellite, so the
-/// clock of GPS is not estimated: `clock_bias` is 0.0 (C keeps `x[3]` at its start value 0,
-/// `src/pntpos.c:406`, because the constraint row of the column 3 fixes it) and the time of
-/// the solution is the observation time (`src/pntpos.c:441`).
+/// clock of GPS is not estimated: `clock_bias` is 0.0 (C ties `x[3]` by the constraint row
+/// of column 3, `src/pntpos.c:362-367`, so its update is 0 up to rounding and nothing of it
+/// is printed; the engine does not estimate it) and the time of the solution is the
+/// observation time (`src/pntpos.c:441`).
 #[test]
 fn four_systems_without_gps_agree_with_the_c_program() {
     let solutions = compare_run("spp_nogps_str1.pos", &SYSTEMS_WITHOUT_GPS);
+    assert_eq!(solutions.len(), epochs().len());
     for (index, (solution, epoch)) in solutions.iter().zip(epochs()).enumerate() {
         assert_eq!(solution.clock_bias, 0.0, "epoch {index}");
         assert_eq!(solution.time, epoch.time, "epoch {index}");
@@ -239,9 +242,19 @@ fn satellite(system: System, prn: u8) -> Satellite {
     Satellite::new(system, prn).expect("a valid satellite")
 }
 
+/// The satellite `Jnn` of QZSS.
 fn qzss(number: u8) -> Satellite {
-    // the satellite `Jnn`: the PRN is 192 + nn (`MINPRNQZS` 193, `satid2no`)
-    satellite(System::Qzss, 192 + number)
+    format!("J{number:02}")
+        .parse()
+        .expect("a valid QZSS satellite id")
+}
+
+/// The C satellite number of a satellite, found in the table of `satellite_of_c_number`
+/// (R17), so that the test has no number of its own.
+fn c_number_of(satellite: Satellite) -> u8 {
+    (1..=u8::MAX)
+        .find(|number| satellite_of_c_number(*number) == Some(satellite))
+        .expect("a C number")
 }
 
 /// The distance of the position of a solution from the position of a `.pos` line (m, local
@@ -285,8 +298,9 @@ fn the_group_delay_of_the_selected_record_does_not_match_c() {
     let own_distance = distance_to_line(&own, &lines[0]);
     let moved_distance = distance_to_line(&moved, &lines[0]);
     println!(
-        "records with another group delay: {changed}; distance to the C line: {own_distance:.6} m \
-         (first record), {moved_distance:.6} m (selected record); bound {:.6} m",
+        "records with another group delay: {changed}; distance to the C line: \
+         {own_distance:.6} m (first record), {moved_distance:.6} m (selected record); \
+         bound {:.6} m",
         10.0 * POSITION_BOUND
     );
     assert!(changed > 0);
@@ -297,11 +311,12 @@ fn the_group_delay_of_the_selected_record_does_not_match_c() {
     );
 }
 
-/// The epochs where the trace has a `4 satposs` line of the C satellite number.
+/// The epochs where the trace has a `4 satposs` line of the C satellite number. The trace
+/// has one block for each epoch.
 fn epochs_with_trace_line(number: u8) -> Vec<bool> {
-    trace()
-        .extract
-        .epochs
+    let blocks = &trace().extract.epochs;
+    assert_eq!(blocks.len(), EPOCHS);
+    blocks
         .iter()
         .map(|epoch| epoch.satellites.iter().any(|line| line.sat == number))
         .collect()
@@ -323,16 +338,14 @@ fn qzss_health_bit_zero_changes_nothing() {
     });
     let original = run(&SYSTEMS_WITH_GPS, epochs(), nav());
     let changed = run(&SYSTEMS_WITH_GPS, epochs(), &healthy);
+    assert_eq!(original.len(), EPOCHS);
     assert_eq!(original, changed);
-    // The three satellites are in the trace of C in every epoch (they are used).
-    for number in numbers {
-        let c_number = 95 + number;
-        assert_eq!(
-            satellite_of_c_number(c_number),
-            Some(qzss(number)),
-            "number {c_number}"
-        );
-        assert!(epochs_with_trace_line(c_number).iter().all(|seen| *seen));
+    // C has a satellite state for the three satellites in every epoch (a `4 satposs` line
+    // is written before `satexclude` and the mask, `src/ephemeris.c:839`).
+    for satellite in &wanted {
+        let seen = epochs_with_trace_line(c_number_of(*satellite));
+        assert_eq!(seen.len(), EPOCHS);
+        assert!(seen.iter().all(|seen| *seen), "{satellite}");
     }
 }
 
@@ -342,7 +355,8 @@ fn qzss_health_bit_zero_changes_nothing() {
 /// the other epochs. The test prints the count of the epochs.
 #[test]
 fn an_unhealthy_galileo_satellite_is_used_when_it_is_healthy() {
-    let e14 = satellite_of_c_number(73).expect("number 73");
+    const E14_C_NUMBER: u8 = 73;
+    let e14 = satellite_of_c_number(E14_C_NUMBER).expect("number 73");
     assert_eq!(e14, satellite(System::Galileo, 14));
     let healthy = changed_nav(|record| {
         if record.satellite == e14 {
@@ -351,7 +365,10 @@ fn an_unhealthy_galileo_satellite_is_used_when_it_is_healthy() {
     });
     let original = run(&SYSTEMS_WITH_GPS, epochs(), nav());
     let changed = run(&SYSTEMS_WITH_GPS, epochs(), &healthy);
-    let seen = epochs_with_trace_line(73);
+    let seen = epochs_with_trace_line(E14_C_NUMBER);
+    assert_eq!(original.len(), EPOCHS);
+    assert_eq!(changed.len(), EPOCHS);
+    assert_eq!(seen.len(), EPOCHS);
     let mut plus_one = 0;
     for (index, ((a, b), line)) in original.iter().zip(&changed).zip(&seen).enumerate() {
         let a = a.as_ref().expect("original solution");
@@ -397,6 +414,7 @@ fn a_blank_selected_code_is_not_used_but_the_best_code_is() {
     // With the reader's selection nothing changes.
     let original = run(&SYSTEMS_WITH_GPS, epochs(), nav());
     let changed = run(&SYSTEMS_WITH_GPS, epochs(), &healthy);
+    assert_eq!(original.len(), EPOCHS);
     assert_eq!(original, changed);
     // The precondition: in epoch 0 the selected code of J09 has no value and another code
     // of the same frequency has one.
@@ -420,6 +438,13 @@ fn a_blank_selected_code_is_not_used_but_the_best_code_is() {
     let plain = without_selection();
     let original = run(&SYSTEMS_WITH_GPS, &plain, nav());
     let changed = run(&SYSTEMS_WITH_GPS, &plain, &healthy);
+    assert_eq!(original.len(), EPOCHS);
+    assert_eq!(changed.len(), EPOCHS);
+    // epoch 0 is the epoch of the precondition above
+    let (first_original, first_changed) = (original[0].as_ref(), changed[0].as_ref());
+    assert!(
+        first_changed.expect("changed").satellites > first_original.expect("original").satellites
+    );
     let mut larger = 0;
     for (index, (a, b)) in original.iter().zip(&changed).enumerate() {
         let (a, b) = (a.as_ref().expect("original"), b.as_ref().expect("changed"));
