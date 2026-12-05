@@ -1,25 +1,41 @@
 // Derived from RTKLIB-EX (commit 62d4677), Copyright (c) 2007-2020, T. Takasu. BSD 2-Clause license, see LICENSE.
 
-//! Single point positioning (SPP) with GPS pseudoranges.
+//! Single point positioning (SPP) with the pseudoranges of all satellite systems.
 //!
 //! The engine follows the C functions `pntpos`, `estpos`, `rescode` and `valsol`
-//! (`src/pntpos.c`) for the default options of `rnx2rtkp` with the GPS system only:
-//! the L1 pseudorange, the broadcast ionosphere model, the Saastamoinen troposphere
-//! model and the broadcast ephemeris. Other systems, RAIM, the velocity estimate, the
-//! SNR mask and code bias files are not ported.
+//! (`src/pntpos.c`) for the default options of `rnx2rtkp`: the first frequency
+//! pseudorange, the broadcast ionosphere model, the Saastamoinen troposphere model and the
+//! broadcast ephemeris. Which systems are used is the option [`SppOptions::systems`].
+//! RAIM, the velocity estimate, the SNR mask and code bias files are not ported.
 //!
-//! The states are the receiver position and the receiver clock (m). C estimates nine
-//! states, four of them and five clock offsets of other systems; with GPS only the
-//! offsets are tied by constraint rows that touch no other state, so the first four
-//! states and their covariance are the same.
+//! The states are the receiver position and clock values in m. C estimates nine states: the
+//! position, the clock of GPS and SBAS, and one clock offset for each of GLONASS, Galileo,
+//! BeiDou, NavIC and QZSS (`src/pntpos.c:34-36`). A group of systems that has no used
+//! satellite is tied by a constraint row that touches no other state (`src/pntpos.c:361-367`).
+//! This engine solves only the position and the clock values of the groups that have a used
+//! satellite: the same least squares problem without the constraint rows. The clock of a
+//! system other than GPS and SBAS is the clock of GPS plus the time offset of the system
+//! ([`Solution::time_offsets`]).
 //!
 //! The group delay of a satellite is the one of the first record of the satellite in
 //! the navigation data, as in C (see
 //! [`SatState::group_delay`](crate::ephemeris::SatState::group_delay)).
 //!
-//! Known difference from C: K10 (the covariance is kept as `f64`, see
-//! [`Solution::covariance`]). The other differences are named at the items:
-//! [`Spp::solve`] and [`dops`].
+//! The pseudorange of a satellite is the one of the code selection of the epoch
+//! ([`ObsEpoch::code_selection`]); an epoch without a selection takes the best code of the
+//! first frequency ([`SatObs::pseudorange`]).
+//!
+//! Known differences from C: K10 (the covariance is kept as `f64`, see
+//! [`Solution::covariance`]) and K11 (the reduced system and the LU decomposition of
+//! `nalgebra` in place of the nine states and `matinv`; the last bits can differ). The
+//! other differences are named at the items: [`Spp::solve`] and [`dops`].
+//!
+//! NavIC follows the rules of the C functions `prange`, `varerr` and `satexclude`. The
+//! checks against the output of the C program have no NavIC satellite: the stored runs leave
+//! NavIC out.
+//!
+//! [`ObsEpoch::code_selection`]: crate::obs::ObsEpoch::code_selection
+//! [`SatObs::pseudorange`]: crate::obs::SatObs::pseudorange
 //!
 //! ```
 //! use rtklib2_core::ephemeris::Navigation;
@@ -41,21 +57,41 @@
 //! ```
 
 use crate::atmos::{Klobuchar, klobuchar_delay, saastamoinen_delay};
-use crate::consts::{CLIGHT, FREQL1};
+use crate::consts::{CLIGHT, FREQ1_GLO, FREQ2_GLO, FREQL1, FREQL5, FREQS};
 use crate::coord::{covariance_to_enu, ecef_to_geodetic, norm, sum_products};
 use crate::ephemeris::{GroupDelay, Navigation, SatState};
 use crate::error::Error;
-use crate::geometry::{azimuth_elevation, dops, geometric_distance, invert4, sqrt_or_zero};
+use crate::geometry::{azimuth_elevation, dops, geometric_distance, invert, sqrt_or_zero};
 use crate::math;
 use crate::obs::ObsEpoch;
 use crate::sat::{Satellite, System};
 use crate::signal::Code;
 use crate::time::Time;
+use alloc::vec;
 use alloc::vec::Vec;
 
-/// Number of estimated states: the position and the receiver clock. C: `NX` is 9
-/// (4 and five clock offsets of other systems), `src/pntpos.c:36`.
-const NX: usize = 4;
+/// Number of states of the C least squares problem: the position, the clock of GPS and SBAS
+/// and five clock offsets of other systems. C: `NX` is `4+5` with `QZSDT`,
+/// `src/pntpos.c:34-36`. The state array has this layout (as `x` in C): 0 to 2 position, 3
+/// the clock of group 0, `3 + g` the clock of group `g`.
+const NX: usize = 9;
+
+/// Number of clock groups: GPS with SBAS, GLONASS, Galileo, BeiDou, NavIC and QZSS. C:
+/// `NX-3`, the size of `mask`, `src/pntpos.c:285`.
+const CLOCK_GROUPS: usize = NX - 3;
+
+/// Number of position states.
+const POSITION_STATES: usize = 3;
+
+/// The systems of the clock groups 1 to 5, in the order of C `dtr[1]` to `dtr[5]`
+/// (`src/pntpos.c:443-448`): GLONASS, Galileo, BeiDou, NavIC, QZSS.
+const OFFSET_SYSTEMS: [System; CLOCK_GROUPS - 1] = [
+    System::Glonass,
+    System::Galileo,
+    System::BeiDou,
+    System::Navic,
+    System::Qzss,
+];
 
 /// Maximum number of iterations. C: `MAXITR`, `src/pntpos.c:40`.
 const MAX_ITERATIONS: usize = 10;
@@ -106,8 +142,40 @@ const ERR_ELEVATION: f64 = 0.003;
 /// Code error ratio. C: `prcopt_default.eratio[0]`, `src/rtkcmn.c:214`.
 const CODE_ERROR_RATIO: f64 = 300.0;
 
-/// Error factor of GPS. C: `EFACT_GPS`, `src/rtklib.h:121`.
+/// Error factor of GPS, and of every system without a case in `varerr` (Galileo). C:
+/// `EFACT_GPS`, `src/rtklib.h:121`; the cases and the default, `src/pntpos.c:55-63`.
 const ERROR_FACTOR_GPS: f64 = 1.0;
+
+/// Error factor of GLONASS. C: `EFACT_GLO`, `src/rtklib.h:122`.
+const ERROR_FACTOR_GLONASS: f64 = 1.5;
+
+/// Error factor of SBAS. C: `EFACT_SBS`, `src/rtklib.h:127`.
+const ERROR_FACTOR_SBAS: f64 = 3.0;
+
+/// Error factor of BeiDou. C: `EFACT_CMP`, `src/rtklib.h:125`.
+const ERROR_FACTOR_BEIDOU: f64 = 1.0;
+
+/// Error factor of QZSS. C: `EFACT_QZS`, `src/rtklib.h:124`.
+const ERROR_FACTOR_QZSS: f64 = 1.0;
+
+/// Error factor of NavIC. C: `EFACT_IRN`, `src/rtklib.h:126`.
+const ERROR_FACTOR_NAVIC: f64 = 1.5;
+
+/// The health bits of QZSS that are kept: `svh&=0xFE` masks bit 0 (the LEX health). C:
+/// `src/rtkcmn.c:542`.
+const QZSS_HEALTH_MASK: u32 = 0xFE;
+
+/// Health bits of GLONASS that make a satellite unhealthy at once. C: `svh & 9`,
+/// `src/rtkcmn.c:544`.
+const GLONASS_UNHEALTHY_BITS: u32 = 9;
+
+/// Health bits of GLONASS that are compared with [`GLONASS_BAD_VALUE`]. C: `svh & 6`,
+/// `src/rtkcmn.c:544`.
+const GLONASS_VALUE_BITS: u32 = 6;
+
+/// The value of [`GLONASS_VALUE_BITS`] that makes a GLONASS satellite unhealthy. C:
+/// `(svh & 6) == 4`, `src/rtkcmn.c:544`.
+const GLONASS_BAD_VALUE: u32 = 4;
 
 /// Options of the single point positioning.
 ///
@@ -115,24 +183,44 @@ const ERROR_FACTOR_GPS: f64 = 1.0;
 /// fields.
 ///
 /// ```
+/// use rtklib2_core::sat::System;
 /// use rtklib2_core::spp::SppOptions;
 ///
 /// let mut options = SppOptions::default();
 /// options.elevation_mask = 10.0_f64.to_radians();
+/// options.systems = vec![System::Gps, System::Galileo];
 /// ```
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct SppOptions {
     /// Elevation mask (rad): satellites below it are not used. Default: 15 degrees.
     pub elevation_mask: f64,
+    /// The systems whose satellites are used. Default: GPS, GLONASS, Galileo and BeiDou.
+    ///
+    /// C: the option `navsys` of `postpos` drops the records of other systems before
+    /// `pntpos` (`src/postpos.c:457-461`); the default of `rnx2rtkp` is
+    /// `SYS_GPS|SYS_GLO|SYS_GAL|SYS_CMP` (`app/consapp/rnx2rtkp/rnx2rtkp.c:195-197`). The
+    /// order and repeated entries have no meaning. `System::Sbas` changes nothing:
+    /// [`Navigation::satellite_state`] gives no state for an SBAS satellite (the store can hold an
+    /// SBAS record, but `select` finds none for SBAS, and the RINEX reader keeps none), so no
+    /// SBAS satellite is used. Without GPS in the list the clock of GPS is not estimated: see
+    /// [`Solution::time_offsets`].
+    pub systems: Vec<System>,
 }
 
 impl Default for SppOptions {
     /// The defaults of `rnx2rtkp`: an elevation mask of 15 degrees
-    /// (C: `prcopt_default`, `src/rtkcmn.c:207`, `15.0*D2R`).
+    /// (C: `prcopt_default`, `src/rtkcmn.c:207`, `15.0*D2R`) and the systems GPS,
+    /// GLONASS, Galileo and BeiDou.
     fn default() -> SppOptions {
         SppOptions {
             elevation_mask: DEFAULT_ELEVATION_MASK_DEG.to_radians(),
+            systems: vec![
+                System::Gps,
+                System::Glonass,
+                System::Galileo,
+                System::BeiDou,
+            ],
         }
     }
 }
@@ -170,10 +258,26 @@ impl SolutionStatus {
     }
 }
 
+/// The clock value of a system other than GPS and SBAS, from [`Solution::time_offsets`]: its
+/// offset from the clock of GPS, or, without a used GPS or SBAS satellite in any iteration,
+/// its whole receiver clock bias.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TimeOffset {
+    /// The system.
+    pub system: System,
+    /// The value (s). C: `dtr[1]` to `dtr[5]`, `src/pntpos.c:443-448`. The residual of a
+    /// satellite of this system takes [`Solution::clock_bias`] plus this value, so the value
+    /// is the offset of the system from GPS. When no GPS or SBAS satellite is used in any
+    /// iteration, `clock_bias` is 0.0 and this value is the whole receiver clock bias of the
+    /// system.
+    pub offset: f64,
+}
+
 /// A position solution of one epoch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Solution {
-    /// Time of the solution: the observation time minus the receiver clock bias.
+    /// Time of the solution: the observation time minus `clock_bias`, so it is the
+    /// observation time when no GPS or SBAS satellite is used in any iteration.
     pub time: Time,
     /// Receiver position in ECEF (m).
     pub position: [f64; 3],
@@ -182,8 +286,19 @@ pub struct Solution {
     /// Known difference K10 from C: C stores the covariance as `float`
     /// (`src/pntpos.c:451-454`); this field is `f64`.
     pub covariance: [[f64; 3]; 3],
-    /// Receiver clock bias (s).
+    /// Receiver clock bias (s): the clock of GPS and SBAS. C: `dtr[0]`,
+    /// `src/pntpos.c:442`. It is 0.0 when no GPS or SBAS satellite was used in any
+    /// iteration: then the clock of GPS is not estimated and the whole receiver clock bias
+    /// of each other system is in [`Solution::time_offsets`].
     pub clock_bias: f64,
+    /// Clock values of the systems other than GPS and SBAS that have a used satellite at
+    /// convergence, in the order GLONASS, Galileo, BeiDou, NavIC, QZSS. C: `dtr[1]` to
+    /// `dtr[5]`, `src/pntpos.c:443-448`; C also gives the value of a system without a
+    /// satellite, which is not meaningful and is not listed here. With a used GPS or SBAS
+    /// satellite each value is the offset from `clock_bias`; without one in any iteration,
+    /// `clock_bias` is 0.0 and each value is the whole receiver clock bias of its system (see
+    /// [`TimeOffset`]).
+    pub time_offsets: Vec<TimeOffset>,
     /// The status of the solution.
     pub status: SolutionStatus,
     /// Number of satellites that the solution used.
@@ -266,7 +381,7 @@ pub struct Spp {
     position: [f64; 3],
 }
 
-/// One GPS record of an epoch, with the data that `satposs` and `prange` give.
+/// One record of an epoch, with the data that `satposs` and `prange` give.
 struct SatData {
     satellite: Satellite,
     /// `None`: no pseudorange or no ephemeris (C: `rs` is 0, the satellite is skipped
@@ -274,16 +389,22 @@ struct SatData {
     state: Option<SatState>,
     /// Code and pseudorange of the first frequency (C: `code[0]` and `P[0]`).
     observation: Option<(Code, f64)>,
+    /// The channel of a GLONASS satellite (C: `sat2freq`, `src/rtkcmn.c:772-779`).
+    channel: Option<i32>,
 }
 
 /// One row of the least squares problem, from [`rescode`].
 struct Row {
     /// Residual (m).
     v: f64,
-    /// Design matrix row.
+    /// Design matrix row with the columns of C (`H` in `rescode`): the column 3 is 1.0
+    /// for every row (`src/pntpos.c:340-342`); the column of the group of the row is 1.0
+    /// too, when the group is not GPS and SBAS.
     h: [f64; NX],
     /// Variance of the residual (m2).
     var: f64,
+    /// The clock group of the satellite, see [`clock_group`].
+    group: usize,
 }
 
 /// Square. C: `SQR`, `src/pntpos.c:30`.
@@ -291,12 +412,31 @@ fn sqr(x: f64) -> f64 {
     x * x
 }
 
+/// The clock group of a system: 0 for GPS and SBAS, 1 GLONASS, 2 Galileo, 3 BeiDou, 4 NavIC,
+/// 5 QZSS. C: the chain of `if` that writes `mask`, `src/pntpos.c:344-351`; the group of the
+/// last `else` is 0. The order is the one of [`OFFSET_SYSTEMS`] (one owner).
+fn clock_group(system: System) -> usize {
+    OFFSET_SYSTEMS
+        .iter()
+        .position(|&offset_system| offset_system == system)
+        .map_or(0, |index| index + 1)
+}
+
 /// Variance of the pseudorange error from the elevation (m2).
 ///
-/// C: `varerr`, `src/pntpos.c:51-76`, for GPS with the default options. An elevation
+/// C: `varerr`, `src/pntpos.c:51-76`, with the default options. An elevation
 /// below 5 degrees counts as 5 degrees. Note `/sin(el)`: C does not divide by the
-/// square of the sine (`src/pntpos.c:66`).
-fn pseudorange_variance(elevation: f64) -> f64 {
+/// square of the sine (`src/pntpos.c:66`). The error factor depends on the system
+/// (`src/pntpos.c:55-63`); Galileo takes the default case, the factor of GPS.
+fn pseudorange_variance(elevation: f64, system: System) -> f64 {
+    let fact = match system {
+        System::Glonass => ERROR_FACTOR_GLONASS,
+        System::Sbas => ERROR_FACTOR_SBAS,
+        System::BeiDou => ERROR_FACTOR_BEIDOU,
+        System::Qzss => ERROR_FACTOR_QZSS,
+        System::Navic => ERROR_FACTOR_NAVIC,
+        _ => ERROR_FACTOR_GPS,
+    };
     let min_el = MIN_ELEVATION_DEG.to_radians();
     let mut el = elevation;
     if el < min_el {
@@ -304,35 +444,84 @@ fn pseudorange_variance(elevation: f64) -> f64 {
     }
     let mut varr = sqr(ERR_BASE) + sqr(ERR_ELEVATION) / math::sin(el);
     varr *= sqr(CODE_ERROR_RATIO);
-    sqr(ERROR_FACTOR_GPS) * varr
+    sqr(fact) * varr
 }
 
-/// Tests if the satellite is excluded: health is not 0, or the variance of the
-/// ephemeris is above the limit. C: `satexclude`, `src/rtkcmn.c:531` (the part for GPS
-/// without the lists of the options).
-fn is_excluded(state: &SatState) -> bool {
-    state.health != 0 || state.variance > MAX_VAR_EPH
-}
-
-/// The group delay (s) that this engine takes from a state: the TGD of a GPS satellite.
+/// Tests if the satellite is excluded by its health or the variance of its ephemeris.
 ///
-/// C: `prange` takes `tgd[0]` for GPS, `src/pntpos.c:164-167`. The other systems are not
-/// part of this engine yet, so any other kind of delay gives 0.0.
-fn gps_group_delay(group_delay: GroupDelay) -> f64 {
-    if let GroupDelay::Tgd(delay) = group_delay {
-        delay
+/// C: `satexclude`, `src/rtkcmn.c:531` (the part without the lists of the options; the
+/// systems are chosen by [`SppOptions::systems`]). QZSS ignores the bit 0 of the health
+/// (542). GLONASS is unhealthy when `(svh & 9) != 0 || (svh & 6) == 4` (543-547); every
+/// other system when the health is not 0 (548-551). A variance above 300^2 excludes (552).
+fn is_excluded(system: System, state: &SatState) -> bool {
+    let mut svh = state.health;
+    if system == System::Qzss {
+        svh &= QZSS_HEALTH_MASK;
+    }
+    let unhealthy = if system == System::Glonass {
+        svh & GLONASS_UNHEALTHY_BITS != 0 || svh & GLONASS_VALUE_BITS == GLONASS_BAD_VALUE
     } else {
-        0.0
+        svh != 0
+    };
+    unhealthy || state.variance > MAX_VAR_EPH
+}
+
+/// The first frequency pseudorange (m) with the group delay of the satellite.
+///
+/// C: `prange` without the iono-free option, `src/pntpos.c:161-190`. `p1` is the
+/// pseudorange and `code` the code of the slot 0 (`code[0]`). A group delay of a variant
+/// that does not fit the system gives no correction.
+///
+/// * GPS and QZSS: `P1-b1` with the TGD (164-166).
+/// * GLONASS: `P1-b1/(gamma-1.0)` with `b1` the negative `dtaun` times the speed of light
+///   (the group delay of `gettgd`, 82-87) and `gamma` the square of `FREQ1_GLO/FREQ2_GLO`
+///   (168-171); no `dtaun` counts as 0 (the record has no value).
+/// * Galileo: `P1-b1` with the BGD E5b/E1 (173-176), because `rnx2rtkp` never selects
+///   F/NAV (`getseleph` is 0).
+/// * BeiDou: `P1-b1` with TGD1 for the code `L2I` (179). For another code C takes `tgd[2]`
+///   (`L1P`, 180) or `tgd[2]+tgd[4]` (181), which the navigation records of this crate do
+///   not have, so there is no correction (the codes `L2Q` and `L2X` of RINEX 3 get none).
+/// * NavIC: `P1-gamma*b1` with `gamma` the square of `FREQs/FREQL5` (184-187).
+/// * SBAS: `P1` (190).
+fn corrected_pseudorange(system: System, code: Code, group_delay: GroupDelay, p1: f64) -> f64 {
+    match (system, group_delay) {
+        (System::Gps | System::Qzss, GroupDelay::Tgd(delay)) => p1 - delay * CLIGHT,
+        (System::Glonass, GroupDelay::Glonass { dtaun }) => {
+            let gamma = sqr(FREQ1_GLO / FREQ2_GLO);
+            let b1 = -dtaun.unwrap_or(0.0) * CLIGHT;
+            p1 - b1 / (gamma - 1.0)
+        }
+        (System::Galileo, GroupDelay::Galileo { e1_e5b, .. }) => p1 - e1_e5b * CLIGHT,
+        (System::BeiDou, GroupDelay::BeiDou { tgd1, .. }) if code == Code::L2I => {
+            p1 - tgd1 * CLIGHT
+        }
+        (System::Navic, GroupDelay::Tgd(delay)) => {
+            let gamma = sqr(FREQS / FREQL5);
+            p1 - gamma * (delay * CLIGHT)
+        }
+        _ => p1,
+    }
+}
+
+/// The carrier frequency (Hz) of the code of a record. C: `sat2freq`,
+/// `src/rtkcmn.c:766-785`: a GLONASS satellite takes the channel of its first record
+/// (see [`SatData::channel`]); `None` replaces the C result 0.0.
+fn carrier_frequency(sat: &SatData, code: Code) -> Option<f64> {
+    let system = sat.satellite.system();
+    if system == System::Glonass {
+        code.glonass_frequency(sat.channel?)
+    } else {
+        code.frequency(system)
     }
 }
 
 /// The rows of one iteration and the look angles of the used satellites.
 ///
-/// C: `rescode`, `src/pntpos.c:277-369`, for GPS only. `x` is the state (the
-/// position and the receiver clock in m). `time` is the observation time. In the
-/// iteration 0 the atmosphere terms and their variances are 0 (C: `iter>0`,
-/// `src/pntpos.c:313`). The constraint rows of C (`src/pntpos.c:362-367`) are not
-/// built: they only fix the states of other systems.
+/// C: `rescode`, `src/pntpos.c:277-369`. `x` is the state (the position and the clock
+/// values in m, as `x` in C). `time` is the observation time. In the iteration 0 the
+/// atmosphere terms and their variances are 0 (C: `iter>0`, `src/pntpos.c:313`). The
+/// constraint rows of C (`src/pntpos.c:362-367`) are not built: they only fix the states
+/// of groups without a used satellite.
 fn rescode(
     iteration: usize,
     sats: &[SatData],
@@ -359,10 +548,11 @@ fn rescode(
             continue;
         }
         i += 1;
+        let system = sat.satellite.system();
         let Some(state) = &sat.state else {
             continue;
         };
-        if is_excluded(state) {
+        if is_excluded(system, state) {
             continue;
         }
         // geometric distance and elevation mask
@@ -378,13 +568,13 @@ fn rescode(
         }
         let (mut dion, mut dtrp, mut vion, mut vtrp) = (0.0, 0.0, 0.0, 0.0);
         if iteration > 0 {
-            // ionospheric correction, `ionocorr` with the broadcast model
-            // (`src/pntpos.c:231-234`), scaled to the frequency of the code
+            // ionospheric correction, `ionocorr` with the broadcast model of GPS for every
+            // system (`src/pntpos.c:231-234`), scaled to the frequency of the code
             dion = klobuchar_delay(time, klobuchar, &pos, az, el);
             vion = sqr(dion * ERR_BRDCI);
             let Some(freq) = sat
                 .observation
-                .and_then(|(code, _)| code.frequency(System::Gps))
+                .and_then(|(code, _)| carrier_frequency(sat, code))
             else {
                 continue;
             };
@@ -395,25 +585,33 @@ fn rescode(
             vtrp = sqr(ERR_SAAS / (math::sin(el) + TROP_VAR_SIN_OFFSET));
         }
         // pseudorange with the group delay (C: `prange`, `src/pntpos.c:110-191`)
-        let Some((_, pr)) = sat.observation else {
+        let Some((code, pr)) = sat.observation else {
             continue;
         };
         if pr == 0.0 {
             continue;
         }
-        let p = pr - gps_group_delay(state.group_delay) * CLIGHT;
+        let p = corrected_pseudorange(system, code, state.group_delay, pr);
         if p == 0.0 {
             continue;
         }
         let vmeas = sqr(ERR_CBIAS);
-        let v = p - (r + dtr - CLIGHT * state.clock_bias + dion + dtrp);
+        let mut v = p - (r + dtr - CLIGHT * state.clock_bias + dion + dtrp);
+        // design matrix and time system offset (C: `src/pntpos.c:340-350`)
+        let mut h = [0.0; NX];
+        for (out, e) in h.iter_mut().zip(&e) {
+            *out = -e;
+        }
+        h[POSITION_STATES] = 1.0;
+        let group = clock_group(system);
+        if group > 0 {
+            let column = POSITION_STATES + group;
+            v -= x[column];
+            h[column] = 1.0;
+        }
         let mut var = state.variance + vmeas + vion + vtrp;
-        var += pseudorange_variance(el);
-        rows.push(Row {
-            v,
-            h: [-e[0], -e[1], -e[2], 1.0],
-            var,
-        });
+        var += pseudorange_variance(el, system);
+        rows.push(Row { v, h, var, group });
         azels.push((az, el));
     }
     (rows, azels)
@@ -428,43 +626,64 @@ impl Spp {
         }
     }
 
-    /// Computes the position of one epoch from the L1 pseudoranges of the GPS
-    /// satellites.
+    /// Computes the position of one epoch from the first frequency pseudoranges of the
+    /// satellites of [`SppOptions::systems`].
     ///
     /// C: `pntpos`, `src/pntpos.c:646`, with `estpos` (line 401), `rescode` and
-    /// `valsol` (371). Satellites of other systems are skipped. The satellite states
-    /// come from [`Navigation::satellite_state`] at the observation time with the first
-    /// pseudorange (C: `satposs`, `src/ephemeris.c:781`).
+    /// `valsol` (371). Records of other systems are dropped first (C: `postpos`,
+    /// `src/postpos.c:457-461`), also before the rule for duplicated records. The satellite
+    /// states come from [`Navigation::satellite_state`] at the observation time with the
+    /// transmission pseudorange (C: `satposs`, `src/ephemeris.c:781`).
+    ///
+    /// The pseudorange of a satellite and its code are those of the slot 0, and the
+    /// transmission time uses the first slot that has a value: with a code selection of the
+    /// epoch ([`ObsEpoch::code_selection`], files of RINEX 2.12 and later and RINEX 3) the
+    /// selected code of the first frequency ([`SatObs::pseudorange`]) and
+    /// [`SatObs::transmission_pseudorange`]; a satellite whose selected code has no value is
+    /// not used, even when another code of the frequency has one (C: `prange`,
+    /// `src/pntpos.c:123`). Without a selection (older files, receiver decoders) the best
+    /// code of the first frequency is used (see [`CodeSelection`]).
     ///
     /// The iteration starts at the position of the last converged epoch (0 at the
-    /// start). It ends with the update below 1e-4 m, after at most 10 iterations. At
-    /// convergence the engine position is set before the geometry is checked, so a
-    /// solution with a bad geometry still moves the start of the next epoch (C:
-    /// `src/pntpos.c:450`).
+    /// start). The clock values start at 0 in each call and are kept over the iterations.
+    /// It ends with the update below 1e-4 m, after at most 10 iterations. At convergence
+    /// the engine position is set before the geometry is checked, so a solution with a bad
+    /// geometry still moves the start of the next epoch (C: `src/pntpos.c:450`).
     ///
-    /// Errors: [`Error::NoObservations`] when no record of the epoch belongs to GPS
-    /// (C: `n<=0`, `src/pntpos.c:659`); [`Error::TooFewSatellites`] when an iteration
-    /// has fewer than 4 usable satellites (C: `nv<NX`, `src/pntpos.c:421`);
+    /// Each iteration estimates the position, the clock of GPS and SBAS when a satellite of
+    /// one of them is used, and the clock value of each other group that has a used
+    /// satellite. The residual of a satellite takes the clock of GPS and SBAS and the value of
+    /// its group (C: `src/pntpos.c:335` and `344-350`). When no GPS or SBAS satellite is
+    /// used in any iteration, the clock of GPS is not estimated: `clock_bias` is 0.0, the
+    /// time of the solution is the observation time, and each value of
+    /// [`Solution::time_offsets`] is the whole receiver clock bias of its system.
+    ///
+    /// Errors: [`Error::NoObservations`] when no record of the epoch belongs to a system of
+    /// the options (C: `n<=0`, `src/pntpos.c:659`); [`Error::TooFewSatellites`] when an
+    /// iteration has fewer used satellites than 3 plus the number of groups with a used
+    /// satellite (C: `nv<NX`, `src/pntpos.c:421`, where the constraint rows count);
     /// [`Error::SingularMatrix`] (C: `lsq error`, line 432); [`Error::NotConverged`]
     /// (C: line 466); [`Error::BadGeometry`] when the GDOP of the used satellites is
     /// not above 0 or is above 30 (C: `valsol`, `src/pntpos.c:393-397`).
     ///
-    /// The engine uses only GPS satellites in this version and takes the group delay
-    /// `GroupDelay::Tgd` of the first record of the satellite; when the first record of
-    /// the satellite has another kind of group delay, the satellite gets no group delay
-    /// correction. A later version adds the other systems.
+    /// The group delay of a satellite is the one of `SatState::group_delay` (the first
+    /// record, C `gettgd`); see the module text for the rules of each system. The
+    /// ionosphere model is the one of GPS for every system, scaled by the frequency of the
+    /// code (the GLONASS channel is the one of the first record, C `sat2freq`). NavIC is
+    /// not checked against the output of the C program.
     ///
-    /// Differences from C, besides K10:
+    /// Differences from C, besides K10 and K11:
     ///
     /// * C reads only the first 96 observations (`MAXOBS`, `src/pntpos.c:293`); this
     ///   function has no limit.
     /// * The chi-square test of `valsol` (`src/pntpos.c:382-385`) only writes a warning
     ///   in C and is not ported.
-    /// * The 4 states are solved with an LU decomposition of `nalgebra` (partial
+    /// * The states are solved with an LU decomposition of `nalgebra` (partial
     ///   pivoting) in place of the LU of C `matinv`; the last bits can differ.
     ///   A normal matrix or an inverse with a value that is not finite gives
     ///   [`Error::SingularMatrix`].
     /// * The velocity estimate `estvel` (`src/pntpos.c:694`) is not ported.
+    /// * SBAS ranging is not ported: [`Navigation::satellite_state`] gives no state for SBAS.
     ///
     /// The satellites are taken in the order of `epoch.satellites`. C sorts the
     /// observations by time and satellite and removes duplicates before `pntpos`
@@ -474,65 +693,101 @@ impl Spp {
     ///
     /// Input that is not finite (NaN or infinity in a pseudorange or an ephemeris
     /// value) never panics; the epoch gives an error.
+    ///
+    /// [`ObsEpoch::code_selection`]: crate::obs::ObsEpoch::code_selection
+    /// [`SatObs::pseudorange`]: crate::obs::SatObs::pseudorange
+    /// [`SatObs::transmission_pseudorange`]: crate::obs::SatObs::transmission_pseudorange
+    /// [`CodeSelection`]: crate::obs::CodeSelection
     pub fn solve(&mut self, epoch: &ObsEpoch, nav: &Navigation) -> Result<Solution, Error> {
+        let selection = epoch.code_selection.as_ref();
         let mut sats = Vec::new();
         for obs in &epoch.satellites {
-            if obs.satellite.system() != System::Gps {
+            if !self.options.systems.contains(&obs.satellite.system()) {
                 continue;
             }
             let state = obs
-                .first_pseudorange()
+                .transmission_pseudorange(selection)
                 .and_then(|pr| nav.satellite_state(obs.satellite, epoch.time, pr));
             sats.push(SatData {
                 satellite: obs.satellite,
                 state,
-                observation: obs.best_pseudorange(0),
+                observation: obs.pseudorange(0, selection),
+                channel: nav.glonass_channel(obs.satellite),
             });
         }
         if sats.is_empty() {
             return Err(Error::NoObservations);
         }
-        let mut x = [self.position[0], self.position[1], self.position[2], 0.0];
+        self.estimate(epoch.time, &sats, nav.klobuchar())
+    }
+
+    /// The iteration of C `estpos` (`src/pntpos.c:401-470`) and the check of `valsol` for the
+    /// records of one epoch; see [`Spp::solve`].
+    fn estimate(
+        &mut self,
+        time: Time,
+        sats: &[SatData],
+        klobuchar: Option<&Klobuchar>,
+    ) -> Result<Solution, Error> {
+        let mut x = [0.0; NX];
+        x[..POSITION_STATES].copy_from_slice(&self.position);
         for iteration in 0..MAX_ITERATIONS {
             let (rows, azels) = rescode(
                 iteration,
-                &sats,
+                sats,
                 &x,
-                epoch.time,
-                nav.klobuchar(),
+                time,
+                klobuchar,
                 self.options.elevation_mask,
             );
-            if rows.len() < NX {
+            let mut used_groups = [false; CLOCK_GROUPS];
+            for row in &rows {
+                used_groups[row.group] = true;
+            }
+            let group_count = used_groups.iter().filter(|used| **used).count();
+            if rows.len() < POSITION_STATES + group_count {
                 return Err(Error::TooFewSatellites { used: rows.len() });
             }
+            // The states of this iteration: the position and the clock of each group with a
+            // used satellite, in the order of the columns of C.
+            let mut columns: Vec<usize> = (0..POSITION_STATES).collect();
+            for (group, used) in used_groups.iter().enumerate() {
+                if *used {
+                    columns.push(POSITION_STATES + group);
+                }
+            }
+            let n = columns.len();
             // weight by the standard deviation (C: `src/pntpos.c:427-430`)
-            let weighted: Vec<([f64; NX], f64)> = rows
+            let weighted: Vec<(Vec<f64>, f64)> = rows
                 .iter()
                 .map(|row| {
                     let sig = math::sqrt(row.var);
-                    (row.h.map(|h| h / sig), row.v / sig)
+                    (
+                        columns.iter().map(|&c| row.h[c] / sig).collect(),
+                        row.v / sig,
+                    )
                 })
                 .collect();
             // least squares by the normal equation (C: `lsq`, `src/rtkcmn.c:1428`)
-            let mut ay = [0.0; NX];
+            let mut ay = vec![0.0; n];
             for (i, out) in ay.iter_mut().enumerate() {
                 *out = sum_products(weighted.iter().map(|(h, v)| h[i] * v));
             }
-            let mut normal = [[0.0; NX]; NX];
-            for (i, normal_row) in normal.iter_mut().enumerate() {
+            let mut normal = vec![0.0; n * n];
+            for (i, normal_row) in normal.chunks_exact_mut(n).enumerate() {
                 for (j, out) in normal_row.iter_mut().enumerate() {
                     *out = sum_products(weighted.iter().map(|(h, _)| h[i] * h[j]));
                 }
             }
-            let q = invert4(&normal)
-                .filter(|q| q.iter().flatten().all(|value| value.is_finite()))
+            let q = invert(n, &normal)
+                .filter(|q| q.iter().all(|value| value.is_finite()))
                 .ok_or(Error::SingularMatrix)?;
-            let mut dx = [0.0; NX];
-            for (out, q_row) in dx.iter_mut().zip(&q) {
+            let mut dx = vec![0.0; n];
+            for (out, q_row) in dx.iter_mut().zip(q.chunks_exact(n)) {
                 *out = sum_products(q_row.iter().zip(&ay).map(|(a, b)| a * b));
             }
-            for (value, update) in x.iter_mut().zip(&dx) {
-                *value += update;
+            for (&column, update) in columns.iter().zip(&dx) {
+                x[column] += update;
             }
             if norm(&dx) < CONVERGENCE_LIMIT {
                 // C sets the position before it validates the solution (`src/pntpos.c:450`).
@@ -542,16 +797,26 @@ impl Spp {
                     Some(g) if g > 0.0 && g <= MAX_GDOP => {}
                     _ => return Err(Error::BadGeometry { gdop }),
                 }
+                let time_offsets = OFFSET_SYSTEMS
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| used_groups[index + 1])
+                    .map(|(index, &system)| TimeOffset {
+                        system,
+                        offset: x[POSITION_STATES + 1 + index] / CLIGHT,
+                    })
+                    .collect();
                 return Ok(Solution {
-                    time: epoch.time + (-x[3] / CLIGHT),
+                    time: time + (-x[3] / CLIGHT),
                     position: self.position,
                     // C: `qr[3]=Q[1]`, `qr[4]=Q[2+NX]`, `qr[5]=Q[2]`, `src/pntpos.c:451-454`.
                     covariance: [
-                        [q[0][0], q[1][0], q[2][0]],
-                        [q[1][0], q[1][1], q[2][1]],
-                        [q[2][0], q[2][1], q[2][2]],
+                        [q[0], q[n], q[2 * n]],
+                        [q[n], q[n + 1], q[2 * n + 1]],
+                        [q[2 * n], q[2 * n + 1], q[2 * n + 2]],
                     ],
                     clock_bias: x[3] / CLIGHT,
+                    time_offsets,
                     status: SolutionStatus::Single,
                     satellites: rows.len(),
                     age: None,
@@ -601,6 +866,7 @@ mod tests {
             satellite: Satellite::new(System::Gps, prn).unwrap(),
             state,
             observation: pr.map(|p| (Code::L1C, p)),
+            channel: None,
         }
     }
 
@@ -626,7 +892,8 @@ mod tests {
     const MASK: f64 = 15.0 * (PI / 180.0);
 
     fn one_row(iteration: usize, sat: SatData, rr: [f64; 3], dtr: f64, time: Time) -> Vec<Row> {
-        let x = [rr[0], rr[1], rr[2], dtr];
+        let mut x = [0.0; NX];
+        x[..4].copy_from_slice(&[rr[0], rr[1], rr[2], dtr]);
         rescode(iteration, &[sat], &x, time, None, MASK).0
     }
 
@@ -635,7 +902,7 @@ mod tests {
     /// would give (9e-6 + 9e-6/0.25) * 90000 = 4.05.
     #[test]
     fn variance_divides_by_the_sine_not_its_square() {
-        let v = pseudorange_variance(30f64.to_radians());
+        let v = pseudorange_variance(30f64.to_radians(), System::Gps);
         assert!((v - 2.43).abs() < 1e-9, "{v}");
         assert!((v - 4.05).abs() > 1.0);
     }
@@ -645,13 +912,16 @@ mod tests {
     /// differs, so the clip is not applied to every elevation.
     #[test]
     fn variance_uses_at_least_five_degrees() {
-        let at_five = pseudorange_variance(5f64.to_radians());
+        let at_five = pseudorange_variance(5f64.to_radians(), System::Gps);
         let expected = (9e-6 + 9e-6 / 5f64.to_radians().sin()) * 90000.0;
         assert!((at_five - expected).abs() < 1e-9);
-        assert_eq!(pseudorange_variance(2f64.to_radians()), at_five);
-        assert_eq!(pseudorange_variance(-1.0), at_five);
-        assert!(pseudorange_variance(6f64.to_radians()) < at_five);
-        assert!(pseudorange_variance(f64::NAN).is_nan());
+        assert_eq!(
+            pseudorange_variance(2f64.to_radians(), System::Gps),
+            at_five
+        );
+        assert_eq!(pseudorange_variance(-1.0, System::Gps), at_five);
+        assert!(pseudorange_variance(6f64.to_radians(), System::Gps) < at_five);
+        assert!(pseudorange_variance(f64::NAN, System::Gps).is_nan());
     }
 
     /// Iteration 0: no atmosphere (C `iter>0`, `src/pntpos.c:313`). The residual is
@@ -676,11 +946,14 @@ mod tests {
         assert_eq!(rows.len(), 1);
         let expected_v = pr - (r + 1000.0 - CLIGHT * 1e-4);
         assert_eq!(rows[0].v, expected_v);
-        let expected_var = 5.76 + 0.09 + pseudorange_variance(el);
+        let expected_var = 5.76 + 0.09 + pseudorange_variance(el, System::Gps);
         assert_eq!(rows[0].var, expected_var);
-        // the design row is [-e, 1]
+        // the design row is [-e, 1] and 0 in the columns of the other groups
         let (_, e) = geometric_distance(&rs, &rr).unwrap();
-        assert_eq!(rows[0].h, [-e[0], -e[1], -e[2], 1.0]);
+        assert_eq!(
+            rows[0].h,
+            [-e[0], -e[1], -e[2], 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        );
     }
 
     /// Iteration 1: the Klobuchar delay `dion` and the Saastamoinen delay `dtrp` enter
@@ -713,7 +986,7 @@ mod tests {
         let vtrp = (0.3 / (el.sin() + 0.1)) * (0.3 / (el.sin() + 0.1));
         assert_eq!(
             rows[0].var,
-            5.76 + 0.09 + vion + vtrp + pseudorange_variance(el)
+            5.76 + 0.09 + vion + vtrp + pseudorange_variance(el, System::Gps)
         );
         // The values with `sin(el)^2` or without the 0.1 are far from the right one.
         let wrong = 5.76 + 0.09 + vion + (0.3 / (el.sin() * el.sin() + 0.1)).powi(2);
@@ -751,15 +1024,16 @@ mod tests {
         let rs = satellite_above(35.0, 150.0);
         let (_, _, el, _) = look(&rr, &rs);
         let state = healthy_state(rs);
-        let x = [rr[0], rr[1], rr[2], 0.0];
+        let mut x = [0.0; NX];
+        x[..3].copy_from_slice(&rr);
         let sat = || sat_data(3, Some(state), Some(2.1e7));
         let run =
-            |mask: f64, x: &[f64; 4]| rescode(0, &[sat()], x, epoch_time(), None, mask).0.len();
+            |mask: f64, x: &[f64; NX]| rescode(0, &[sat()], x, epoch_time(), None, mask).0.len();
         assert_eq!(run(el, &x), 1);
         assert_eq!(run(f64::from_bits(el.to_bits() + 1), &x), 0);
         // from the origin: no mask applies
-        assert_eq!(run(el, &[0.0; 4]), 1);
-        assert_eq!(run(1.5, &[0.0; 4]), 1);
+        assert_eq!(run(el, &[0.0; NX]), 1);
+        assert_eq!(run(1.5, &[0.0; NX]), 1);
     }
 
     /// C `satexclude` (`src/rtkcmn.c:548-554`): health not 0, or a variance above
@@ -838,6 +1112,7 @@ mod tests {
             satellite: Satellite::new(System::Gps, 3).unwrap(),
             state: Some(healthy_state(rs)),
             observation: Some((Code::L7Q, 2.1e7)),
+            channel: None,
         };
         assert_eq!(one_row(0, make(), rr, 0.0, epoch_time()).len(), 1);
         assert_eq!(one_row(1, make(), rr, 0.0, epoch_time()).len(), 0);
@@ -851,7 +1126,8 @@ mod tests {
         let rr = receiver();
         let state = healthy_state(satellite_above(37.0, 140.0));
         let other = healthy_state(satellite_above(40.0, 130.0));
-        let x = [rr[0], rr[1], rr[2], 0.0];
+        let mut x = [0.0; NX];
+        x[..3].copy_from_slice(&rr);
         let count = |sats: &[SatData]| rescode(0, sats, &x, epoch_time(), None, MASK).0.len();
         let g3 = || sat_data(3, Some(state), Some(2.1e7));
         let g5 = || sat_data(5, Some(other), Some(2.2e7));
@@ -864,30 +1140,79 @@ mod tests {
         assert_eq!(count(&[g3(), g5(), g3()]), 3);
     }
 
-    /// C: `n<=0` gives "no observation data" (`src/pntpos.c:659`). An epoch with only
-    /// satellites of another system has no record of the used system.
-    #[test]
-    fn epoch_without_gps_records_has_no_observations() {
-        let nav = Navigation::new(Vec::new(), None);
-        let mut spp = Spp::new(SppOptions::default());
-        let mut epoch = ObsEpoch {
+    fn galileo_only_epoch() -> ObsEpoch {
+        ObsEpoch {
             time: epoch_time(),
-            satellites: Vec::new(),
-            code_selection: None,
-        };
-        assert_eq!(spp.solve(&epoch, &nav), Err(Error::NoObservations));
-        epoch.satellites.push(SatObs {
-            satellite: Satellite::new(System::Galileo, 1).unwrap(),
-            signals: vec![SignalObs {
-                code: Code::L1C,
-                pseudorange: Some(2.1e7),
-                phase: None,
-                doppler: None,
-                snr: None,
-                lli: 0,
+            satellites: vec![SatObs {
+                satellite: Satellite::new(System::Galileo, 1).unwrap(),
+                signals: vec![SignalObs {
+                    code: Code::L1C,
+                    pseudorange: Some(2.1e7),
+                    phase: None,
+                    doppler: None,
+                    snr: None,
+                    lli: 0,
+                }],
             }],
-        });
-        assert_eq!(spp.solve(&epoch, &nav), Err(Error::NoObservations));
+            code_selection: None,
+        }
+    }
+
+    /// C `postpos` keeps only the records of the `navsys` systems and skips an epoch
+    /// with none (`src/postpos.c:457-461`): with the option `[Gps]` a Galileo-only epoch has
+    /// no observation (`pntpos` gets `n<=0`, `src/pntpos.c:659`). With the default systems
+    /// the Galileo record stays; the navigation data has no record for it, so `ephclk`
+    /// fails (`src/ephemeris.c:818-821`), `rs` stays 0, `geodist` rejects it
+    /// (`src/pntpos.c:310`) and `nv` is 6 (the constraint rows), below `NX` = 9
+    /// (`src/pntpos.c:421`): no satellite is used. An empty epoch has no observation for
+    /// any options.
+    #[test]
+    fn epoch_without_records_of_the_systems_has_no_observations() {
+        let nav = Navigation::new(Vec::new(), None);
+        let epoch = galileo_only_epoch();
+        let options = SppOptions {
+            systems: vec![System::Gps],
+            ..SppOptions::default()
+        };
+        assert_eq!(
+            Spp::new(options).solve(&epoch, &nav),
+            Err(Error::NoObservations)
+        );
+        let options = SppOptions {
+            systems: vec![System::Gps, System::Qzss],
+            ..SppOptions::default()
+        };
+        assert_eq!(
+            Spp::new(options).solve(&epoch, &nav),
+            Err(Error::NoObservations)
+        );
+        assert_eq!(
+            Spp::new(SppOptions::default()).solve(&epoch, &nav),
+            Err(Error::TooFewSatellites { used: 0 })
+        );
+        let empty = ObsEpoch {
+            satellites: Vec::new(),
+            ..epoch
+        };
+        assert_eq!(
+            Spp::new(SppOptions::default()).solve(&empty, &nav),
+            Err(Error::NoObservations)
+        );
+    }
+
+    /// C: `navsys` default of `rnx2rtkp` is GPS, GLONASS, Galileo and BeiDou
+    /// (`app/consapp/rnx2rtkp/rnx2rtkp.c:195-197`): QZSS, NavIC and SBAS are not in it.
+    #[test]
+    fn default_systems_are_those_of_rnx2rtkp() {
+        assert_eq!(
+            SppOptions::default().systems,
+            vec![
+                System::Gps,
+                System::Glonass,
+                System::Galileo,
+                System::BeiDou
+            ]
+        );
     }
 
     /// C: `nv<NX` gives "lack of valid sats" (`src/pntpos.c:421`). Satellites without an
@@ -944,6 +1269,7 @@ mod tests {
             position,
             covariance,
             clock_bias: 0.0,
+            time_offsets: Vec::new(),
             status: SolutionStatus::Single,
             satellites: 4,
             age: None,
@@ -987,6 +1313,600 @@ mod tests {
         assert_eq!(signed_sqrt(-4.0), -2.0);
         assert_eq!(signed_sqrt(4.0), 2.0);
         assert_eq!(signed_sqrt(0.0), 0.0);
+    }
+
+    // ---- rules of the systems ----
+
+    fn code_of(system: System) -> Code {
+        match system {
+            System::BeiDou => Code::L2I,
+            System::Navic => Code::L5A,
+            _ => Code::L1C,
+        }
+    }
+
+    /// A record of any system; `number` is 1 for the first satellite of the system. A GLONASS
+    /// satellite has the channel 0.
+    fn sat_in(system: System, number: u8, state: Option<SatState>, pr: Option<f64>) -> SatData {
+        let first_prn = match system {
+            System::Qzss => 193,
+            System::Sbas => 120,
+            _ => 1,
+        };
+        SatData {
+            satellite: Satellite::new(system, first_prn + number - 1).unwrap(),
+            state,
+            observation: pr.map(|p| (code_of(system), p)),
+            channel: (system == System::Glonass).then_some(0),
+        }
+    }
+
+    const ALL_SYSTEMS: [System; 7] = [
+        System::Gps,
+        System::Glonass,
+        System::Galileo,
+        System::Qzss,
+        System::BeiDou,
+        System::Navic,
+        System::Sbas,
+    ];
+
+    /// Bound for a compared sum of variances (about 8 m2): the two sums can differ in the
+    /// last bits, and the elevation goes through trigonometric functions.
+    const SUM_BOUND: f64 = 1e-12;
+
+    /// C `varerr` (`src/pntpos.c:55-63`, `src/rtklib.h:121-127`): the factor is GPS 1.0,
+    /// GLONASS 1.5, SBAS 3.0, BeiDou 1.0, QZSS 1.0, NavIC 1.5; Galileo has no case and takes
+    /// the default, the factor of GPS (1.0). `SQR(fact)*varr` with `varr` 2.43 at 30 degrees
+    /// (see `variance_divides_by_the_sine_not_its_square`): 2.43 for the factor 1.0, 2.25 *
+    /// 2.43 = 5.4675 for 1.5 and 9 * 2.43 = 21.87 for 3.0.
+    #[test]
+    fn error_factor_depends_on_the_system() {
+        let el = 30f64.to_radians();
+        for (system, expected) in [
+            (System::Gps, 2.43),
+            (System::Glonass, 5.4675),
+            (System::Galileo, 2.43),
+            (System::Qzss, 2.43),
+            (System::BeiDou, 2.43),
+            (System::Navic, 5.4675),
+            (System::Sbas, 21.87),
+        ] {
+            let v = pseudorange_variance(el, system);
+            assert!((v - expected).abs() < 1e-9, "{system:?}: {v}");
+        }
+        // The row of a GLONASS satellite has the variance `vare + 0.3^2 + varerr` with the
+        // factor 1.5, the row of a GPS satellite at the same place with the factor 1.0.
+        let rr = receiver();
+        let rs = satellite_above(37.0, 140.0);
+        let (_, _, el, _) = look(&rr, &rs);
+        let mut x = [0.0; NX];
+        x[..3].copy_from_slice(&rr);
+        let var = |system| {
+            let sat = sat_in(system, 3, Some(healthy_state(rs)), Some(2.1e7));
+            rescode(0, &[sat], &x, epoch_time(), None, MASK).0[0].var
+        };
+        let gps = var(System::Gps);
+        assert_eq!(gps, 5.76 + 0.09 + pseudorange_variance(el, System::Gps));
+        let glonass = var(System::Glonass);
+        assert!((glonass - (5.76 + 0.09 + 2.25 * (gps - 5.76 - 0.09))).abs() < SUM_BOUND);
+        assert!(var(System::Glonass) > gps + 0.1);
+    }
+
+    /// C `satexclude` (`src/rtkcmn.c:542-551`): GLONASS is unhealthy when `(svh & 9) != 0
+    /// || (svh & 6) == 4`: 1 (bit 0), 8 (bit 3) and 4 are excluded; 2 and 6 are not. QZSS
+    /// masks bit 0 (`svh&=0xFE`): 1 is used, 2 is excluded. Every other system is
+    /// excluded by any `svh` (`else if (svh)`): GPS 1 and 2, Galileo 16 and 130 (the values of
+    /// E14 and E18 in the STR1 file) and also Galileo 1, which QZSS would mask. The same
+    /// value gives a different result in two systems.
+    #[test]
+    fn health_rule_depends_on_the_system() {
+        let rr = receiver();
+        let rs = satellite_above(37.0, 140.0);
+        let used = |system: System, svh: u32| {
+            let mut state = healthy_state(rs);
+            state.health = svh;
+            let mut x = [0.0; NX];
+            x[..3].copy_from_slice(&rr);
+            let sat = sat_in(system, 3, Some(state), Some(2.1e7));
+            rescode(0, &[sat], &x, epoch_time(), None, MASK).0.len() == 1
+        };
+        for (svh, expected) in [
+            (0, true),
+            (1, false),
+            (8, false),
+            (4, false),
+            (2, true),
+            (6, true),
+        ] {
+            assert_eq!(used(System::Glonass, svh), expected, "GLONASS {svh}");
+        }
+        // 9 and 5: bits of the mask 9; 3: bit 0 and 1
+        for svh in [9, 5, 3, 12] {
+            assert!(!used(System::Glonass, svh), "GLONASS {svh}");
+        }
+        assert!(used(System::Qzss, 1));
+        assert!(!used(System::Qzss, 2));
+        assert!(!used(System::Qzss, 3));
+        assert!(!used(System::Qzss, 130));
+        for system in [System::Gps, System::Galileo, System::BeiDou, System::Navic] {
+            for svh in [1, 2, 16, 130] {
+                assert!(!used(system, svh), "{system:?} {svh}");
+            }
+            assert!(used(system, 0), "{system:?}");
+        }
+        // The same values with the system GLONASS: 2 is used there, not in GPS.
+        assert!(used(System::Glonass, 2) && !used(System::Gps, 2));
+    }
+
+    /// C `satexclude` (`src/rtkcmn.c:552`): a variance above 300^2 excludes a satellite of
+    /// every system, and exactly 300^2 does not.
+    #[test]
+    fn large_variance_excludes_in_every_system() {
+        let rr = receiver();
+        let rs = satellite_above(37.0, 140.0);
+        let mut x = [0.0; NX];
+        x[..3].copy_from_slice(&rr);
+        for system in ALL_SYSTEMS {
+            let count = |variance: f64| {
+                let mut state = healthy_state(rs);
+                state.variance = variance;
+                let sat = sat_in(system, 3, Some(state), Some(2.1e7));
+                rescode(0, &[sat], &x, epoch_time(), None, MASK).0.len()
+            };
+            assert_eq!(count(90000.0), 1, "{system:?}");
+            assert_eq!(count(90000.0 + 1e-9), 0, "{system:?}");
+        }
+    }
+
+    /// C `rescode` (`src/pntpos.c:344-350`): the row of a satellite of a group other than
+    /// GPS and SBAS subtracts the state of its group and has 1.0 in its column; column 3
+    /// is 1.0 in every row (`src/pntpos.c:340-342`). The five states have five different
+    /// values, so a row that takes the state of another group differs.
+    #[test]
+    fn a_row_takes_the_clock_value_of_its_group() {
+        let rr = receiver();
+        let rs = satellite_above(37.0, 140.0);
+        let (r, _, _, _) = look(&rr, &rs);
+        let mut x = [0.0; NX];
+        x[..3].copy_from_slice(&rr);
+        x[3] = 100.0;
+        for (column, value) in [
+            (4, 1000.0),
+            (5, 2000.0),
+            (6, 3000.0),
+            (7, 4000.0),
+            (8, 5000.0),
+        ] {
+            x[column] = value;
+        }
+        let pr = 2.1e7;
+        for (system, group) in [
+            (System::Gps, 0),
+            (System::Sbas, 0),
+            (System::Glonass, 1),
+            (System::Galileo, 2),
+            (System::BeiDou, 3),
+            (System::Navic, 4),
+            (System::Qzss, 5),
+        ] {
+            let sat = sat_in(system, 3, Some(healthy_state(rs)), Some(pr));
+            let rows = rescode(0, &[sat], &x, epoch_time(), None, MASK).0;
+            assert_eq!(rows.len(), 1, "{system:?}");
+            let row = &rows[0];
+            assert_eq!(row.group, group, "{system:?}");
+            let group_value = if group == 0 { 0.0 } else { x[3 + group] };
+            assert_eq!(row.v, pr - (r + 100.0) - group_value, "{system:?}");
+            let mut expected = [0.0; NX];
+            let (_, e) = geometric_distance(&rs, &rr).unwrap();
+            expected[..3].copy_from_slice(&[-e[0], -e[1], -e[2]]);
+            expected[3] = 1.0;
+            if group > 0 {
+                expected[3 + group] = 1.0;
+            }
+            assert_eq!(row.h, expected, "{system:?}");
+        }
+    }
+
+    /// C `prange` single frequency (`src/pntpos.c:161-190`). The numbers are worked out
+    /// from the C lines with `CLIGHT` 299792458 and a delay of 1e-8 s, which is 2.99792458 m.
+    /// Every pair of inputs that the code could mix has two different values: `tgd1` 1e-8
+    /// and `tgd2` 3e-8, `e1_e5a` 1e-8 and `e1_e5b` 3e-8.
+    ///
+    /// * GPS and QZSS (164-166): `P1-b1`, 2.99792458 m less.
+    /// * GLONASS (168-171): `b1=-dtaun*c` is -2.99792458; `gamma=(1.602/1.246)^2`, that is
+    ///   `(9/7)^2 = 81/49`; `gamma-1` is 32/49; `P1-b1/(gamma-1)` is 2.99792458 * 49/32 =
+    ///   4.590572 m more. No `dtaun` (a record before RINEX 3.05) gives no correction.
+    /// * Galileo (173-176, no F/NAV selection): `tgd[1]`, the BGD E5b/E1: 3e-8 s is
+    ///   8.99377374 m less.
+    /// * BeiDou (178-182): the code `L2I` takes `tgd[0]`, TGD1: 2.99792458 m less; another code
+    ///   (`L2Q`, `L2X`, `L1P`) takes `tgd[2]` or `tgd[2]+tgd[4]`, which the records do not have.
+    /// * NavIC (184-187): `gamma=(2.492028/1.17645)^2` is 4.487029; `P1-gamma*b1` is
+    ///   4.487029 * 2.99792458 = 13.45177 m less.
+    /// * SBAS (190): `P1`.
+    #[test]
+    fn group_delays_follow_prange() {
+        let p1 = 2.1e7;
+        let unit = 2.99792458;
+        let check = |system, code, delay: GroupDelay, expected: f64| {
+            let got = corrected_pseudorange(system, code, delay, p1);
+            assert!(
+                (got - (p1 + expected)).abs() < 1e-6,
+                "{system:?} {code:?}: {}",
+                got - p1
+            );
+        };
+        for system in [System::Gps, System::Qzss] {
+            check(system, Code::L1C, GroupDelay::Tgd(1e-8), -unit);
+            check(system, Code::L1C, GroupDelay::Tgd(0.0), 0.0);
+        }
+        check(
+            System::Glonass,
+            Code::L1C,
+            GroupDelay::Glonass { dtaun: Some(1e-8) },
+            unit * 49.0 / 32.0,
+        );
+        check(
+            System::Glonass,
+            Code::L1C,
+            GroupDelay::Glonass { dtaun: None },
+            0.0,
+        );
+        let galileo = GroupDelay::Galileo {
+            e1_e5a: 1e-8,
+            e1_e5b: 3e-8,
+        };
+        check(System::Galileo, Code::L1C, galileo, -3.0 * unit);
+        let beidou = GroupDelay::BeiDou {
+            tgd1: 1e-8,
+            tgd2: 3e-8,
+        };
+        check(System::BeiDou, Code::L2I, beidou, -unit);
+        for code in [Code::L2Q, Code::L2X, Code::L1P, Code::L1C] {
+            check(System::BeiDou, code, beidou, 0.0);
+        }
+        check(
+            System::Navic,
+            Code::L5A,
+            GroupDelay::Tgd(1e-8),
+            -13.451774865,
+        );
+        check(System::Sbas, Code::L1C, GroupDelay::Tgd(1e-8), 0.0);
+        // A variant that does not fit the system gives no correction.
+        check(System::Gps, Code::L1C, galileo, 0.0);
+        check(System::Galileo, Code::L1C, GroupDelay::Tgd(1e-8), 0.0);
+        check(System::BeiDou, Code::L2I, galileo, 0.0);
+    }
+
+    /// C `sat2freq` (`src/rtkcmn.c:766-785`) and `rescode` (`src/pntpos.c:321-324`): a
+    /// GLONASS satellite takes the carrier frequency of its channel, `FREQ1_GLO` plus
+    /// `DFRQ1_GLO` times the channel: 1.602e9 + 0.5625e6 * (-4) = 1.59975e9 Hz for channel -4
+    /// and 1.602e9 + 0.5625e6 * 2 = 1.603125e9 Hz for channel 2. The ionosphere delay and its
+    /// variance scale with `(FREQL1/freq)^2` and its square. No channel gives no frequency:
+    /// the satellite is skipped from the iteration 1 on, and used in the iteration 0.
+    #[test]
+    fn glonass_ionosphere_uses_the_channel() {
+        let rr = receiver();
+        let rs = satellite_above(70.0, 139.0);
+        let (_, az, el, _) = look(&rr, &rs);
+        let pos = ecef_to_geodetic(&rr);
+        let dion = klobuchar_delay(epoch_time(), None, &pos, az, el);
+        let mut x = [0.0; NX];
+        x[..3].copy_from_slice(&rr);
+        let row = |channel: Option<i32>, iteration: usize| {
+            let mut sat = sat_in(System::Glonass, 3, Some(healthy_state(rs)), Some(2.1e7));
+            sat.channel = channel;
+            rescode(iteration, &[sat], &x, epoch_time(), None, MASK).0
+        };
+        let a = row(Some(-4), 1);
+        let b = row(Some(2), 1);
+        assert_eq!(a.len(), 1);
+        assert_eq!(b.len(), 1);
+        // 0.9698140496 and 0.9657349203 (squares of 1.57542e9 over the two frequencies)
+        let expected = dion * (0.9698140496196552 - 0.9657349203871277);
+        assert!(((b[0].v - a[0].v) - expected).abs() < 1e-9);
+        assert!(expected.abs() > 1e-3);
+        assert!((a[0].var - b[0].var).abs() > 1e-6);
+        assert_eq!(row(None, 1).len(), 0);
+        assert_eq!(row(None, 0).len(), 1);
+        // a channel outside -7 to 6 has no frequency (`code2freq_GLO` returns -1)
+        assert_eq!(row(Some(7), 1).len(), 0);
+    }
+
+    // ---- solutions of several systems ----
+
+    /// Twelve points (latitude, longitude in degrees) near the receiver (35 N, 139 E); a
+    /// satellite 20200 km above each has an elevation of more than 20 degrees.
+    const POINTS: [(f64, f64); 12] = [
+        (35.3, 139.2),
+        (58.0, 139.0),
+        (12.0, 139.0),
+        (35.0, 168.0),
+        (35.0, 110.0),
+        (55.0, 160.0),
+        (55.0, 118.0),
+        (15.0, 160.0),
+        (15.0, 118.0),
+        (45.0, 150.0),
+        (25.0, 128.0),
+        (45.0, 128.0),
+    ];
+
+    /// Records of the plan `(system, point index, clock value in m)`: the state is healthy
+    /// at the point, the pseudorange is the geometric distance plus the clock value (no
+    /// atmosphere). A GPS value is the receiver clock; the value of another system is the
+    /// receiver clock of GPS plus the time offset, here without the GPS part.
+    fn synthetic(plan: &[(System, usize, f64)]) -> Vec<SatData> {
+        let rr = receiver();
+        plan.iter()
+            .enumerate()
+            .map(|(number, &(system, point, clock))| {
+                let (lat, lon) = POINTS[point];
+                let rs = satellite_above(lat, lon);
+                let (r, _, el, _) = look(&rr, &rs);
+                assert!(el > 20f64.to_radians(), "point {point}");
+                let prn = u8::try_from(number + 1).unwrap();
+                sat_in(system, prn, Some(healthy_state(rs)), Some(r + clock))
+            })
+            .collect()
+    }
+
+    fn solve_plan(plan: &[(System, usize, f64)]) -> Result<Solution, Error> {
+        let sats = synthetic(plan);
+        Spp::new(SppOptions::default()).estimate(epoch_time(), &sats, None)
+    }
+
+    fn distance_to_receiver(solution: &Solution) -> f64 {
+        let rr = receiver();
+        let d = [
+            solution.position[0] - rr[0],
+            solution.position[1] - rr[1],
+            solution.position[2] - rr[2],
+        ];
+        norm(&d)
+    }
+
+    /// The pseudoranges have no atmosphere and the engine models one (a few metres), so
+    /// the position and the clock values are right within 60 m. The clock values of the
+    /// groups are far apart (1000 m to 5000 m), so a value taken for another group is a
+    /// failure. Rule 8: the offsets are listed in the C order GLONASS, Galileo, BeiDou,
+    /// NavIC, QZSS (`src/pntpos.c:443-448`); the clock of GPS is `clock_bias`.
+    #[test]
+    fn time_offsets_are_listed_in_the_c_order() {
+        use System::{BeiDou, Galileo, Glonass, Gps, Navic, Qzss};
+        let plan = [
+            (Gps, 0, 300.0),
+            (Gps, 1, 300.0),
+            (Gps, 2, 300.0),
+            (Qzss, 3, 5300.0),
+            (Qzss, 4, 5300.0),
+            (Glonass, 5, 1300.0),
+            (Glonass, 6, 1300.0),
+            (Galileo, 7, 2300.0),
+            (Galileo, 8, 2300.0),
+            (BeiDou, 9, 3300.0),
+            (BeiDou, 10, 3300.0),
+            (Navic, 11, 4300.0),
+        ];
+        let solution = solve_plan(&plan).expect("a solution");
+        assert!(distance_to_receiver(&solution) < 60.0);
+        assert_eq!(solution.satellites, 12);
+        let tolerance = 60.0 / CLIGHT;
+        assert!((solution.clock_bias - 300.0 / CLIGHT).abs() < tolerance);
+        let systems: Vec<System> = solution.time_offsets.iter().map(|t| t.system).collect();
+        assert_eq!(systems, [Glonass, Galileo, BeiDou, Navic, Qzss]);
+        // The pseudorange of a satellite of another group is the clock of GPS (300 m) plus
+        // the offset, so the offsets are 1000 m, 2000 m, 3000 m, 4000 m and 5000 m.
+        for (offset, metres) in solution
+            .time_offsets
+            .iter()
+            .zip([1000.0, 2000.0, 3000.0, 4000.0, 5000.0])
+        {
+            assert!(
+                (offset.offset - metres / CLIGHT).abs() < tolerance,
+                "{:?}: {}",
+                offset.system,
+                offset.offset * CLIGHT
+            );
+        }
+        // the time of the solution is the epoch time minus the clock bias
+        assert_eq!(solution.time, epoch_time() + (-solution.clock_bias));
+    }
+
+    /// Only the groups with a used satellite are listed, and a group without a satellite
+    /// does not change the other values. Without a GPS or SBAS satellite `clock_bias` is
+    /// 0.0 and the time of the solution is the observation time; the offsets are then the
+    /// full clock values. C ties `x[3]` by the constraint row of column 3
+    /// (`src/pntpos.c:362-367`), so its update is 0 up to rounding and nothing of it is
+    /// printed; the engine does not estimate it.
+    #[test]
+    fn without_gps_the_clock_bias_stays_zero() {
+        use System::{Galileo, Glonass, Qzss};
+        let plan = [
+            (Glonass, 0, 1000.0),
+            (Glonass, 1, 1000.0),
+            (Glonass, 2, 1000.0),
+            (Qzss, 3, 2000.0),
+            (Qzss, 4, 2000.0),
+            (Galileo, 5, 3000.0),
+            (Galileo, 6, 3000.0),
+        ];
+        let solution = solve_plan(&plan).expect("a solution");
+        assert!(distance_to_receiver(&solution) < 60.0);
+        assert_eq!(solution.clock_bias, 0.0);
+        assert_eq!(solution.time, epoch_time());
+        let listed: Vec<(System, f64)> = solution
+            .time_offsets
+            .iter()
+            .map(|t| (t.system, (t.offset * CLIGHT / 100.0).round() * 100.0))
+            .collect();
+        assert_eq!(
+            listed,
+            [(Glonass, 1000.0), (Galileo, 3000.0), (Qzss, 2000.0),]
+        );
+        // SBAS counts with GPS: its clock is `clock_bias` (C: `else mask[0]=1`).
+        let sbas = [
+            (System::Sbas, 0, 700.0),
+            (System::Sbas, 1, 700.0),
+            (System::Sbas, 2, 700.0),
+            (System::Sbas, 3, 700.0),
+        ];
+        let solution = solve_plan(&sbas).expect("a solution");
+        assert!((solution.clock_bias * CLIGHT - 700.0).abs() < 60.0);
+        assert!(solution.time_offsets.is_empty());
+    }
+
+    /// Rule 5: the least number of used satellites is 3 plus the number of groups with a
+    /// used satellite (C: `nv>=NX` with the constraint rows, `used + (6 - groups) >= 9`,
+    /// `src/pntpos.c:362-367` and `421`). One group: 4 give a solution, 3 do not. Two
+    /// groups: 5 give a solution, 4 do not (also without GPS). Three groups: 6 and 5.
+    #[test]
+    fn the_least_number_of_satellites_is_three_plus_the_groups() {
+        use System::{Galileo, Glonass, Gps};
+        let ok = |plan: &[(System, usize, f64)]| solve_plan(plan).map(|s| s.satellites);
+        let few = |used| Err(Error::TooFewSatellites { used });
+        let gps = [(Gps, 0, 0.0), (Gps, 1, 0.0), (Gps, 3, 0.0), (Gps, 4, 0.0)];
+        assert_eq!(ok(&gps), Ok(4));
+        assert_eq!(ok(&gps[..3]), few(3));
+        // two groups
+        let mut two = gps.to_vec();
+        two.push((Glonass, 5, 500.0));
+        assert_eq!(ok(&two), Ok(5));
+        assert_eq!(ok(&two[1..]), few(4));
+        let no_gps = [
+            (Glonass, 0, 0.0),
+            (Glonass, 1, 0.0),
+            (Glonass, 3, 0.0),
+            (Galileo, 4, 500.0),
+            (Galileo, 5, 500.0),
+        ];
+        assert_eq!(ok(&no_gps), Ok(5));
+        assert_eq!(ok(&no_gps[1..]), few(4));
+        // three groups
+        let mut three = two.clone();
+        three.push((Galileo, 6, 900.0));
+        assert_eq!(ok(&three), Ok(6));
+        assert_eq!(ok(&three[1..]), few(5));
+        // A group with a satellite that is not used (no state) does not count.
+        let mut with_lost = gps.to_vec();
+        with_lost.push((Glonass, 5, 500.0));
+        let mut sats = synthetic(&with_lost);
+        sats[4].state = None;
+        assert_eq!(
+            Spp::new(SppOptions::default())
+                .estimate(epoch_time(), &sats, None)
+                .map(|s| s.satellites),
+            Ok(4)
+        );
+    }
+
+    /// Rule 5: a geometry with a GDOP above 30 gives `BadGeometry` (C: `valsol`,
+    /// `src/pntpos.c:394-397`). Four satellites within 2 degrees of each other; the
+    /// matrix is not singular but the GDOP is far above 30. With a good geometry of the
+    /// same number of satellites the same code gives a solution.
+    #[test]
+    fn a_large_gdop_is_a_bad_geometry() {
+        let rr = receiver();
+        let close: Vec<SatData> = [(35.0, 139.0), (36.0, 140.0), (35.5, 139.8), (34.5, 138.4)]
+            .iter()
+            .enumerate()
+            .map(|(number, &(lat, lon))| {
+                let rs = satellite_above(lat, lon);
+                let (r, _, _, _) = look(&rr, &rs);
+                let prn = u8::try_from(number + 1).unwrap();
+                sat_in(System::Gps, prn, Some(healthy_state(rs)), Some(r))
+            })
+            .collect();
+        let result = Spp::new(SppOptions::default()).estimate(epoch_time(), &close, None);
+        match result {
+            Err(Error::BadGeometry { gdop: Some(gdop) }) => assert!(gdop > MAX_GDOP, "{gdop}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A GLONASS record that is far below the horizon of the receiver: the point opposite to
+    /// it on the Earth (35 S, 41 W), so it is below the mask at every later position (the
+    /// test result shows it). Its pseudorange is consistent with the true receiver.
+    fn below_the_horizon(number: u8, clock: f64) -> SatData {
+        let rr = receiver();
+        let rs = satellite_above(-35.0, -41.0);
+        let (r, _, el, _) = look(&rr, &rs);
+        assert!(el < 0.0);
+        sat_in(
+            System::Glonass,
+            number,
+            Some(healthy_state(rs)),
+            Some(r + clock),
+        )
+    }
+
+    /// A group that has a row in the iteration 0 and none at convergence. The iteration starts
+    /// at the origin (0, 0, 0), where every satellite has the elevation PI/2 (`satazel`,
+    /// `src/rtkcmn.c:3620-3622`), so the GLONASS satellite that is below the horizon of the
+    /// receiver is used in the iteration 0. From the iteration 1 on the elevation is that of
+    /// the position found, below the mask (the test result shows it):
+    /// `satazel(...)<opt->elmin` skips it (`src/pntpos.c:311`), so `mask[1]` stays 0 and C
+    /// ties column 4 with a constraint row (`src/pntpos.c:362-367`). By hand, in the last
+    /// iteration: 5 GPS rows and 5 constraint rows give `nv` = 10, not below `NX` = 9
+    /// (`src/pntpos.c:421`); the count `ns` of used satellites is 5 (`src/pntpos.c:353`).
+    /// The group is not in the offsets, and `satellites` is the 5 rows of the last
+    /// iteration, not the 6 of the first.
+    #[test]
+    fn a_group_that_loses_its_only_row_is_not_listed() {
+        use System::Gps;
+        let mut sats = synthetic(&[
+            (Gps, 0, 300.0),
+            (Gps, 1, 300.0),
+            (Gps, 2, 300.0),
+            (Gps, 3, 300.0),
+            (Gps, 4, 300.0),
+        ]);
+        sats.push(below_the_horizon(1, 1300.0));
+        // Premise: at the origin every satellite is seen at PI/2 (`src/rtkcmn.c:3620-3622`),
+        // so the mask drops no row (`src/pntpos.c:311`): 6 rows in the iteration 0.
+        assert_eq!(
+            rescode(0, &sats, &[0.0; NX], epoch_time(), None, MASK)
+                .0
+                .len(),
+            6
+        );
+        let solution = Spp::new(SppOptions::default())
+            .estimate(epoch_time(), &sats, None)
+            .expect("a solution");
+        assert!(solution.time_offsets.is_empty());
+        assert_eq!(solution.satellites, 5);
+        assert!(distance_to_receiver(&solution) < 60.0);
+        assert!((solution.clock_bias * CLIGHT - 300.0).abs() < 60.0);
+    }
+
+    /// The same loss makes the rows too few in the iteration 1. Three GPS rows and one GLONASS
+    /// row above the mask, plus the GLONASS satellite below the horizon: the iteration 0 has
+    /// 5 rows and 2 groups, so `nv` = 5 + 4 = 9, not below `NX` (`src/pntpos.c:421`). In the
+    /// iteration 1 the satellite below the horizon is skipped (`src/pntpos.c:311`): 4 rows and
+    /// 2 groups give `nv` = 4 + 4 = 8 < 9, "lack of valid sats ns=8" (`src/pntpos.c:422`).
+    /// The count of this port is the number of used satellites of the current iteration, 4.
+    #[test]
+    fn the_rows_of_the_current_iteration_decide() {
+        use System::{Glonass, Gps};
+        let mut sats = synthetic(&[
+            (Gps, 1, 300.0),
+            (Gps, 3, 300.0),
+            (Gps, 4, 300.0),
+            (Glonass, 2, 1300.0),
+        ]);
+        sats.push(below_the_horizon(2, 1300.0));
+        // Premise: at the origin the mask drops no row (see the test above): 5 rows.
+        assert_eq!(
+            rescode(0, &sats, &[0.0; NX], epoch_time(), None, MASK)
+                .0
+                .len(),
+            5
+        );
+        let result = Spp::new(SppOptions::default()).estimate(epoch_time(), &sats, None);
+        assert_eq!(
+            result.map(|s| s.satellites),
+            Err(Error::TooFewSatellites { used: 4 })
+        );
     }
 
     use crate::consts::RE_WGS84;

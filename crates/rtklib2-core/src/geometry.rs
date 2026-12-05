@@ -10,11 +10,14 @@ use crate::coord::{dot2, ecef_to_enu, norm, sum_products};
 use crate::math;
 use alloc::vec::Vec;
 use core::f64::consts::{FRAC_PI_2, TAU};
-use nalgebra::Matrix4;
+use nalgebra::DMatrix;
 
 /// Smallest horizontal length squared of the unit vector for which the azimuth is
 /// computed (otherwise the azimuth is 0). C: `1E-12`, `src/rtkcmn.c:3624`.
 const MIN_HORIZONTAL_SQ: f64 = 1e-12;
+
+/// Number of columns of the matrix of `dops`: three directions and the clock.
+const DOPS_STATES: usize = 4;
 
 /// Returns the geometric distance (m) from the receiver `rr` to the satellite `rs`
 /// (both ECEF, m) and the unit vector from the receiver to the satellite (ECEF).
@@ -94,20 +97,24 @@ pub(crate) fn sqrt_or_zero(x: f64) -> f64 {
     }
 }
 
-/// Inverse of a 4x4 matrix (rows), or `None` when it cannot be inverted (a zero
-/// pivot).
+/// Inverse of a square matrix of `n` rows (`m` holds the rows one after the other), or
+/// `None` when it cannot be inverted (a zero pivot) or when `m` does not have `n * n`
+/// values. The inverse has the same layout.
 ///
 /// It replaces C `matinv`, `src/rtkcmn.c:1386` (LU decomposition `ludcmp`, line 1336,
 /// and back-substitution `lubksb`, line 1371). The decomposition is the LU
 /// decomposition with partial pivoting of the crate `nalgebra`; the last bits of
-/// the result can differ from C.
-pub(crate) fn invert4(m: &[[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
-    let matrix = Matrix4::from_fn(|i, j| m[i][j]);
-    let inverse = matrix.lu().try_inverse()?;
-    let mut out = [[0.0; 4]; 4];
-    for (i, row) in out.iter_mut().enumerate() {
-        for (j, value) in row.iter_mut().enumerate() {
-            *value = inverse[(i, j)];
+/// the result can differ from C. The values of the result can be NaN or infinite when
+/// the input is: the caller tests them.
+pub(crate) fn invert(n: usize, m: &[f64]) -> Option<Vec<f64>> {
+    if m.len() != n * n {
+        return None;
+    }
+    let inverse = DMatrix::from_row_slice(n, n, m).lu().try_inverse()?;
+    let mut out = Vec::with_capacity(n * n);
+    for i in 0..n {
+        for j in 0..n {
+            out.push(inverse[(i, j)]);
         }
     }
     Some(out)
@@ -123,7 +130,7 @@ pub(crate) fn invert4(m: &[[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
 ///
 /// C stops after `MAXSAT` satellites; this function has no limit. The inverse is
 /// computed by the LU decomposition of `nalgebra` in place of C `matinv`, see
-/// `invert4`; the last bits can differ from C.
+/// `invert`; the last bits can differ from C.
 ///
 /// ```
 /// use rtklib2_core::geometry::dops;
@@ -135,7 +142,7 @@ pub(crate) fn invert4(m: &[[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
 /// assert!(dops(&azel[..3], 0.0).is_none());
 /// ```
 pub fn dops(azel: &[(f64, f64)], elevation_mask: f64) -> Option<Dops> {
-    let mut rows: Vec<[f64; 4]> = Vec::with_capacity(azel.len());
+    let mut rows: Vec<[f64; DOPS_STATES]> = Vec::with_capacity(azel.len());
     for &(az, el) in azel {
         if el < elevation_mask || el <= 0.0 {
             continue;
@@ -148,18 +155,17 @@ pub fn dops(azel: &[(f64, f64)], elevation_mask: f64) -> Option<Dops> {
         return None;
     }
     // Q = H*H' with the sums in the order of C `matmul("NT",...)`.
-    let mut q = [[0.0; 4]; 4];
-    for (i, q_row) in q.iter_mut().enumerate() {
-        for (j, out) in q_row.iter_mut().enumerate() {
-            *out = sum_products(rows.iter().map(|h| h[i] * h[j]));
-        }
+    let mut q = [0.0; DOPS_STATES * DOPS_STATES];
+    for (index, out) in q.iter_mut().enumerate() {
+        let (i, j) = (index / DOPS_STATES, index % DOPS_STATES);
+        *out = sum_products(rows.iter().map(|h| h[i] * h[j]));
     }
-    let q = invert4(&q)?;
+    let q = invert(DOPS_STATES, &q)?;
     Some(Dops {
-        gdop: sqrt_or_zero(q[0][0] + q[1][1] + q[2][2] + q[3][3]),
-        pdop: sqrt_or_zero(q[0][0] + q[1][1] + q[2][2]),
-        hdop: sqrt_or_zero(q[0][0] + q[1][1]),
-        vdop: sqrt_or_zero(q[2][2]),
+        gdop: sqrt_or_zero(q[0] + q[5] + q[10] + q[15]),
+        pdop: sqrt_or_zero(q[0] + q[5] + q[10]),
+        hdop: sqrt_or_zero(q[0] + q[5]),
+        vdop: sqrt_or_zero(q[10]),
     })
 }
 
@@ -399,5 +405,65 @@ mod tests {
         azel[1] = (f64::INFINITY, f64::INFINITY);
         let _ = dops(&azel, 0.0);
         let _ = dops(&azel, f64::NAN);
+    }
+
+    fn assert_close(got: &[f64], expected: &[f64]) {
+        assert_eq!(got.len(), expected.len());
+        for (g, e) in got.iter().zip(expected) {
+            assert!((g - e).abs() < 1e-12, "{got:?} against {expected:?}");
+        }
+    }
+
+    /// The inverse of a square matrix of any size. The expected values are worked out by hand:
+    /// a 1x1 matrix (1/3); a 2x2 matrix, `1/det * [[d, -b], [-c, a]]` with det 10;
+    /// the 3x3 matrix with det 1 whose inverse is the textbook cofactor matrix; a 4x4 matrix
+    /// of two 2x2 blocks (`[[2,1],[1,2]]` with det 3 and `[[3,1],[1,3]]` with det 8) and a
+    /// diagonal 5x5 matrix.
+    #[test]
+    fn invert_gives_the_inverse_of_any_size() {
+        assert_close(&invert(1, &[3.0]).unwrap(), &[1.0 / 3.0]);
+        assert_close(
+            &invert(2, &[4.0, 7.0, 2.0, 6.0]).unwrap(),
+            &[0.6, -0.7, -0.2, 0.4],
+        );
+        // rows are not symmetric, so a transposed result differs
+        assert_close(
+            &invert(3, &[1.0, 2.0, 3.0, 0.0, 1.0, 4.0, 5.0, 6.0, 0.0]).unwrap(),
+            &[-24.0, 18.0, 5.0, 20.0, -15.0, -4.0, -5.0, 4.0, 1.0],
+        );
+        let blocks = [
+            2.0, 1.0, 0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 1.0, 0.0, 0.0, 1.0, 3.0,
+        ];
+        let (a, b, c) = (2.0 / 3.0, -1.0 / 3.0, 3.0 / 8.0);
+        let d = -1.0 / 8.0;
+        assert_close(
+            &invert(4, &blocks).unwrap(),
+            &[
+                a, b, 0.0, 0.0, b, a, 0.0, 0.0, 0.0, 0.0, c, d, 0.0, 0.0, d, c,
+            ],
+        );
+        let mut diagonal = [0.0; 25];
+        for i in 0..5 {
+            diagonal[i * 6] = (i + 1) as f64;
+        }
+        let inverse = invert(5, &diagonal).unwrap();
+        for i in 0..5 {
+            assert!((inverse[i * 6] - 1.0 / (i + 1) as f64).abs() < 1e-15);
+        }
+        assert_eq!(inverse.iter().filter(|v| **v != 0.0).count(), 5);
+    }
+
+    /// A matrix that cannot be inverted gives `None`: a zero pivot (rank 1 and a zero row),
+    /// and a length that is not `n * n` (no panic).
+    #[test]
+    fn invert_refuses_a_singular_matrix_and_a_wrong_length() {
+        assert_eq!(invert(2, &[1.0, 2.0, 2.0, 4.0]), None);
+        assert_eq!(
+            invert(3, &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]),
+            None
+        );
+        assert_eq!(invert(2, &[1.0, 0.0, 0.0]), None);
+        assert_eq!(invert(2, &[1.0; 5]), None);
+        assert_eq!(invert(3, &[]), None);
     }
 }
