@@ -2825,6 +2825,9 @@ name = "rtklib2-gui"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "rtklib2-core",
+ "rtklib2-formats",
+ "rtklib2-stream",
 ]
 
 [[package]]
