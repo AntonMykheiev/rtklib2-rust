@@ -31,6 +31,12 @@ use crate::Error;
 /// Class of the UBX-NAV messages (3.15).
 const CLASS_NAV: u8 = 0x01;
 
+// The scale constants below hold the inverse of a documented scale (for example 1e7
+// for the scale 1e-7 deg), and the code divides by them. The values 1e2 to 1e9 are
+// exact in `f64`, so a division of an integer by one of them gives the `f64` that is
+// nearest to the documented decimal value. The tests compare with hand-written
+// decimals for this reason.
+
 /// Milliseconds in a second (unit of `iTOW`, 3.15.3, 3.15.7, 3.15.13).
 const MS_PER_S: f64 = 1e3;
 
@@ -43,7 +49,9 @@ const LON_LAT_PER_DEG: f64 = 1e7;
 /// The high precision parts of `lon` and `lat` have the scale 1e-9 deg (3.15.7).
 const LON_LAT_HP_PER_DEG: f64 = 1e9;
 
-/// Millimetres in a metre (unit of `height`, `hMSL`, `hAcc`, `vAcc` of 3.15.13).
+/// Millimetres in a metre. Unit of `height`, `hMSL`, `hAcc` and `vAcc` (mm), and of
+/// `velN`, `velE`, `velD`, `gSpeed` and `sAcc` (mm/s) of 3.15.13, and of `height` and
+/// `hMSL` of 3.15.7.
 const MM_PER_M: f64 = 1e3;
 
 /// A unit of 0.1 mm per metre (`hAcc` and `vAcc` of 3.15.7, `heightHp` and `hMSLHp`).
@@ -55,8 +63,14 @@ const HEADING_PER_DEG: f64 = 1e5;
 /// `magDec` and `magAcc` have the scale 1e-2 deg (3.15.13).
 const MAG_PER_DEG: f64 = 1e2;
 
-/// All DOP values have the scale 0.01 (3.15.3, `pDOP` in 3.15.13).
-const DOP_SCALE: f64 = 1e2;
+/// All DOP values have the scale 0.01 (3.15.3, `pDOP` in 3.15.13): this is its
+/// inverse.
+const DOP_STEPS_PER_UNIT: f64 = 1e2;
+
+/// Time of week in seconds from `iTOW` in milliseconds (3.15.3, 3.15.7, 3.15.13).
+fn time_of_week_s(itow_ms: u32) -> f64 {
+    f64::from(itow_ms) / MS_PER_S
+}
 
 /// The last value of `lastCorrectionAge` that has its own range: 11 is 90 to 120 s
 /// (3.15.13). The value 12 and above means 120 s or more.
@@ -516,7 +530,7 @@ impl Message for NavPvt {
 
         Ok(NavPvt {
             itow_ms,
-            time_of_week_s: f64::from(itow_ms) / MS_PER_S,
+            time_of_week_s: time_of_week_s(itow_ms),
             utc_date,
             utc_time,
             fully_resolved: valid & pvt::FULLY_RESOLVED != 0,
@@ -542,7 +556,7 @@ impl Message for NavPvt {
             head_mot_deg: f64::from(f.i4(pvt::HEAD_MOT)?) / HEADING_PER_DEG,
             s_acc_mps: f64::from(f.u4(pvt::S_ACC)?) / MM_PER_M,
             head_acc_deg: f64::from(f.u4(pvt::HEAD_ACC)?) / HEADING_PER_DEG,
-            pdop: f64::from(f.u2(pvt::P_DOP)?) / DOP_SCALE,
+            pdop: f64::from(f.u2(pvt::P_DOP)?) / DOP_STEPS_PER_UNIT,
             correction_age,
             head_veh_deg,
             mag_dec_deg,
@@ -610,7 +624,7 @@ impl Message for NavHpPosLlh {
         };
         Ok(NavHpPosLlh {
             itow_ms,
-            time_of_week_s: f64::from(itow_ms) / MS_PER_S,
+            time_of_week_s: time_of_week_s(itow_ms),
             position,
             h_acc_m: f64::from(f.u4(hp::H_ACC)?) / TENTH_MM_PER_M,
             v_acc_m: f64::from(f.u4(hp::V_ACC)?) / TENTH_MM_PER_M,
@@ -624,6 +638,8 @@ impl Message for NavHpPosLlh {
 pub struct NavDop {
     /// GPS time of week of the epoch in milliseconds (`iTOW`).
     pub itow_ms: u32,
+    /// GPS time of week of the epoch in seconds (`iTOW`).
+    pub time_of_week_s: f64,
     /// Geometric DOP (`gDOP`).
     pub gdop: f64,
     /// Position DOP (`pDOP`).
@@ -647,10 +663,13 @@ impl Message for NavDop {
     fn from_payload(payload: &[u8]) -> Result<NavDop, Error> {
         let f = Fields::new(Self::CLASS, Self::ID, payload);
         f.expect_len(dop::LEN)?;
-        let value =
-            |offset: usize| -> Result<f64, Error> { Ok(f64::from(f.u2(offset)?) / DOP_SCALE) };
+        let value = |offset: usize| -> Result<f64, Error> {
+            Ok(f64::from(f.u2(offset)?) / DOP_STEPS_PER_UNIT)
+        };
+        let itow_ms = f.u4(dop::ITOW)?;
         Ok(NavDop {
-            itow_ms: f.u4(dop::ITOW)?,
+            itow_ms,
+            time_of_week_s: time_of_week_s(itow_ms),
             gdop: value(dop::G_DOP)?,
             pdop: value(dop::P_DOP)?,
             tdop: value(dop::T_DOP)?,
@@ -680,13 +699,20 @@ mod tests {
 
     /// The values of one NAV-PVT payload, in the units of the table.
     struct PvtRaw {
+        itow: u32,
         year: u16,
+        month: u8,
+        day: u8,
+        hour: u8,
+        min: u8,
+        sec: u8,
         valid: u8,
         t_acc: u32,
         nano: i32,
         fix_type: u8,
         flags: u8,
         flags2: u8,
+        num_sv: u8,
         lon: i32,
         h_acc: u32,
         v_acc: u32,
@@ -699,20 +725,20 @@ mod tests {
 
     fn pvt_payload(r: &PvtRaw) -> Vec<u8> {
         let mut w = PayloadWriter::new();
-        w.put_u4(345_600_123) // 0 iTOW
+        w.put_u4(r.itow) // 0 iTOW
             .put_u2(r.year) // 4 year
-            .put_u1(12) // 6 month
-            .put_u1(5) // 7 day
-            .put_u1(14) // 8 hour
-            .put_u1(37) // 9 min
-            .put_u1(59) // 10 sec
+            .put_u1(r.month) // 6 month
+            .put_u1(r.day) // 7 day
+            .put_u1(r.hour) // 8 hour
+            .put_u1(r.min) // 9 min
+            .put_u1(r.sec) // 10 sec
             .put_u1(r.valid) // 11 valid
             .put_u4(r.t_acc) // 12 tAcc
             .put_i4(r.nano) // 16 nano
             .put_u1(r.fix_type) // 20 fixType
             .put_u1(r.flags) // 21 flags
             .put_u1(r.flags2) // 22 flags2
-            .put_u1(23) // 23 numSV
+            .put_u1(r.num_sv) // 23 numSV
             .put_i4(r.lon) // 24 lon
             .put_i4(-452_345_678) // 28 lat
             .put_i4(-1_234_567) // 32 height
@@ -720,9 +746,9 @@ mod tests {
             .put_u4(r.h_acc) // 40 hAcc
             .put_u4(r.v_acc) // 44 vAcc
             .put_i4(-1_500) // 48 velN
-            .put_i4(2_500) // 52 velE
+            .put_i4(-2_500) // 52 velE
             .put_i4(-3_500) // 56 velD
-            .put_i4(4_500) // 60 gSpeed
+            .put_i4(-4_500) // 60 gSpeed
             .put_i4(-17_250_000) // 64 headMot
             .put_u4(r.s_acc) // 68 sAcc
             .put_u4(r.head_acc) // 72 headAcc
@@ -738,7 +764,13 @@ mod tests {
     /// All flags set; every field has its own value; signed fields are negative.
     fn pvt_distinct() -> PvtRaw {
         PvtRaw {
+            itow: 345_600_123,
             year: 2026,
+            month: 12,
+            day: 5,
+            hour: 14,
+            min: 37,
+            sec: 59,
             // validDate, validTime, fullyResolved, validMag
             valid: 0b1111,
             t_acc: 12_345,
@@ -748,6 +780,7 @@ mod tests {
             flags: 0b1000_0000 | 0b0010_0000 | (3 << 2) | 0b11,
             // confirmedAvai, confirmedDate, confirmedTime
             flags2: 0b1110_0000,
+            num_sv: 23,
             lon: 987_654_321,
             h_acc: 1_111,
             v_acc: 2_222,
@@ -804,9 +837,9 @@ mod tests {
         assert_eq!(p.h_acc_m, 1.111);
         assert_eq!(p.v_acc_m, 2.222);
         assert_eq!(p.vel_n_mps, -1.5);
-        assert_eq!(p.vel_e_mps, 2.5);
+        assert_eq!(p.vel_e_mps, -2.5);
         assert_eq!(p.vel_d_mps, -3.5);
-        assert_eq!(p.g_speed_mps, 4.5);
+        assert_eq!(p.g_speed_mps, -4.5);
         assert_eq!(p.head_mot_deg, -172.5);
         assert_eq!(p.s_acc_mps, 3.333);
         assert_eq!(p.head_acc_deg, 44.444_44);
@@ -827,7 +860,14 @@ mod tests {
     #[test]
     fn nav_pvt_largest_unsigned_values() {
         let raw = PvtRaw {
+            itow: u32::MAX,
             year: u16::MAX,
+            month: u8::MAX,
+            day: u8::MAX,
+            hour: u8::MAX,
+            min: u8::MAX,
+            sec: u8::MAX,
+            num_sv: u8::MAX,
             t_acc: u32::MAX,
             h_acc: u32::MAX,
             v_acc: u32::MAX,
@@ -839,7 +879,13 @@ mod tests {
         };
         let frame = Frame::new(0x01, 0x07, pvt_payload(&raw)).unwrap();
         let p = frame.decode::<NavPvt>().unwrap().unwrap();
-        assert_eq!(p.utc_date.unwrap().year, 65_535);
+        assert_eq!(p.itow_ms, 4_294_967_295);
+        assert_eq!(p.time_of_week_s, 4_294_967.295);
+        let date = p.utc_date.unwrap();
+        assert_eq!((date.year, date.month, date.day), (65_535, 255, 255));
+        let time = p.utc_time.unwrap();
+        assert_eq!((time.hour, time.minute, time.second), (255, 255, 255));
+        assert_eq!(p.num_sv, 255);
         assert_eq!(p.time_accuracy_s, 4.294_967_295);
         assert_eq!(p.h_acc_m, 4_294_967.295);
         assert_eq!(p.v_acc_m, 4_294_967.295);
@@ -1047,6 +1093,11 @@ mod tests {
     struct HpRaw {
         version: u8,
         flags: u8,
+        itow: u32,
+        lat: i32,
+        lat_hp: i8,
+        hmsl: i32,
+        hmsl_hp: i8,
         h_acc: u32,
         v_acc: u32,
     }
@@ -1056,15 +1107,15 @@ mod tests {
         w.put_u1(r.version) // 0 version
             .put_bytes(&[0xaa; 2]) // 1 reserved0
             .put_u1(r.flags) // 3 flags
-            .put_u4(345_600_456) // 4 iTOW
+            .put_u4(r.itow) // 4 iTOW
             .put_i4(-987_654_321) // 8 lon
-            .put_i4(452_345_678) // 12 lat
+            .put_i4(r.lat) // 12 lat
             .put_i4(-1_234_567) // 16 height
-            .put_i4(2_345_678) // 20 hMSL
+            .put_i4(r.hmsl) // 20 hMSL
             .put_i1(-99) // 24 lonHp
-            .put_i1(57) // 25 latHp
+            .put_i1(r.lat_hp) // 25 latHp
             .put_i1(-9) // 26 heightHp
-            .put_i1(4) // 27 hMSLHp
+            .put_i1(r.hmsl_hp) // 27 hMSLHp
             .put_u4(r.h_acc) // 28 hAcc
             .put_u4(r.v_acc); // 32 vAcc
         w.finish()
@@ -1074,6 +1125,11 @@ mod tests {
         HpRaw {
             version: 0,
             flags: 0,
+            itow: 345_600_456,
+            lat: -452_345_678,
+            lat_hp: -57,
+            hmsl: -2_345_678,
+            hmsl_hp: -4,
             h_acc: 12_345,
             v_acc: 54_321,
         }
@@ -1089,27 +1145,66 @@ mod tests {
         // 3.15.7: precise lon in deg * 1e-7 = lon + lonHp * 1e-2, so
         // -987654321 * 1e-7 + (-99) * 1e-9 = -98.7654321 - 0.000000099.
         assert!(near(pos.lon_deg, -98.765_432_199));
-        // 452345678 * 1e-7 + 57 * 1e-9 = 45.2345678 + 0.000000057.
-        assert!(near(pos.lat_deg, 45.234_567_857));
+        // -452345678 * 1e-7 + (-57) * 1e-9 = -45.2345678 - 0.000000057.
+        assert!(near(pos.lat_deg, -45.234_567_857));
         // Precise height in mm = height + heightHp * 0.1:
         // -1234567 + (-9) * 0.1 = -1234567.9 mm.
         assert!(near(pos.height_m, -1_234.567_9));
-        // 2345678 + 4 * 0.1 = 2345678.4 mm.
-        assert!(near(pos.hmsl_m, 2_345.678_4));
+        // -2345678 + (-4) * 0.1 = -2345678.4 mm.
+        assert!(near(pos.hmsl_m, -2_345.678_4));
         // hAcc and vAcc have the unit 0.1 mm.
         assert!(near(p.h_acc_m, 1.2345));
         assert!(near(p.v_acc_m, 5.4321));
     }
 
     #[test]
+    fn nav_hpposllh_mixed_signs_of_value_and_high_precision_part() {
+        // lat 452345678 * 1e-7 + (-57) * 1e-9 = 45.2345678 - 0.000000057
+        // = 45.234567743 deg; hMSL 2345678 + (-4) * 0.1 = 2345677.6 mm.
+        let raw = HpRaw {
+            lat: 452_345_678,
+            hmsl: 2_345_678,
+            ..hp_distinct()
+        };
+        let frame = Frame::new(0x01, 0x14, hp_payload(&raw)).unwrap();
+        let pos = frame
+            .decode::<NavHpPosLlh>()
+            .unwrap()
+            .unwrap()
+            .position
+            .unwrap();
+        assert!(near(pos.lat_deg, 45.234_567_743));
+        assert!(near(pos.hmsl_m, 2_345.677_6));
+        // The reverse: lat -452345678 with latHp +57 = -45.234567743 deg;
+        // hMSL -2345678 with hMSLHp +4 = -2345677.6 mm.
+        let raw = HpRaw {
+            lat_hp: 57,
+            hmsl_hp: 4,
+            ..hp_distinct()
+        };
+        let frame = Frame::new(0x01, 0x14, hp_payload(&raw)).unwrap();
+        let pos = frame
+            .decode::<NavHpPosLlh>()
+            .unwrap()
+            .unwrap()
+            .position
+            .unwrap();
+        assert!(near(pos.lat_deg, -45.234_567_743));
+        assert!(near(pos.hmsl_m, -2_345.677_6));
+    }
+
+    #[test]
     fn nav_hpposllh_largest_unsigned_values() {
         let raw = HpRaw {
+            itow: u32::MAX,
             h_acc: u32::MAX,
             v_acc: u32::MAX,
             ..hp_distinct()
         };
         let frame = Frame::new(0x01, 0x14, hp_payload(&raw)).unwrap();
         let p = frame.decode::<NavHpPosLlh>().unwrap().unwrap();
+        assert_eq!(p.itow_ms, 4_294_967_295);
+        assert_eq!(p.time_of_week_s, 4_294_967.295);
         // 4294967295 * 0.1 mm = 429496.7295 m.
         assert!(near(p.h_acc_m, 429_496.729_5));
         assert!(near(p.v_acc_m, 429_496.729_5));
@@ -1149,7 +1244,7 @@ mod tests {
                 Some(Err(Error::Ubx {
                     class: 0x01,
                     id: 0x14,
-                    ..
+                    reason: "unsupported message version"
                 }))
             ));
         }
@@ -1169,6 +1264,7 @@ mod tests {
         let frame = Frame::new(0x01, 0x04, w.finish()).unwrap();
         let d = frame.decode::<NavDop>().unwrap().unwrap();
         assert_eq!(d.itow_ms, 345_600_789);
+        assert_eq!(d.time_of_week_s, 345_600.789);
         assert_eq!(d.gdop, 1.01);
         assert_eq!(d.pdop, 2.02);
         assert_eq!(d.tdop, 3.03);
@@ -1188,6 +1284,7 @@ mod tests {
         let frame = Frame::new(0x01, 0x04, w.finish()).unwrap();
         let d = frame.decode::<NavDop>().unwrap().unwrap();
         assert_eq!(d.itow_ms, u32::MAX);
+        assert_eq!(d.time_of_week_s, 4_294_967.295);
         assert_eq!(d.gdop, 655.35);
         assert_eq!(d.edop, 655.35);
     }
@@ -1200,9 +1297,21 @@ mod tests {
             for bad in [len - 1, len + 1] {
                 let frame = Frame::new(0x01, id, vec![0; bad]).unwrap();
                 let failed = match id {
-                    0x07 => matches!(frame.decode::<NavPvt>(), Some(Err(_))),
-                    0x14 => matches!(frame.decode::<NavHpPosLlh>(), Some(Err(_))),
-                    _ => matches!(frame.decode::<NavDop>(), Some(Err(_))),
+                    0x07 => matches!(
+                        frame.decode::<NavPvt>(),
+                        Some(Err(Error::Ubx { class: 0x01, id: got, reason: "wrong payload size" }))
+                            if got == id
+                    ),
+                    0x14 => matches!(
+                        frame.decode::<NavHpPosLlh>(),
+                        Some(Err(Error::Ubx { class: 0x01, id: got, reason: "wrong payload size" }))
+                            if got == id
+                    ),
+                    _ => matches!(
+                        frame.decode::<NavDop>(),
+                        Some(Err(Error::Ubx { class: 0x01, id: got, reason: "wrong payload size" }))
+                            if got == id
+                    ),
                 };
                 assert!(failed, "id {id:#04x} length {bad}");
             }
