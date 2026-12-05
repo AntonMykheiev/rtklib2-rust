@@ -10,8 +10,9 @@ pub enum Error {
     InvalidSatellite,
     /// The epoch has no observation of a system that the engine uses.
     NoObservations,
-    /// Fewer than 4 satellites are usable; `used` is the number of satellites that
-    /// the last iteration used.
+    /// Too few satellites are usable: fewer than 3 plus one clock state for each system
+    /// group with a used satellite (GPS and SBAS are one group). `used` is the number of
+    /// satellites that the last iteration used.
     TooFewSatellites {
         /// Number of satellites that the last iteration used.
         used: usize,

@@ -11,34 +11,16 @@
 
 mod common;
 
-use common::{read_trace_extract, testdata};
+use common::{
+    NANO, SATPOSS_CLOCK_BOUND, SATPOSS_DT_BOUND, SATPOSS_POSITION_BOUND, SATPOSS_TIME_BOUND,
+    SATPOSS_VARIANCE_BOUND, read_trace_extract, testdata,
+};
 use rtklib2_core::consts::CLIGHT;
 use rtklib2_core::ephemeris::{Ephemeris, GroupDelay, Navigation};
 use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::time::Time;
 use rtklib2_formats::Error;
 use rtklib2_formats::rinex::{read_nav, read_nav_file, read_obs_file};
-
-/// Start value of the bound of the transmit time fraction (s): the trace prints 9
-/// decimals, so the rounding error is at most 5e-10; 1e-12 is a float margin.
-/// `untested`: the measured difference is printed by the reference test.
-const TIME_BOUND: f64 = 5e-10 + 1e-12;
-
-/// Start value of the bound of a satellite position axis (m): the trace prints 3
-/// decimals (at most 0.0005); 1e-6 is a float margin. `untested`.
-const POSITION_BOUND: f64 = 0.0005 + 1e-6;
-
-/// Start value of the bound of the clock bias times 1e9 (ns): 3 decimals. `untested`.
-const CLOCK_BOUND: f64 = 0.0005 + 1e-6;
-
-/// Start value of the bound of the variance (m2): 3 decimals. `untested`.
-const VARIANCE_BOUND: f64 = 0.0005 + 1e-9;
-
-/// Start value of the bound of the clock correction `dt` (s): 9 decimals. `untested`.
-const DT_BOUND: f64 = 5e-10 + 1e-15;
-
-/// Seconds to nanoseconds (the trace prints `dts` in ns).
-const NANO: f64 = 1e9;
 
 fn gps(prn: u8) -> Satellite {
     Satellite::new(System::Gps, prn).unwrap()
@@ -274,18 +256,27 @@ fn satellite_states_match_the_c_trace() {
                 .satellite_state(satellite, epoch.time, line.pr)
                 .unwrap_or_else(|| panic!("{context}: no state"));
             let time_diff = (state.transmit_time.frac() - line.time).abs();
-            assert!(time_diff <= TIME_BOUND, "{context}: time {time_diff}");
+            assert!(
+                time_diff <= SATPOSS_TIME_BOUND,
+                "{context}: time {time_diff}"
+            );
             largest(&mut time_max, time_diff);
             for (axis, (got, want)) in state.position.iter().zip(&line.rs).enumerate() {
                 let diff = (got - want).abs();
-                assert!(diff <= POSITION_BOUND, "{context}: rs[{axis}] {diff}");
+                assert!(
+                    diff <= SATPOSS_POSITION_BOUND,
+                    "{context}: rs[{axis}] {diff}"
+                );
                 largest(&mut rs_max, diff);
             }
             let dts_diff = (state.clock_bias * NANO - line.dts).abs();
-            assert!(dts_diff <= CLOCK_BOUND, "{context}: dts {dts_diff}");
+            assert!(dts_diff <= SATPOSS_CLOCK_BOUND, "{context}: dts {dts_diff}");
             largest(&mut dts_max, dts_diff);
             let var_diff = (state.variance - line.var).abs();
-            assert!(var_diff <= VARIANCE_BOUND, "{context}: var {var_diff}");
+            assert!(
+                var_diff <= SATPOSS_VARIANCE_BOUND,
+                "{context}: var {var_diff}"
+            );
             largest(&mut var_max, var_diff);
 
             let eph = nav
@@ -293,7 +284,7 @@ fn satellite_states_match_the_c_trace() {
                 .unwrap_or_else(|| panic!("{context}: no record"));
             let dt = eph.clock_bias(epoch.time + (-line.pr / CLIGHT));
             let dt_diff = (dt - line.dt).abs();
-            assert!(dt_diff <= DT_BOUND, "{context}: dt {dt_diff}");
+            assert!(dt_diff <= SATPOSS_DT_BOUND, "{context}: dt {dt_diff}");
             largest(&mut dt_max, dt_diff);
             checked += 1;
         }
