@@ -420,7 +420,7 @@ fn blank_and_non_positive_counts_skip_the_line() {
     assert_eq!(obs.epochs[0].time.format(3), "2005/04/02 00:00:30.000");
 }
 
-// Known difference K3: C `inputobs` (`src/postpos.c:255`) puts records that are within
+// Known difference K3 (also for records with the same time): C `inputobs` (`src/postpos.c:255`) puts records that are within
 // DTTOL = 0.025 s (`src/rtklib.h:260`) into one epoch. This reader gives one epoch per
 // epoch record. C result of this file: one epoch with G3 and G7.
 #[test]
@@ -933,4 +933,100 @@ fn errors_have_readable_text() {
     assert_eq!(texts[1], "record line 4: worse");
     assert_eq!(texts[2], "unsupported RINEX version 3.04");
     assert_eq!(texts[3], "wrong RINEX file type 'N'");
+}
+
+// Known difference K8, point 1: C reads the type "X1" as a pseudorange, because
+// `strchr(obscodes,'X')` is NULL and the type becomes 0 (`src/rinex.c:1001`). X1 and C1
+// are both the code 1C with the same priority, so C keeps the first non-zero one
+// (`src/rinex.c:857-875`): C result of this file, pseudorange 7.0 (the field of X1). This
+// reader: X1 gives no data, the pseudorange is 8.0 (the field of C1).
+#[test]
+fn k8_unknown_type_letter_gives_no_data() {
+    let text = [
+        header(
+            "     2.10           OBSERVATION DATA    G (GPS)",
+            "RINEX VERSION / TYPE",
+        ),
+        header("     2    X1    C1", "# / TYPES OF OBSERV"),
+        header("", "END OF HEADER"),
+    ]
+    .concat();
+    let data = [obs_field("7.000", ' ', ' '), obs_field("8.000", ' ', ' ')].concat();
+    let text = format!("{text}{}  0  1G 3\n{data}\n", epoch_time("0.0000000"));
+    let obs = parse(&text).unwrap();
+    let signals = &obs.epochs[0].satellites[0].signals;
+    assert_eq!(signals.len(), 1);
+    assert_eq!(signals[0].pseudorange, Some(8.0));
+}
+
+// Known difference K8, point 2: after an epoch record with flag 5 and count 2, C
+// returns at once (`src/rinex.c:1105-1108`) and reads the two event lines as epoch
+// lines. Here the first event line looks like an epoch (time 5 s, one satellite G 9),
+// so C result of this file: two epochs, a ghost epoch at 5 s whose data line is the
+// second event line, and the epoch at 30 s. This reader skips both lines: one epoch.
+#[test]
+fn k8_flag_5_skips_the_event_lines() {
+    let data = standard_data("1.000", "2.000", "3.000", "4.000");
+    let text = format!(
+        "{}{}  5  2\n{}  0  1G 9\nevent line two\n{}  0  1G 3\n{data}\n",
+        standard_header(),
+        epoch_time("0.0000000"),
+        epoch_time("5.0000000"),
+        epoch_time("30.0000000"),
+    );
+    let obs = parse(&text).unwrap();
+    assert_eq!(obs.epochs.len(), 1);
+    assert_eq!(obs.epochs[0].time.format(0), "2005/04/02 00:00:30");
+}
+
+// Known difference K8, point 3: C stores the Doppler as `float` (`src/rinex.c:924`).
+// The value 0.123 is not exact as f32: C result `(float)0.123 as f64` =
+// 0.12300000339746475; this reader keeps 0.123.
+#[test]
+fn k8_doppler_is_kept_as_f64() {
+    let text = [
+        header(
+            "     2.10           OBSERVATION DATA    G (GPS)",
+            "RINEX VERSION / TYPE",
+        ),
+        header("     1    D1", "# / TYPES OF OBSERV"),
+        header("", "END OF HEADER"),
+    ]
+    .concat();
+    let data = obs_field("0.123", ' ', ' ');
+    let text = format!("{text}{}  0  1G 3\n{data}\n", epoch_time("0.0000000"));
+    let obs = parse(&text).unwrap();
+    let doppler = obs.epochs[0].satellites[0].signals[0].doppler.unwrap();
+    assert_eq!(doppler, 0.123);
+    assert_ne!(f64::from(0.123_f32), doppler);
+}
+
+// Known difference K8, point 4: C reads at most MAXOBS = 96 satellites of an epoch
+// (`src/rtklib.h:253`, `src/rinex.c:765` and `:1113`). C result of this file: 96
+// records. This reader: all 100. The ids are G01 to G32, R01 to R27, E01 to E36 and J01
+// to J05, all valid.
+#[test]
+fn k8_epoch_has_no_limit_of_satellites() {
+    let mut ids: Vec<String> = Vec::new();
+    ids.extend((1..=32).map(|n| format!("G{n:02}")));
+    ids.extend((1..=27).map(|n| format!("R{n:02}")));
+    ids.extend((1..=36).map(|n| format!("E{n:02}")));
+    ids.extend((1..=5).map(|n| format!("J{n:02}")));
+    assert_eq!(ids.len(), 100);
+    let mut text = standard_header();
+    text.push_str(&format!("{}  0{:>3}", epoch_time("0.0000000"), ids.len()));
+    let data = standard_data("1.000", "2.000", "3.000", "4.000");
+    for (index, id) in ids.iter().enumerate() {
+        if index > 0 && index % 12 == 0 {
+            text.push_str("\n                                ");
+        }
+        text.push_str(id);
+    }
+    text.push('\n');
+    for _ in &ids {
+        text.push_str(&data);
+        text.push('\n');
+    }
+    let obs = parse(&text).unwrap();
+    assert_eq!(obs.epochs[0].satellites.len(), 100);
 }

@@ -175,22 +175,32 @@ pub struct RinexObs {
 ///
 /// # Known differences from C
 ///
-/// - K3 (accepted for S2): records that are less than 0.025 s apart (C: `DTTOL`,
-///   `src/rtklib.h:260`) are not merged into one epoch, as C `inputobs`
-///   (`src/postpos.c:255`) does. Each epoch record of the file is one epoch, also
-///   when two records have the same time. Merging would need a time per satellite.
-/// - K7 (accepted for S2): an epoch line or a number field that does not parse gives
-///   [`Error::Record`] (or [`Error::Header`] in the header) with the line number. C
-///   skips the line or reads the field as 0.0 (`str2num`, `src/rtkcmn.c:1576`;
-///   `decode_obsepoch`, `src/rinex.c:756`). A valid file gives the same data. A blank
-///   count of satellites, or a count of 0 or less, skips the line as in C
-///   (`src/rinex.c:752`).
-/// - A type name whose first letter is not `C`, `P`, `L`, `D` or `S` gives no data. C
-///   reads such a type as a pseudorange (`strchr(obscodes,...)` is `NULL`, which
-///   becomes 0, `src/rinex.c:998`).
-/// - C stops at 96 satellites in an epoch (`MAXOBS`, `src/rtklib.h:253`); this reader
-///   has no limit.
-/// - The Doppler is kept as `f64`; C stores it as a `float` (`src/rinex.c:922`).
+/// - K3: records that are less than 0.025 s apart (C: `DTTOL`, `src/rtklib.h:260`)
+///   are not merged into one epoch, as C `inputobs` (`src/postpos.c:255`) does. Each
+///   epoch record of the file is one epoch, also when two records have the same time
+///   (C merges them: `sortobs`, `src/rtkcmn.c:3110`). Merging would need a time per
+///   satellite.
+/// - K7: an epoch line or a number field that does not parse gives [`Error::Record`]
+///   (or [`Error::Header`] in the header) with the line number. C skips the line or
+///   reads the field as 0.0 (`str2num`, `src/rtkcmn.c:1576`; `decode_obsepoch`,
+///   `src/rinex.c:756`). A valid file gives the same data. A blank count of
+///   satellites, or a count of 0 or less, skips the line as in C (`src/rinex.c:752`).
+/// - K8, four points:
+///   1. A type name whose first letter is not `C`, `P`, `L`, `D` or `S` gives no data.
+///      C reads such a type as a pseudorange: `strchr(obscodes,tobs[i][0])` is `NULL`
+///      and the type becomes 0 (`src/rinex.c:1001`, `obscodes` at `src/rinex.c:139`).
+///   2. An epoch record with flag 5 skips the event lines that its count names. C
+///      stores the time and returns at once, so the event lines are read as epoch
+///      lines (`src/rinex.c:1105-1108`).
+///   3. The Doppler is kept as `f64`; C stores a `float` (`src/rinex.c:924`).
+///   4. An epoch has no limit of satellites. C reads at most 96 (`MAXOBS`,
+///      `src/rtklib.h:253`) and drops the rest (`src/rinex.c:765` and `:1113`).
+///
+/// # Limit of slice S2
+///
+/// Only files in GPS time are read: a file with another time system (also a GLONASS
+/// or Galileo file without `TIME OF FIRST OBS`, where C assumes UTC or GAL time)
+/// gives [`Error::Header`]. Slice S3 adds the other time systems.
 ///
 /// ```
 /// use rtklib2_formats::rinex::read_obs;
