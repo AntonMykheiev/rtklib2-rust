@@ -13,7 +13,11 @@
 //! system that it does not know (`src/rcv/ublox.c:1200-1203`) and for a satellite
 //! number that is not valid (`src/rcv/ublox.c:1205-1211`), and `0` for the GLONASS
 //! `svId` 255 (`src/rcv/ublox.c:1206-1208`). This decoder gives `Ok(None)` for
-//! all of them: the message is well formed and has no navigation result.
+//! all of them: the message is well formed and has no navigation result. The same
+//! holds for a subframe id outside 1 to 5, where C returns -1
+//! (`src/rcv/ublox.c:909-912`). An error is given only for a malformed message: a
+//! wrong payload size, or fewer than 10 words for a GPS satellite (C: -1 too,
+//! `src/rcv/ublox.c:897-900`).
 //!
 //! [`Ephemeris`]: rtklib2_core::ephemeris::Ephemeris
 //! [`Klobuchar`]: rtklib2_core::atmos::Klobuchar
@@ -28,7 +32,7 @@ use super::ids;
 use crate::Error;
 use crate::navmsg::gps_lnav::{GpsLnav, WORDS_PER_SUBFRAME};
 
-pub use crate::navmsg::NavEvent;
+use crate::navmsg::NavEvent;
 
 /// Class of UBX-RXM (3.17).
 const CLASS_RXM: u8 = 0x02;
@@ -92,7 +96,8 @@ impl Message for Sfrbx {
     const ID: u8 = ID_SFRBX;
 
     /// Reads the payload. Gives [`Error::Ubx`] when the payload is shorter than the 8
-    /// bytes before the words or its size is not `8 + numWords * 4` (3.17.9.1).
+    /// bytes before the words or its size is not `8 + numWords * 4` (3.17.9.1). C has
+    /// no such check; it uses the length of the frame (`src/rcv/ublox.c:897`).
     fn from_payload(payload: &[u8]) -> Result<Sfrbx, Error> {
         let fields = Fields::new(CLASS_RXM, ID_SFRBX, payload);
         fields.expect_min_len(HEADER_LEN)?;

@@ -210,6 +210,77 @@ mod tests {
         assert_eq!(get_bits(&BUFF, 63, 8), Some(120));
     }
 
+    /// A second buffer of 12 bytes (96 bits), for the widths 24 and 32 at offset 63 and
+    /// for negative values at offsets 31 and 63. Bit 31 (the last bit of byte 3) and
+    /// bit 63 (the last bit of byte 7) are 1:
+    ///
+    /// ```text
+    /// byte 0..2: 0000 0000   byte 3: 0000 0001   byte 4: 0101 0100   byte 5: 1100 1100
+    /// byte 6: 0011 1100      byte 7: 0110 0001   byte 8: 1111 0110   byte 9: 1100 0011
+    /// byte 10: 0011 0011     byte 11: 1010 1010
+    /// ```
+    const BUFF12: [u8; 12] = [
+        0b0000_0000,
+        0b0000_0000,
+        0b0000_0000,
+        0b0000_0001,
+        0b0101_0100,
+        0b1100_1100,
+        0b0011_1100,
+        0b0110_0001,
+        0b1111_0110,
+        0b1100_0011,
+        0b0011_0011,
+        0b1010_1010,
+    ];
+
+    /// Unsigned widths 24 and 32 at offset 63. Bit 63 is 1, then byte 8, byte 9, byte 10
+    /// and the first 7 bits of byte 11.
+    #[test]
+    fn wide_unsigned_fields_at_offset_63() {
+        // 1 + 1111 0110 + 1100 0011 + 0011 001 (7 bits of byte 10)
+        assert_eq!(
+            get_bitu(&BUFF12, 63, 24),
+            Some(bin("1 11110110 11000011 0011001"))
+        );
+        // 1 + 1111 0110 + 1100 0011 + 0011 0011 + 101 0101 (7 bits of byte 11)
+        assert_eq!(
+            get_bitu(&BUFF12, 63, 32),
+            Some(bin("1 11110110 11000011 00110011 1010101"))
+        );
+        // offset 64 is byte 8: F6 C3 33 AA; offset 65 plus 32 bits is above 96 bits
+        assert_eq!(get_bitu(&BUFF12, 64, 32), Some(0xf6c3_33aa));
+        assert_eq!(get_bitu(&BUFF12, 65, 32), None);
+    }
+
+    /// Negative signed values at offsets 31 and 63: the sign bit is 1 and the value is
+    /// the unsigned value minus 2^width. The unsigned patterns are written by hand.
+    #[test]
+    fn negative_values_at_offsets_31_and_63() {
+        // offset 31: 1 + 0101010 (7 bits of byte 4) = 1010 1010 = 170; 170 - 256 = -86
+        assert_eq!(get_bits(&BUFF12, 31, 8), Some(-86));
+        // 1 + 0101 0100 + 1100 1100 + 0011 110 (7 bits of byte 6), minus 2^24
+        assert_eq!(
+            get_bits(&BUFF12, 31, 24),
+            Some(bin("1 01010100 11001100 0011110") as i32 - (1 << 24))
+        );
+        // 1 + 0101 0100 + 1100 1100 + 0011 1100 + 011 0000 (7 bits of byte 7)
+        assert_eq!(
+            get_bits(&BUFF12, 31, 32),
+            Some(bin("1 01010100 11001100 00111100 0110000") as i32)
+        );
+        // offset 63: 1 + 111 1011 (7 bits of byte 8) = 1111 1011 = 251; 251 - 256 = -5
+        assert_eq!(get_bits(&BUFF12, 63, 8), Some(-5));
+        assert_eq!(
+            get_bits(&BUFF12, 63, 24),
+            Some(bin("1 11110110 11000011 0011001") as i32 - (1 << 24))
+        );
+        assert_eq!(
+            get_bits(&BUFF12, 63, 32),
+            Some(bin("1 11110110 11000011 00110011 1010101") as i32)
+        );
+    }
+
     #[test]
     fn zero_width_and_bad_ranges() {
         assert_eq!(get_bitu(&BUFF, 0, 0), Some(0));

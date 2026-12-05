@@ -41,7 +41,16 @@
 //!   values are below the power of two by 1 ulp (`P2_33`), 2 ulp (`P2_43`) and 1 ulp
 //!   (`P2_55`; measured with a script on the bit patterns). So `e`, `f1`, `f2`,
 //!   `deln`, `omgd` and `idot` can differ from C by up to 2 ulp (relative 4.4e-16).
-//!   RINEX output has 13 significant digits and does not show it.
+//!   The RINEX navigation text of the C tools has 12 significant digits
+//!   (`outnavf`, `outnavf_n(fp,value,12)`, `src/rinex.c:2596-2606`). The difference
+//!   shows there only as 1 unit of the last digit, and only for rare values (about a
+//!   few in 100000). Example: `idot` raw 1558 gives `.556451749877-09` with the C
+//!   literal and `.556451749878-09` with the exact power of two (the exact
+//!   product is 5.564517498774999e-10, the C one 5.564517498774998e-10; C prints
+//!   the value divided by `10^(e-12)`, 556451749877.5 against 556451749877.4999).
+//! - A subframe id outside 1 to 5 gives `None` here. C returns -1, an error
+//!   (`src/rcv/ublox.c:909-912`). The same holds for a word count below 10, which
+//!   is an error in both (see `SfrbxDecoder`).
 //! - The UTC parameters of the ionosphere page are not read: no type of the library
 //!   holds them.
 //! - Only GPS is decoded. C also decodes QZSS with this path.
@@ -83,6 +92,17 @@ const WORD_PARITY_BITS: u32 = 6;
 
 /// Number of bits of a subframe without parity.
 const SUBFRAME_BITS: usize = WORDS_PER_SUBFRAME * WORD_DATA_BITS;
+
+/// Subframe id that starts the ephemeris decoder (C: `id==3`, `src/rcv/ublox.c:915`).
+const SUBFRAME_ID_EPH_TRIGGER: u32 = 3;
+
+/// Subframe id of the first page with ionosphere data (C: `id==4`,
+/// `src/rcv/ublox.c:918`; `decode_frame_ion` loop `frm=4`, `src/rcvraw.c:1221`).
+const SUBFRAME_ID_ION_A: u32 = 4;
+
+/// Subframe id of the second page with ionosphere data (C: `id==5`,
+/// `src/rcv/ublox.c:918`; `src/rcvraw.c:1221`).
+const SUBFRAME_ID_ION_B: u32 = 5;
 
 /// Number of bytes of a subframe without parity (30, C: `buff[30]`,
 /// `src/rcv/ublox.c:894`).
@@ -412,14 +432,15 @@ fn decode_ephemeris(subframes: &Subframes, satellite: Satellite, time: Time) -> 
 /// 1 (`src/rcvraw.c:1222`). The values are `alpha` (`ion[0..4]`) and `beta`
 /// (`ion[4..8]`). Gives `None` when no slot holds such a page.
 fn decode_klobuchar(subframes: &Subframes) -> Option<Klobuchar> {
-    for frame in 4..=SUBFRAME_COUNT {
-        let start = (frame - 1) * SUBFRAME_BYTES;
+    for frame in [SUBFRAME_ID_ION_A, SUBFRAME_ID_ION_B] {
+        let start = (usize::try_from(frame).ok()? - 1) * SUBFRAME_BYTES;
         let buff = &subframes[start..start + SUBFRAME_BYTES];
-        if frame == 5 && get_bitu(buff, PAGE_DATA_ID_AT, PAGE_DATA_ID_BITS)? == PAGE_DATA_ID_SKIPPED
+        if frame == SUBFRAME_ID_ION_B
+            && get_bitu(buff, PAGE_DATA_ID_AT, PAGE_DATA_ID_BITS)? == PAGE_DATA_ID_SKIPPED
         {
             continue;
         }
-        if get_bitu(buff, SUBFRAME_ID_AT, SUBFRAME_ID_BITS)? != u32::try_from(frame).ok()?
+        if get_bitu(buff, SUBFRAME_ID_AT, SUBFRAME_ID_BITS)? != frame
             || get_bitu(buff, PAGE_SV_ID_AT, PAGE_SV_ID_BITS)? != ION_PAGE_SV_ID
         {
             continue;
@@ -459,8 +480,8 @@ impl GpsLnav {
     ///
     /// - A first word whose top byte is `0x8B` is the preamble of a CNAV message:
     ///   nothing is made (`src/rcv/ublox.c:901-904`).
-    /// - A subframe id outside 1 to 5 gives `None` and the buffer stays as it is
-    ///   (`src/rcv/ublox.c:909-912`).
+    /// - A subframe id outside 1 to 5 gives `None` and the buffer stays as it is. C
+    ///   returns -1, an error, there (`src/rcv/ublox.c:909-912`).
     /// - Subframe 3 starts the ephemeris decoder: the result is a
     ///   [`NavEvent::Ephemeris`] when subframes 1, 2 and 3 are consistent and the
     ///   record differs from the last one of the satellite in the IODE, the IODC,
@@ -503,7 +524,7 @@ impl GpsLnav {
             .or_insert([0_u8; BUFFER_BYTES]);
         buffer[slot..slot + SUBFRAME_BYTES].copy_from_slice(&subframe);
 
-        if id == 3 {
+        if id == SUBFRAME_ID_EPH_TRIGGER {
             let eph = decode_ephemeris(buffer, satellite, time)?;
             if let Some(last) = self.last.get(&satellite.prn())
                 && eph.iode == last.iode
@@ -516,7 +537,7 @@ impl GpsLnav {
             self.last.insert(satellite.prn(), eph.clone());
             return Some(NavEvent::Ephemeris(eph));
         }
-        if id == 4 || id == 5 {
+        if id == SUBFRAME_ID_ION_A || id == SUBFRAME_ID_ION_B {
             let klobuchar = decode_klobuchar(buffer);
             buffer[slot..slot + SUBFRAME_BYTES].fill(0);
             return klobuchar.map(NavEvent::Klobuchar);
@@ -764,10 +785,63 @@ pub(crate) mod tests {
         2.0_f64.powi(n)
     }
 
-    /// Equal within 4 units of the last place (the order of the products may differ).
-    fn close(got: f64, want: f64) {
-        let bound = 4.0 * f64::EPSILON * want.abs();
-        assert!((got - want).abs() <= bound, "got {got}, want {want}");
+    /// The integer `raw` times the exact power of two `2^n` (the integer and the power
+    /// are exact in `f64`, so the product is exact).
+    fn scaled(raw: i64, n: i32) -> f64 {
+        raw as f64 * two(n)
+    }
+
+    /// A semi-circle field: the scaled integer times pi (one rounding, as in C
+    /// `getbits(...)*P2_n*SC2RAD`, `src/rcvraw.c:1044-1067`).
+    fn semicircles(raw: i64, n: i32) -> f64 {
+        scaled(raw, n) * PI_GPS
+    }
+
+    /// Checks every field of `eph` against the integers of `p` with `assert_eq!`: the
+    /// expected values are written here from the C lines `src/rcvraw.c:1023-1071`
+    /// (bit widths, `2^-n` scales, `*6.0`, `*16.0`, `fit`, `TGD`). `week` is the week
+    /// of `ttr`, `toe` and `toc` (the cases of this module do not move it).
+    fn assert_fields(eph: &Ephemeris, p: &Params, week: i32) {
+        assert_eq!(eph.iode, p.iode2 as i32);
+        assert_eq!(eph.iodc, p.iodc as i32);
+        assert_eq!(eph.sva, p.ura as u8);
+        assert_eq!(eph.svh, p.health as u32);
+        assert_eq!(eph.code, p.code as i32);
+        assert_eq!(eph.flag, p.l2p_flag as i32);
+        assert_eq!(eph.week, week);
+        assert_eq!(eph.fit, if p.fit_flag == 1 { 6.0 } else { 4.0 });
+        let toes = p.toe_raw as f64 * 16.0;
+        assert_eq!(eph.toes, toes);
+        assert_eq!(
+            eph.ttr,
+            Time::from_gps_week(week, p.tow1_count as f64 * 6.0).unwrap()
+        );
+        assert_eq!(eph.toe, Time::from_gps_week(week, toes).unwrap());
+        assert_eq!(
+            eph.toc,
+            Time::from_gps_week(week, p.toc_raw as f64 * 16.0).unwrap()
+        );
+
+        assert_eq!(eph.tgd, scaled(p.tgd_raw, -31));
+        assert_eq!(eph.f2, scaled(p.af2_raw, -55));
+        assert_eq!(eph.f1, scaled(p.af1_raw, -43));
+        assert_eq!(eph.f0, scaled(p.af0_raw, -31));
+        assert_eq!(eph.crs, scaled(p.crs_raw, -5));
+        assert_eq!(eph.deln, semicircles(p.deln_raw, -43));
+        assert_eq!(eph.m0, semicircles(p.m0_raw, -31));
+        assert_eq!(eph.cuc, scaled(p.cuc_raw, -29));
+        assert_eq!(eph.e, scaled(p.e_raw, -33));
+        assert_eq!(eph.cus, scaled(p.cus_raw, -29));
+        let sqrt_a = scaled(p.sqrt_a_raw, -19);
+        assert_eq!(eph.a, sqrt_a * sqrt_a);
+        assert_eq!(eph.cic, scaled(p.cic_raw, -29));
+        assert_eq!(eph.omg0, semicircles(p.omg0_raw, -31));
+        assert_eq!(eph.cis, scaled(p.cis_raw, -29));
+        assert_eq!(eph.i0, semicircles(p.i0_raw, -31));
+        assert_eq!(eph.crc, scaled(p.crc_raw, -5));
+        assert_eq!(eph.omg, semicircles(p.omg_raw, -31));
+        assert_eq!(eph.omgd, semicircles(p.omgd_raw, -43));
+        assert_eq!(eph.idot, semicircles(p.idot_raw, -43));
     }
 
     fn push_all(decoder: &mut GpsLnav, prn: u8, p: &Params) -> Option<NavEvent> {
@@ -784,48 +858,70 @@ pub(crate) mod tests {
     }
 
     /// Outcome rule 1: every field equals the chosen integer times the exact power of
-    /// two of the C comments (`src/rcvraw.c:1023-1067`, `src/rtklib.h:534-557`).
+    /// two of the C comments (`src/rcvraw.c:1023-1067`, `src/rtklib.h:534-557`),
+    /// compared with `assert_eq!`. Exact equality holds: both sides make the exact
+    /// product of the integer and the power of two, and then one product with pi.
+    /// Week: the week bits 399 at the time of week 2447 give 2447 (see
+    /// `week_number_is_resolved_with_the_given_time`); `toes` 480000 s is within half a
+    /// week of `tow1` 600000 s, so the week stays.
     #[test]
     fn ephemeris_fields_are_integers_times_scale() {
         let p = params();
-        let mut decoder = GpsLnav::new();
-        let eph = ephemeris(push_all(&mut decoder, 5, &p));
-
+        let eph = ephemeris(push_all(&mut GpsLnav::new(), 5, &p));
         assert_eq!(eph.satellite, gps(5));
-        assert_eq!(eph.iode, 0xA5);
-        assert_eq!(eph.iodc, 0x2A5);
-        assert_eq!(eph.sva, 3);
-        assert_eq!(eph.svh, 5);
-        assert_eq!(eph.code, 1);
-        assert_eq!(eph.flag, 1);
-        assert_eq!(eph.week, 2447);
-        assert_eq!(eph.fit, 6.0);
-        // tow 100000 * 6 s, toe and toc 30000 * 16 s
-        assert_eq!(eph.toes, 480_000.0);
-        assert_eq!(eph.ttr, Time::from_gps_week(2447, 600_000.0).unwrap());
-        assert_eq!(eph.toe, Time::from_gps_week(2447, 480_000.0).unwrap());
-        assert_eq!(eph.toc, Time::from_gps_week(2447, 480_000.0).unwrap());
+        assert_fields(&eph, &p, 2447);
+    }
 
-        close(eph.tgd, -77.0 * two(-31));
-        close(eph.f2, -3.0 * two(-55));
-        close(eph.f1, -1234.0 * two(-43));
-        close(eph.f0, -50_000.0 * two(-31));
-        close(eph.crs, -1000.0 * two(-5));
-        close(eph.deln, 1234.0 * two(-43) * PI_GPS);
-        close(eph.m0, -123_456_789.0 * two(-31) * PI_GPS);
-        close(eph.cuc, -321.0 * two(-29));
-        close(eph.e, 123_456_789.0 * two(-33));
-        close(eph.cus, 4567.0 * two(-29));
-        let sqrt_a = 2_702_000_000.0 * two(-19);
-        close(eph.a, sqrt_a * sqrt_a);
-        close(eph.cic, 77.0 * two(-29));
-        close(eph.omg0, -1_000_000_000.0 * two(-31) * PI_GPS);
-        close(eph.cis, -88.0 * two(-29));
-        close(eph.i0, 1_600_000_000.0 * two(-31) * PI_GPS);
-        close(eph.crc, 3000.0 * two(-5));
-        close(eph.omg, 1_234_567_890.0 * two(-31) * PI_GPS);
-        close(eph.omgd, -234_567.0 * two(-43) * PI_GPS);
-        close(eph.idot, -2000.0 * two(-43) * PI_GPS);
+    /// A second set of integers for the sign and the top bit of every field (a swap
+    /// of `get_bits` and `get_bitu` on any field changes a value). All signed fields
+    /// are negative, each with a value of its own; the unsigned fields have their top
+    /// bit set: `tow1` count 100000 > 2^16; week bits 600 >= 2^9; code 3; URA index 15
+    /// (stays 15, comment 19095 of RR-28); health 33 = 0b10_0001; IODC 0x3F1 with the
+    /// IODE 0xF1; `e` 3_000_000_000 > 2^31; `sqrt_a` 3_500_000_000 > 2^31; `toe` and
+    /// `toc` 36000 > 2^15.
+    ///
+    /// Week by hand: the time is in week 2447; bits 600 give 600 + (2447 - 600 + 1) /
+    /// 1024 * 1024 = 600 + 1024 = 1624. `tow1` is 100000 * 6 = 600000 s; `toes` and
+    /// `toc` are 36000 * 16 = 576000 s. The limits are 600000 - 302400 = 297600 and
+    /// 600000 + 302400 = 902400; 576000 is between them, so the week stays 1624.
+    #[test]
+    fn negative_signed_and_top_bit_unsigned_fields() {
+        let p = Params {
+            tow1_count: 100_000,
+            week_bits: 600,
+            code: 3,
+            ura: 15,
+            health: 0b10_0001,
+            iodc: 0x3F1,
+            l2p_flag: 0,
+            tgd_raw: -100,
+            toc_raw: 36_000,
+            af2_raw: -7,
+            af1_raw: -20_000,
+            af0_raw: -2_000_000,
+            iode2: 0xF1,
+            crs_raw: -30_000,
+            deln_raw: -12_345,
+            m0_raw: -2_000_000_000,
+            cuc_raw: -2222,
+            e_raw: 3_000_000_000,
+            cus_raw: -3333,
+            sqrt_a_raw: 3_500_000_000,
+            toe_raw: 36_000,
+            fit_flag: 0,
+            cic_raw: -4444,
+            omg0_raw: -1_500_000_000,
+            cis_raw: -5555,
+            i0_raw: -1_700_000_000,
+            crc_raw: -6666,
+            omg_raw: -1_300_000_000,
+            omgd_raw: -7_000_000,
+            iode3: 0xF1,
+            idot_raw: -8000,
+        };
+        let eph = ephemeris(push_all(&mut GpsLnav::new(), 5, &p));
+        assert_fields(&eph, &p, 1624);
+        assert_eq!((eph.sva, eph.svh, eph.code, eph.fit), (15, 33, 3, 4.0));
     }
 
     /// Source: `src/rcvraw.c:1071`: `TGD` -128 is "not available" and gives 0. The
@@ -846,7 +942,7 @@ pub(crate) mod tests {
             ..params()
         };
         let eph = ephemeris(push_all(&mut GpsLnav::new(), 5, &p));
-        close(eph.tgd, -127.0 * two(-31));
+        assert_eq!(eph.tgd, -127.0 * two(-31));
     }
 
     /// Outcome rule 1: the ionosphere page gives the eight Klobuchar values. Scales:
@@ -919,8 +1015,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// Source: `decode_eph`, `src/rcv/ublox.c:861-866`: no second record for the same
-    /// IODE, IODC, `toe` and `toc`; a change in any one of them gives a record.
+    /// Source: `decode_eph`, `src/rcv/ublox.c:861-868`: no second record for the same
+    /// IODE, IODC, `toe` and `toc` (line 861 is the test of the receiver option
+    /// `-EPHALL`, 862-865 the four comparisons, 868 the store); a change in any one of
+    /// them gives a record.
     #[test]
     fn same_data_gives_no_second_event() {
         let p = params();
@@ -933,6 +1031,8 @@ pub(crate) mod tests {
         assert!(push_all(&mut decoder, 6, &p).is_some());
     }
 
+    /// Source: `decode_eph`, `src/rcv/ublox.c:861-868`: the IODE differs, so the record
+    /// is stored and returned (the comparison at 862 is false).
     #[test]
     fn a_new_iode_gives_one_event() {
         let p = params();
@@ -1163,6 +1263,38 @@ pub(crate) mod tests {
         assert_eq!(eph.week, 2446);
         assert_eq!(eph.ttr, Time::from_gps_week(2447, 6000.0).unwrap());
         assert_eq!(eph.toe, Time::from_gps_week(2446, 500_000.0).unwrap());
+    }
+
+    /// Source: `src/rcvraw.c:1086-1087`: the tests are strict, `toes<tow1-302400.0`
+    /// and `toes>tow1+302400.0`. By hand:
+    ///
+    /// - `tow1` count 100000 is 600000 s; the lower limit is 600000 - 302400 = 297600.
+    ///   `toe` raw 18600 is 18600 * 16 = 297600 s: not below, the week stays 2447.
+    ///   Raw 18599 is 297584 s: below, the week goes to 2448.
+    /// - `tow1` count 1000 is 6000 s; the upper limit is 6000 + 302400 = 308400.
+    ///   `toe` raw 19275 is 19275 * 16 = 308400 s: not above, the week stays 2447.
+    ///   Raw 19276 is 308416 s: above, the week goes to 2446.
+    #[test]
+    fn half_week_edges_are_strict() {
+        for (tow1_count, toe_raw, week) in [
+            (100_000, 18_600, 2447),
+            (100_000, 18_599, 2448),
+            (1000, 19_275, 2447),
+            (1000, 19_276, 2446),
+        ] {
+            let p = Params {
+                tow1_count,
+                toe_raw,
+                toc_raw: toe_raw,
+                ..params()
+            };
+            let eph = ephemeris(push_all(&mut GpsLnav::new(), 5, &p));
+            assert_eq!(eph.week, week, "tow1 {tow1_count} toe {toe_raw}");
+            assert_eq!(
+                eph.toe,
+                Time::from_gps_week(week, toe_raw as f64 * 16.0).unwrap()
+            );
+        }
     }
 
     /// The decoder takes only GPS satellites.
