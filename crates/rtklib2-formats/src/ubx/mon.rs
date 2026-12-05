@@ -100,6 +100,25 @@ fn text(field: &[u8]) -> String {
 }
 
 /// UBX-MON-VER (0x0a 0x04, 3.14.15): receiver and software version.
+///
+/// ```
+/// use rtklib2_formats::ubx::{Frame, mon::MonVer};
+///
+/// # fn main() -> Result<(), rtklib2_formats::Error> {
+/// // A small reply: 30 bytes of software version, 10 bytes of hardware version and
+/// // one extension of 30 bytes. Every text field ends with zero bytes.
+/// let mut payload = vec![0u8; 70];
+/// payload[..4].copy_from_slice(b"SW 1");
+/// payload[30..38].copy_from_slice(b"00190000");
+/// payload[40..54].copy_from_slice(b"PROTVER=27.31\0");
+///
+/// let frame = Frame::new(0x0a, 0x04, payload)?;
+/// if let Some(ver) = frame.decode::<MonVer>() {
+///     assert_eq!(ver?.extension("PROTVER"), Some("27.31"));
+/// }
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MonVer {
     /// Software version (`swVersion`).
@@ -129,10 +148,8 @@ impl Message for MonVer {
     fn from_payload(payload: &[u8]) -> Result<MonVer, Error> {
         let fields = Fields::new(CLASS_MON, ID_VER, payload);
         fields.expect_min_len(VER_FIXED_LEN)?;
-        let rest = fields.len() - VER_FIXED_LEN;
-        if rest / EXTENSION_LEN * EXTENSION_LEN != rest {
-            return Err(fields.error("wrong payload size"));
-        }
+        let count = (fields.len() - VER_FIXED_LEN) / EXTENSION_LEN;
+        fields.expect_len(VER_FIXED_LEN + count * EXTENSION_LEN)?;
         let software = text(fields.bytes(SW_VERSION_AT, SW_VERSION_LEN)?);
         let hardware = text(fields.bytes(HW_VERSION_AT, HW_VERSION_LEN)?);
         let extensions = payload[VER_FIXED_LEN..]
@@ -312,11 +329,13 @@ mod tests {
     }
 
     // Source of the layout: 3.14.15.1 (swVersion CH[30], hwVersion CH[10], N times
-    // extension CH[30]). Strings from the document, section 1.2: `ROM BASE
-    // 0x118B2060`, `FWVER=HPG 1.12`, hardware `00190000`, `GPS;GLO;GAL;BDS`,
-    // `SBAS;QZSS`. Facts of the epic RR-13 (receiver of the operator, 2026-12-05):
-    // `FWVER=HPG 1.32`, `PROTVER=27.31`, `MOD=ZED-F9P`. The software string
-    // `EXT CORE 1.00 (61b2dd)` is the document example of the base firmware line.
+    // extension CH[30]). Strings of the document, section 1.2 (page 16, rows with a
+    // check mark in column M): `00190000`, `EXT CORE 1.00 (61b2dd)`, `ROM BASE
+    // 0x118B2060`, `FWVER=HPG 1.12`, `PROTVER=34.00`, `MOD=ZED-F9P`,
+    // `GPS;GLO;GAL;BDS`, `SBAS;QZSS`. Section 1.2, page 17, pairs `HPG 1.32` with
+    // `EXT CORE 1.00 (0fa0ae)` and protocol 27.31. Facts of the epic RR-13 (the
+    // reply of the receiver of the operator, 220 bytes, polled on 2026-12-05):
+    // `FWVER=HPG 1.32`, `PROTVER=27.31`, `MOD=ZED-F9P`, hardware `00190000`.
 
     fn ver_payload(software: &str, extensions: &[&str]) -> Vec<u8> {
         let mut p = field(software, 30);
@@ -352,11 +371,25 @@ mod tests {
 
     #[test]
     fn mon_ver_receiver_of_the_operator() {
+        // Page 17 of the document: `EXT CORE 1.00 (0fa0ae)` and `PROTVER` 27.31 go
+        // with `HPG 1.32`. The other strings are the ones of the document list
+        // above and the facts of the epic RR-13.
         let payload = ver_payload(
-            "EXT CORE 1.00 (61b2dd)",
-            &["FWVER=HPG 1.32", "PROTVER=27.31", "MOD=ZED-F9P"],
+            "EXT CORE 1.00 (0fa0ae)",
+            &[
+                "ROM BASE 0x118B2060",
+                "FWVER=HPG 1.32",
+                "PROTVER=27.31",
+                "MOD=ZED-F9P",
+                "GPS;GLO;GAL;BDS",
+                "SBAS;QZSS",
+            ],
         );
+        assert_eq!(payload.len(), 220);
         let ver = MonVer::from_payload(&payload).unwrap();
+        assert_eq!(ver.software, "EXT CORE 1.00 (0fa0ae)");
+        assert_eq!(ver.hardware, "00190000");
+        assert_eq!(ver.extension("MOD"), Some("ZED-F9P"));
         assert_eq!(ver.extension("PROTVER"), Some("27.31"));
         assert_eq!(ver.extension("FWVER"), Some("HPG 1.32"));
         // A key that is only the start of another key does not match.
