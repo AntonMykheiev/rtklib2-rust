@@ -233,7 +233,7 @@ fn expect_header_error(text: &str, expected_line: usize) {
     }
 }
 
-// Rule source: decision 4 of the task RR-8 and `readrnxh`, `src/rinex.c:657-710`.
+// Rule source: decision 4 of the task RR-8 and `readrnxh`, `src/rinex.c:672-712`.
 #[test]
 fn version_3_gives_unsupported_version() {
     let text = [
@@ -256,6 +256,10 @@ fn version_3_gives_unsupported_version() {
     assert!(matches!(parse(&old), Err(Error::UnsupportedVersion { .. })));
 }
 
+// Source: the record rule of RR-8 (outcome rule 5: type `N` gives `WrongFileType`);
+// the file type letter is column 20 of `RINEX VERSION / TYPE` (RINEX 2.11 document,
+// header; C `readrnxh`, `src/rinex.c:693`). The blank type is the C default
+// (`*type=' '`, `src/rinex.c:665`).
 #[test]
 fn other_file_type_gives_wrong_file_type() {
     for (letter, text) in [
@@ -270,6 +274,11 @@ fn other_file_type_gives_wrong_file_type() {
     }
 }
 
+// Source: the record rule of RR-8 (outcome rule 5: no `END OF HEADER` gives `Header`;
+// a missing `# / TYPES OF OBSERV` or `RINEX VERSION / TYPE` gives `Header`). The line
+// numbers are the lines of the texts built here. The count of types is read as in C
+// `decode_obsh` (`src/rinex.c:453`); a count that is not a number or is below 1 is
+// the K7 rule.
 #[test]
 fn header_that_is_not_complete_gives_header_errors() {
     let version = header(
@@ -420,9 +429,11 @@ fn blank_and_non_positive_counts_skip_the_line() {
     assert_eq!(obs.epochs[0].time.format(3), "2005/04/02 00:00:30.000");
 }
 
-// Known difference K3 (also for records with the same time): C `inputobs` (`src/postpos.c:255`) puts records that are within
-// DTTOL = 0.025 s (`src/rtklib.h:260`) into one epoch. This reader gives one epoch per
-// epoch record. C result of this file: one epoch with G3 and G7.
+// Known difference K3. C chain: `readrnxobs` stores the two records (one satellite
+// each); `sortobs` (`src/rtkcmn.c:3110`) sorts them by time with the tolerance DTTOL
+// = 0.025 s (`src/rtklib.h:260`); `inputobs` (`src/postpos.c:255`) puts the records
+// within DTTOL of the first into one epoch. C result of this file: one epoch with G3
+// and G7. This reader gives one epoch per epoch record: two epochs.
 #[test]
 fn k3_records_closer_than_dttol_are_not_merged() {
     let text = format!(
@@ -653,6 +664,9 @@ fn type_names_are_converted_by_version_and_system() {
     assert_eq!(sats[1].signals[1].code, Code::L1C);
 }
 
+// Source: the record rule of RR-8, decision 4 ("when two types of one kind map to the
+// same code, the first non-empty value wins"). C keeps the last value
+// (`src/rinex.c:912-926`); this test is to be replaced by the rule of finding RR-8-F6.
 #[test]
 fn first_non_empty_value_of_a_kind_wins() {
     // The type C1 twice (a repeated name): the first non-empty value wins.
@@ -680,7 +694,7 @@ fn first_non_empty_value_of_a_kind_wins() {
 
 #[test]
 fn epoch_flags() {
-    // Source: `readrnxobsb`, `src/rinex.c:1096-1130`, and decision 4 of RR-8. Flag 6
+    // Source: `readrnxobsb`, `src/rinex.c:1101-1126`, and decision 4 of RR-8. Flag 6
     // keeps its records; flag 4 applies its header lines (here: one type C1); flag 5
     // and flag 7 give no epoch; a flag 3 line holds new header lines too.
     let data = standard_data("1.000", "2.000", "3.000", "4.000");
@@ -724,7 +738,7 @@ fn epoch_flags() {
 
 #[test]
 fn a_file_that_ends_inside_an_epoch_gives_the_epochs_before_it() {
-    // C drops the incomplete last epoch (`readrnxobsb` returns -1, `src/rinex.c:1135`).
+    // C drops the incomplete last epoch (`readrnxobsb` returns -1, `src/rinex.c:1127`).
     let data = standard_data("1.000", "2.000", "3.000", "4.000");
     let text = format!(
         "{}{}  0  1G 3\n{data}\n{}  0  2G 3G 7\n{data}\n",
@@ -736,6 +750,9 @@ fn a_file_that_ends_inside_an_epoch_gives_the_epochs_before_it() {
     assert_eq!(obs.epochs.len(), 1);
 }
 
+// Source: the record rule of RR-8 (no panic on input data) and the C count fields
+// (`src/rinex.c:752`, 3 columns). A count that is huge, negative or has a fraction
+// must end in an error, a skip or the end of the file, never in a panic or a long loop.
 #[test]
 fn counts_that_are_huge_do_not_hang_or_panic() {
     let data = standard_data("1.000", "2.000", "3.000", "4.000");
@@ -755,6 +772,8 @@ fn counts_that_are_huge_do_not_hang_or_panic() {
     }
 }
 
+// Source: the record rule of RR-8, decision 3 (bytes that are not UTF-8 are allowed in
+// `COMMENT` lines) and the rule "no panic on input data".
 #[test]
 fn bytes_that_are_not_utf8() {
     let data = standard_data("1.000", "2.000", "3.000", "4.000");
@@ -801,6 +820,8 @@ fn bytes_that_are_not_utf8() {
     ));
 }
 
+// Source: the record rule of RR-8, decision 3 and outcome rule 5 (CR LF gives the same
+// result as LF); the stored file `testdata/rinex/07590920.05o` has LF line ends.
 #[test]
 fn crlf_gives_the_same_result_as_lf() {
     let lf = stored_file();
@@ -899,6 +920,9 @@ fn every_byte_value_in_every_column_of_a_data_line_never_panics() {
     }
 }
 
+// Source: the record rule of RR-8, decisions 2 and 4: `read_obs_file` gives the result
+// of `read_obs` on the file, and a file that cannot be opened gives `Error::Io` with
+// the I/O error as `source`.
 #[test]
 fn read_obs_file_reads_a_path_and_reports_io_errors() {
     let from_path = read_obs_file(testdata("rinex/07590920.05o")).unwrap();
@@ -913,6 +937,8 @@ fn read_obs_file_reads_a_path_and_reports_io_errors() {
     }
 }
 
+// Source: the record rule of RR-8, decision 2 (`Display` of the error enum); the texts
+// are the ones written in `src/error.rs`.
 #[test]
 fn errors_have_readable_text() {
     let texts = [
@@ -935,11 +961,14 @@ fn errors_have_readable_text() {
     assert_eq!(texts[3], "wrong RINEX file type 'N'");
 }
 
-// Known difference K8, point 1: C reads the type "X1" as a pseudorange, because
-// `strchr(obscodes,'X')` is NULL and the type becomes 0 (`src/rinex.c:1001`). X1 and C1
-// are both the code 1C with the same priority, so C keeps the first non-zero one
-// (`src/rinex.c:857-875`): C result of this file, pseudorange 7.0 (the field of X1). This
-// reader: X1 gives no data, the pseudorange is 8.0 (the field of C1).
+// Known difference K8, unknown type letter. C chain: `set_index` reads the type "X1"
+// as a pseudorange, because `strchr(obscodes,'X')` is NULL and the type becomes 0
+// (`src/rinex.c:1001`); X1 and C1 are both the code 1C. `decode_obsdata` (version 2.10,
+// so the rule of `src/rinex.c:857-875`) keeps both values: the reference build has
+// NEXOBS=3, so the second goes to the extra slot (`src/rinex.c:873`). `sortobs` and
+// `inputobs` pass both. C result of this file: pseudoranges 7.0 (first slot, the field
+// of X1) and 8.0 (extra slot). This reader: X1 gives no data and the only pseudorange
+// is 8.0 (the field of C1).
 #[test]
 fn k8_unknown_type_letter_gives_no_data() {
     let text = [
@@ -959,52 +988,12 @@ fn k8_unknown_type_letter_gives_no_data() {
     assert_eq!(signals[0].pseudorange, Some(8.0));
 }
 
-// Known difference K8, point 2: after an epoch record with flag 5 and count 2, C
-// returns at once (`src/rinex.c:1105-1108`) and reads the two event lines as epoch
-// lines. Here the first event line looks like an epoch (time 5 s, one satellite G 9),
-// so C result of this file: two epochs, a ghost epoch at 5 s whose data line is the
-// second event line, and the epoch at 30 s. This reader skips both lines: one epoch.
-#[test]
-fn k8_flag_5_skips_the_event_lines() {
-    let data = standard_data("1.000", "2.000", "3.000", "4.000");
-    let text = format!(
-        "{}{}  5  2\n{}  0  1G 9\nevent line two\n{}  0  1G 3\n{data}\n",
-        standard_header(),
-        epoch_time("0.0000000"),
-        epoch_time("5.0000000"),
-        epoch_time("30.0000000"),
-    );
-    let obs = parse(&text).unwrap();
-    assert_eq!(obs.epochs.len(), 1);
-    assert_eq!(obs.epochs[0].time.format(0), "2005/04/02 00:00:30");
-}
-
-// Known difference K8, point 3: C stores the Doppler as `float` (`src/rinex.c:924`).
-// The value 0.123 is not exact as f32: C result `(float)0.123 as f64` =
-// 0.12300000339746475; this reader keeps 0.123.
-#[test]
-fn k8_doppler_is_kept_as_f64() {
-    let text = [
-        header(
-            "     2.10           OBSERVATION DATA    G (GPS)",
-            "RINEX VERSION / TYPE",
-        ),
-        header("     1    D1", "# / TYPES OF OBSERV"),
-        header("", "END OF HEADER"),
-    ]
-    .concat();
-    let data = obs_field("0.123", ' ', ' ');
-    let text = format!("{text}{}  0  1G 3\n{data}\n", epoch_time("0.0000000"));
-    let obs = parse(&text).unwrap();
-    let doppler = obs.epochs[0].satellites[0].signals[0].doppler.unwrap();
-    assert_eq!(doppler, 0.123);
-    assert_ne!(f64::from(0.123_f32), doppler);
-}
-
-// Known difference K8, point 4: C reads at most MAXOBS = 96 satellites of an epoch
-// (`src/rtklib.h:253`, `src/rinex.c:765` and `:1113`). C result of this file: 96
-// records. This reader: all 100. The ids are G01 to G32, R01 to R27, E01 to E36 and J01
-// to J05, all valid.
+// Known difference K8, limit of satellites. C chain: `decode_obsepoch` keeps the ids of
+// the first 96 satellites (`src/rinex.c:765`) and `readrnxobsb` decodes at most
+// MAXOBS = 96 records (`n<MAXOBS`, `src/rinex.c:1113`; `src/rtklib.h:253`); `sortobs`
+// and `inputobs` (limit 2*MAXOBS, `src/postpos.c:274`) pass them. C result of this
+// file: 96 records. This reader: all 100. The ids are G01 to G32, R01 to R27, E01 to
+// E36 and J01 to J05, all valid.
 #[test]
 fn k8_epoch_has_no_limit_of_satellites() {
     let mut ids: Vec<String> = Vec::new();
@@ -1029,4 +1018,206 @@ fn k8_epoch_has_no_limit_of_satellites() {
     }
     let obs = parse(&text).unwrap();
     assert_eq!(obs.epochs[0].satellites.len(), 100);
+}
+
+/// An epoch time at a minute and seconds of 2005/04/02 00:mm.
+fn epoch_at(minute: u32, seconds: &str) -> String {
+    format!(" 05  4  2  0{minute:>3}{seconds:>11}")
+}
+
+/// One satellite G 3 with the standard data, as an epoch record.
+fn epoch_g3(time: &str) -> String {
+    format!(
+        "{time}  0  1G 3\n{}\n",
+        standard_data("1.000", "2.000", "3.000", "4.000")
+    )
+}
+
+fn times(obs: &RinexObs) -> Vec<String> {
+    obs.epochs.iter().map(|e| e.time.format(0)).collect()
+}
+
+// Known difference K8, flag 5 (RINEX 2.11 document, "EPOCH/SATELLITE" record: flag 5
+// is an external event, the count is the number of event lines that follow). C chain:
+// `readrnxobsb` returns at `src/rinex.c:1108-1111` without skipping the event lines;
+// `readrnxobs` (`src/rinex.c:1149-1153`) reads on; `sortobs` and `inputobs` keep every
+// record. The first event line looks like an epoch (1 min 0 s, G 9) and the second is
+// its data line. `time1` and `dtime1` hold 30 s after the epoch at 30 s, so
+// |60 - 30 - 30| < DTTOL and `readrnxobs` keeps the ghost epoch. C result of this file:
+// 4 epochs (0 s, 30 s, the ghost at 60 s with G 9 and no values, 90 s). This reader
+// skips both event lines: 3 epochs.
+#[test]
+fn k8_flag_5_skips_the_event_lines() {
+    let text = format!(
+        "{}{}{}{}  5  2\n{}  0  1G 9\nevent line two\n{}",
+        standard_header(),
+        epoch_g3(&epoch_at(0, "0.0000000")),
+        epoch_g3(&epoch_at(0, "30.0000000")),
+        epoch_at(0, "45.0000000"),
+        epoch_at(1, "0.0000000"),
+        epoch_g3(&epoch_at(1, "30.0000000")),
+    );
+    let obs = parse(&text).unwrap();
+    assert_eq!(
+        times(&obs),
+        [
+            "2005/04/02 00:00:00",
+            "2005/04/02 00:00:30",
+            "2005/04/02 00:01:30"
+        ]
+    );
+}
+
+// Known difference K8, flag 5 and the next epoch. C chain: after the flag 5 record
+// `readrnxobs` reads the next epoch (75 s); its interval to `time1` (30 s) is 45 s and
+// differs from `dtime1` (30 s) by 15 s >= DTTOL, so it reads once more and the epoch at
+// 75 s is dropped (`src/rinex.c:1149-1153`). The event line (no count in columns 29 to
+// 31) is skipped by `decode_obsepoch` (`src/rinex.c:752`). C result of this file:
+// 3 epochs (0 s, 30 s, 105 s). This reader keeps the epoch at 75 s: 4 epochs.
+#[test]
+fn k8_flag_5_does_not_drop_the_next_epoch() {
+    let text = format!(
+        "{}{}{}{}  5  1\nevent text\n{}{}",
+        standard_header(),
+        epoch_g3(&epoch_at(0, "0.0000000")),
+        epoch_g3(&epoch_at(0, "30.0000000")),
+        epoch_at(0, "45.0000000"),
+        epoch_g3(&epoch_at(1, "15.0000000")),
+        epoch_g3(&epoch_at(1, "45.0000000")),
+    );
+    let obs = parse(&text).unwrap();
+    assert_eq!(
+        times(&obs),
+        [
+            "2005/04/02 00:00:00",
+            "2005/04/02 00:00:30",
+            "2005/04/02 00:01:15",
+            "2005/04/02 00:01:45"
+        ]
+    );
+}
+
+// Known difference K8, flag 2 (RINEX 2.11 document: for the flags 2 to 5 the count is
+// the number of special records that follow). C chain: `readrnxobsb` reads the records
+// of flag 2 as observation data (`*flag<=2`, `src/rinex.c:1113`); the id in columns 32
+// to 34 is blank, so `decode_obsdata` drops the record (`obs->sat` is 0,
+// `src/rinex.c:809`) and the header line is not applied. The next epoch is read with
+// the four types L1 C1 L2 P2: C result of this file, the value 9.000 is the L1 phase
+// (code 1C, no pseudorange). This reader applies the header line (one type, C1): the
+// value 9.000 is the 1C pseudorange.
+#[test]
+fn k8_flag_2_special_records_are_header_lines() {
+    let text = format!(
+        "{}{}  2  1\n{}{}  0  1G 3\n{}\n",
+        standard_header(),
+        epoch_at(0, "0.0000000"),
+        header("     1    C1", "# / TYPES OF OBSERV"),
+        epoch_at(0, "30.0000000"),
+        obs_field("9.000", ' ', ' '),
+    );
+    let obs = parse(&text).unwrap();
+    assert_eq!(obs.epochs.len(), 1);
+    let signals = &obs.epochs[0].satellites[0].signals;
+    assert_eq!(signals.len(), 1);
+    assert_eq!(signals[0].code, Code::L1C);
+    assert_eq!(signals[0].pseudorange, Some(9.0));
+    assert_eq!(signals[0].phase, None);
+}
+
+// Known difference K8, blank epoch time. RINEX 2.11 document: the epoch time of a
+// record with the flags 2 to 5 may be blank. C chain: for the flags 3 to 5
+// `decode_obsepoch` returns before it reads the time (`src/rinex.c:752-754`), so C
+// agrees; for flag 2 `str2time` fails (`src/rinex.c:756`) and C skips the line, and
+// then reads the special record line as an epoch line. This reader reads all four.
+#[test]
+fn k8_blank_time_with_flags_2_to_5() {
+    for flag in ['2', '3', '4', '5'] {
+        let text = format!(
+            "{}{:26}  {flag}  1\n{}{}",
+            standard_header(),
+            "",
+            header("MARKER", "COMMENT"),
+            epoch_g3(&epoch_at(0, "30.0000000")),
+        );
+        let obs = parse(&text).unwrap_or_else(|e| panic!("flag {flag}: {e}"));
+        assert_eq!(times(&obs), ["2005/04/02 00:00:30"], "flag {flag}");
+    }
+}
+
+// Known difference K8, continuation lines of a special record. RINEX 2.11 document:
+// the count of the flag 4 record counts every line of the special records, also the
+// continuation line of `# / TYPES OF OBSERV` (10 types, 2 lines). C chain:
+// `readrnxobsb` counts only the outer lines (`src/rinex.c:1120-1125`); the
+// continuation line is read inside `decode_obsh` (`src/rinex.c:455-456`), so C reads
+// one line too many and decodes the epoch line at 30 s as a header line (it has 80
+// columns, so its label at column 60 is blank and nothing happens). The data lines of
+// that epoch are then read as epoch lines and skipped (`src/rinex.c:752`). C result
+// of this file: 2 epochs (0 s, 60 s); the epoch at 30 s is lost. This reader: 3
+// epochs, with the 10 types in both later epochs.
+#[test]
+fn k8_flag_4_counts_continuation_lines() {
+    let types = [
+        header(
+            "    10    L1    C1    L2    P2    L5    C5    D1    S1    D2",
+            "# / TYPES OF OBSERV",
+        ),
+        header("          S2", "# / TYPES OF OBSERV"),
+    ]
+    .concat();
+    let new_epoch = |minute: u32, seconds: &str| {
+        format!(
+            "{:<80}\n{}\n\n",
+            format!("{}  0  1G 3", epoch_at(minute, seconds)),
+            obs_field("5.000", ' ', ' ')
+        )
+    };
+    let text = format!(
+        "{}{}{}  4  2\n{types}{}{}",
+        standard_header(),
+        epoch_g3(&epoch_at(0, "0.0000000")),
+        epoch_at(0, "15.0000000"),
+        new_epoch(0, "30.0000000"),
+        new_epoch(1, "0.0000000"),
+    );
+    let obs = parse(&text).unwrap();
+    assert_eq!(
+        times(&obs),
+        [
+            "2005/04/02 00:00:00",
+            "2005/04/02 00:00:30",
+            "2005/04/02 00:01:00"
+        ]
+    );
+    for epoch in &obs.epochs[1..] {
+        let signals = &epoch.satellites[0].signals;
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].code, Code::L1C);
+        assert_eq!(signals[0].phase, Some(5.0));
+    }
+}
+
+// Known difference K8, Doppler and signal strength. C chain: `decode_obsdata` stores
+// both in `float` arrays (`D` at `src/rinex.c:924`, `SNR` at `src/rinex.c:925`,
+// `src/rtklib.h:596-597`); `sortobs` and `inputobs` copy them. C result for the value
+// 0.123 and 45.123: the nearest `float`, 0.12300000339746475 and 45.123001098632812.
+// This reader keeps `f64`: 0.123 and 45.123.
+#[test]
+fn k8_doppler_and_strength_are_kept_as_f64() {
+    let text = [
+        header(
+            "     2.10           OBSERVATION DATA    G (GPS)",
+            "RINEX VERSION / TYPE",
+        ),
+        header("     2    D1    S1", "# / TYPES OF OBSERV"),
+        header("", "END OF HEADER"),
+    ]
+    .concat();
+    let data = [obs_field("0.123", ' ', ' '), obs_field("45.123", ' ', ' ')].concat();
+    let text = format!("{text}{}  0  1G 3\n{data}\n", epoch_time("0.0000000"));
+    let obs = parse(&text).unwrap();
+    let signal = &obs.epochs[0].satellites[0].signals[0];
+    assert_eq!(signal.doppler, Some(0.123));
+    assert_eq!(signal.snr, Some(45.123));
+    assert_ne!(f64::from(0.123_f32), 0.123);
+    assert_ne!(f64::from(45.123_f32), 45.123);
 }

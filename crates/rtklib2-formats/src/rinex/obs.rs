@@ -24,7 +24,7 @@ const FIRST_VERSION: f64 = 2.0;
 const LAST_VERSION: f64 = 2.99;
 
 /// First version with the RINEX 2.12 type names. C: `ver>=2.12`, `convcode`,
-/// `src/rinex.c:276`.
+/// `src/rinex.c:279`.
 const VERSION_2_12: f64 = 2.12;
 
 /// Column and width of the version. C: `str2num(buff,0,9)`, `src/rinex.c:673`.
@@ -34,7 +34,7 @@ const VERSION_WIDTH: usize = 9;
 /// Column of the file type letter. C: `buff[20]`, `src/rinex.c:693`.
 const FILE_TYPE_COLUMN: usize = 20;
 
-/// File type letter of an observation file. C: `case 'O'`, `src/rinex.c:644`.
+/// File type letter of an observation file. C: `case 'O'`, `src/rinex.c:721`.
 const OBSERVATION_FILE_TYPE: u8 = b'O';
 
 /// Column of the satellite system letter. C: `buff[40]`, `src/rinex.c:694`.
@@ -61,7 +61,7 @@ const LAST_TYPE_COLUMN: usize = 58;
 /// `src/rinex.c:454`.
 const TYPE_STEP: usize = 6;
 
-/// Width of a type name. C: `setstr(str,buff+j,2)`, `src/rinex.c:462`.
+/// Width of a type name. C: `setstr(str,buff+j,2)`, `src/rinex.c:461`.
 const TYPE_NAME_WIDTH: usize = 2;
 
 /// Maximum number of observation types of C, with one place for the end mark. C:
@@ -86,14 +86,17 @@ const SAT_WIDTH: usize = 3;
 /// `src/rinex.c:761`: (68 - 32) / 3.
 const SATS_PER_LINE: usize = 12;
 
-/// Epoch flags. C: `readrnxobsb`, `src/rinex.c:1100-1130`.
-const FLAG_NEW_SITE: u8 = 3;
-const FLAG_HEADER_INFO: u8 = 4;
+/// The epoch flags 2 (moving antenna), 3 (new site), 4 (header information) and 5
+/// (external event) have special records after the epoch line; their count is the
+/// number of these records (RINEX 2.11 document, epoch record). C: `readrnxobsb`,
+/// `src/rinex.c:1101-1126`. Known difference K8: C reads the records of flag 2 as
+/// observation data.
+const FLAG_MOVING_ANTENNA: u8 = 2;
 const FLAG_EVENT: u8 = 5;
 
-/// Epoch flags whose records are observation data: 0 (ok), 1 (power failure), 2
-/// (moving antenna), 6 (cycle slip). C: `*flag<=2||*flag==6`, `src/rinex.c:1111`.
-const DATA_FLAGS: [u8; 4] = [0, 1, 2, 6];
+/// Epoch flags whose records are observation data: 0 (ok), 1 (power failure), 6 (cycle
+/// slip). C: `*flag<=2||*flag==6`, `src/rinex.c:1113` (C reads flag 2 here too, see K8).
+const DATA_FLAGS: [u8; 3] = [0, 1, 6];
 
 /// Width of one observation field of a data line (value, LLI, strength). C: `j+=16`,
 /// `src/rinex.c:826`.
@@ -122,7 +125,7 @@ const MAX_DIGIT: f64 = 9.0;
 const LLI_C_MASK: u8 = 3;
 
 /// The satellite systems that `convcode` converts (the C code has no case for
-/// NavIC). C: `readrnxh` calls `convcode` for these six, `src/rinex.c:462-468`.
+/// NavIC). C: `readrnxh` calls `convcode` for these six, `src/rinex.c:462-467`.
 const CONVERTED_SYSTEMS: [System; 6] = [
     System::Gps,
     System::Glonass,
@@ -153,13 +156,16 @@ pub struct RinexObs {
 ///
 /// # Result
 ///
-/// Each epoch record of the file with flag 0, 1, 2 or 6 is one [`ObsEpoch`]. Flags 3
-/// and 4 are followed by header lines; the reader applies them (new observation types
-/// count for the next epochs). Flag 5 (an external event) and every other flag give
-/// no epoch; their lines are skipped. Epochs are sorted by time (stable). The
-/// satellites of an epoch are sorted by [`Satellite`]; of two records of one
-/// satellite the first stays (C: `sortobs`, `src/rtkcmn.c:3110`). An epoch with no
-/// satellite record is dropped. An unknown satellite id drops its record, as in C.
+/// Each epoch record of the file with flag 0, 1 or 6 is one [`ObsEpoch`]. For the
+/// flags 2 to 5 the count of the epoch line is the number of special records that
+/// follow (RINEX 2.11 document); the records of the flags 2, 3 and 4 are header lines,
+/// which the reader applies (new observation types count for the next epochs), and
+/// the records of flag 5 (an external event) are skipped. The time of such an epoch
+/// line may be blank. Every other flag gives no epoch and its records are skipped.
+/// Epochs are sorted by time (stable). The satellites of an epoch are sorted by
+/// [`Satellite`]; of two records of one satellite at one time the first of the file
+/// stays (C `sortobs`, `src/rtkcmn.c:3110`, drops one of them, and its `qsort` is not
+/// stable, so which one is not defined). An epoch with no satellite record is dropped. An unknown satellite id drops its record, as in C.
 /// A file that ends inside an epoch gives the epochs before it; the last, incomplete
 /// epoch is dropped, as in C.
 ///
@@ -178,22 +184,37 @@ pub struct RinexObs {
 /// - K3: records that are less than 0.025 s apart (C: `DTTOL`, `src/rtklib.h:260`)
 ///   are not merged into one epoch, as C `inputobs` (`src/postpos.c:255`) does. Each
 ///   epoch record of the file is one epoch, also when two records have the same time
-///   (C merges them: `sortobs`, `src/rtkcmn.c:3110`). Merging would need a time per
-///   satellite.
+///   (C merges them in `inputobs`, which groups the records that `sortobs` sorted;
+///   `src/postpos.c:255`). Merging would need a time per satellite.
 /// - K7: an epoch line or a number field that does not parse gives [`Error::Record`]
 ///   (or [`Error::Header`] in the header) with the line number. C skips the line or
 ///   reads the field as 0.0 (`str2num`, `src/rtkcmn.c:1576`; `decode_obsepoch`,
 ///   `src/rinex.c:756`). A valid file gives the same data. A blank count of
 ///   satellites, or a count of 0 or less, skips the line as in C (`src/rinex.c:752`).
-/// - K8, four points:
+/// - K8: where the RINEX 2.11 document and C differ, this reader follows the
+///   document; and it does not copy some C limits. The C chain is `readrnxobs`
+///   (`src/rinex.c:1130`) around `readrnxobsb` (`src/rinex.c:1065`), then `sortobs` and
+///   `inputobs`. Points:
 ///   1. A type name whose first letter is not `C`, `P`, `L`, `D` or `S` gives no data.
 ///      C reads such a type as a pseudorange: `strchr(obscodes,tobs[i][0])` is `NULL`
 ///      and the type becomes 0 (`src/rinex.c:1001`, `obscodes` at `src/rinex.c:139`).
-///   2. An epoch record with flag 5 skips the event lines that its count names. C
-///      stores the time and returns at once, so the event lines are read as epoch
-///      lines (`src/rinex.c:1105-1108`).
-///   3. The Doppler is kept as `f64`; C stores a `float` (`src/rinex.c:924`).
-///   4. An epoch has no limit of satellites. C reads at most 96 (`MAXOBS`,
+///   2. The count of an epoch record with flag 2, 3, 4 or 5 is the number of special
+///      records that follow. Flags 2, 3 and 4 read them as header lines. C reads the
+///      records of flag 2 as observation data (`*flag<=2`, `src/rinex.c:1113`).
+///   3. Flag 5 skips its event lines. C returns at once and reads them as epoch lines
+///      (`src/rinex.c:1108-1111`).
+///   4. After a flag 5 record C can drop the next epoch: when its interval to the last
+///      epoch differs from the last interval by `DTTOL` or more, `readrnxobs` reads
+///      one more epoch over it (`src/rinex.c:1149-1153`). This reader keeps it.
+///   5. The continuation lines of a special record count as lines of the record. C
+///      counts only the outer lines (`src/rinex.c:1120-1125`; the continuation line is
+///      read inside `decode_obsh`, `src/rinex.c:455-456`) and reads one line too many
+///      for each continuation line.
+///   6. The epoch time of a record with flag 2 to 5 may be blank. C agrees for flags 3
+///      to 5 (`src/rinex.c:752-754`) and skips the line for flag 2 (`src/rinex.c:756`).
+///   7. The Doppler and the signal strength are kept as `f64`; C stores a `float`
+///      (`src/rinex.c:924-925`, `src/rtklib.h:596-597`).
+///   8. An epoch has no limit of satellites. C reads at most 96 (`MAXOBS`,
 ///      `src/rtklib.h:253`) and drops the rest (`src/rinex.c:765` and `:1113`).
 ///
 /// # Limit of slice S2
@@ -241,8 +262,8 @@ pub fn read_obs_file<P: AsRef<Path>>(path: P) -> Result<RinexObs, Error> {
     read_obs(std::io::BufReader::new(file))
 }
 
-/// What an observation type measures. C: the type letter, `obscodes`
-/// (`src/rtkcmn.c`) and `set_index`, `src/rinex.c:998`.
+/// What an observation type measures. C: the type letter is looked up in `obscodes`
+/// (`src/rinex.c:139`) by `set_index` (`src/rinex.c:1001`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Pseudorange,
@@ -566,7 +587,7 @@ impl<R: BufRead> Decoder<R> {
                 // No data of these lines is used.
             } else if !self.version_seen {
                 // C: while the file type is blank, a line is ignored
-                // (`switch (*type)`, `src/rinex.c:741`).
+                // (`switch (*type)`, `src/rinex.c:720`).
                 if label_has(label, "END OF HEADER") {
                     return Err(header_error(line.number, "RINEX VERSION / TYPE is missing"));
                 }
@@ -585,7 +606,7 @@ impl<R: BufRead> Decoder<R> {
         }
     }
 
-    /// The line `RINEX VERSION / TYPE`. C: `readrnxh`, `src/rinex.c:672-710`.
+    /// The line `RINEX VERSION / TYPE`. C: `readrnxh`, `src/rinex.c:672-712`.
     fn apply_version(&mut self, line: &Line) -> Result<(), Fail> {
         let file_type = line.bytes.get(FILE_TYPE_COLUMN).copied().unwrap_or(b' ');
         if file_type != OBSERVATION_FILE_TYPE {
@@ -602,7 +623,7 @@ impl<R: BufRead> Decoder<R> {
         }
         self.version = version;
         self.version_seen = true;
-        // The system letter sets the default time system (`src/rinex.c:696-709`).
+        // The system letter sets the default time system (`src/rinex.c:698-710`).
         match line.bytes.get(SYSTEM_COLUMN).copied().unwrap_or(b' ') {
             b' ' | b'G' | b'S' | b'M' => self.gps_time = true,
             b'R' | b'E' | b'J' | b'C' | b'I' => self.gps_time = false,
@@ -688,7 +709,7 @@ impl<R: BufRead> Decoder<R> {
     }
 
     /// One epoch record. C: `decode_obsepoch`, `src/rinex.c:735`, and the loop of
-    /// `readrnxobsb`, `src/rinex.c:1096`.
+    /// `readrnxobsb`, `src/rinex.c:1101-1126`.
     fn read_epoch(&mut self, head: &Line) -> Result<(), Fail> {
         let flag = parse_digit(field(&head.bytes, FLAG_COLUMN, 1))
             .map_err(|()| record_error(head.number, "epoch flag does not parse"))?;
@@ -700,7 +721,8 @@ impl<R: BufRead> Decoder<R> {
         };
         // The conversion truncates and saturates; reading stops at the end of the file.
         let count = count as usize;
-        if flag == FLAG_NEW_SITE || flag == FLAG_HEADER_INFO || flag == FLAG_EVENT {
+        // The time of these records may be blank, so it is not read (K8).
+        if (FLAG_MOVING_ANTENNA..=FLAG_EVENT).contains(&flag) {
             return self.read_special_lines(flag, count);
         }
         let time = parse_time(field(&head.bytes, 0, EPOCH_TIME_WIDTH))
@@ -741,9 +763,10 @@ impl<R: BufRead> Decoder<R> {
         Ok(())
     }
 
-    /// The lines after epoch flag 3, 4 or 5. Flags 3 and 4 give header lines, which
-    /// are applied; flag 5 gives event lines, which are skipped. The count of the
-    /// epoch line is the number of these lines.
+    /// The special records after epoch flag 2, 3, 4 or 5. Flags 2, 3 and 4 give header
+    /// lines, which are applied; flag 5 gives event lines, which are skipped. The count
+    /// of the epoch line is the number of these lines, and the continuation lines of
+    /// `# / TYPES OF OBSERV` are lines of the count (known difference K8).
     fn read_special_lines(&mut self, flag: u8, count: usize) -> Result<(), Fail> {
         let mut remaining = count;
         while remaining > 0 {
@@ -760,7 +783,8 @@ impl<R: BufRead> Decoder<R> {
         Ok(())
     }
 
-    /// Sorts the epochs and their satellites. C: `sortobs`, `src/rtkcmn.c:3110`.
+    /// Sorts the epochs and their satellites. C: `sortobs` (`src/rtkcmn.c:3110`) sorts
+    /// the records and drops a later record of the same satellite and time.
     fn finish(self) -> RinexObs {
         let mut epochs = self.epochs;
         // A difference of times that has no order (NaN) counts as equal; the sort

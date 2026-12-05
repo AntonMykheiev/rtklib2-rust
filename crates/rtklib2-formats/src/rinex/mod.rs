@@ -14,7 +14,7 @@ pub use obs::{RinexObs, read_obs, read_obs_file};
 use rtklib2_core::time::Time;
 use std::io::BufRead;
 
-/// Column of the header label. C: `label=buff+60`, `src/rinex.c:660` and `:350`.
+/// Column of the header label. C: `label=buff+60`, `src/rinex.c:660` and `:358`.
 const LABEL_COLUMN: usize = 60;
 
 /// Width of the text of the six calendar numbers of an epoch line (the epoch time).
@@ -26,17 +26,17 @@ pub(crate) const EPOCH_TIME_WIDTH: usize = 26;
 const CALENDAR_FIELDS: usize = 6;
 
 /// A two-digit year below this limit is a year after 2000, otherwise one after 1900.
-/// C: `ep[0]<80.0`, `str2time`, `src/rtkcmn.c:1608`.
+/// C: `ep[0]<80.0`, `str2time`, `src/rtkcmn.c:1610`.
 const YEAR_PIVOT: f64 = 80.0;
 
 /// A year below this limit is a two-digit year. C: `ep[0]<100.0`, `str2time`,
-/// `src/rtkcmn.c:1608`.
+/// `src/rtkcmn.c:1610`.
 const TWO_DIGIT_YEAR_LIMIT: f64 = 100.0;
 
-/// Added to a two-digit year below [`YEAR_PIVOT`]. C: `str2time`, `src/rtkcmn.c:1608`.
+/// Added to a two-digit year below [`YEAR_PIVOT`]. C: `str2time`, `src/rtkcmn.c:1610`.
 const CENTURY_2000: f64 = 2000.0;
 
-/// Added to a two-digit year from [`YEAR_PIVOT`] on. C: `str2time`, `src/rtkcmn.c:1608`.
+/// Added to a two-digit year from [`YEAR_PIVOT`] on. C: `str2time`, `src/rtkcmn.c:1610`.
 const CENTURY_1900: f64 = 1900.0;
 
 /// Reason text of a time that does not parse.
@@ -128,6 +128,9 @@ pub(crate) fn header_label(line: &[u8]) -> &[u8] {
 /// True when the label holds the text. C: `strstr(label,"...")`.
 pub(crate) fn label_has(label: &[u8], text: &str) -> bool {
     let text = text.as_bytes();
+    if text.is_empty() {
+        return true;
+    }
     label.windows(text.len()).any(|window| window == text)
 }
 
@@ -339,6 +342,13 @@ mod tests {
         // C `strstr` finds the label text anywhere after column 60.
         line.splice(60..60, *b"  ");
         assert!(label_has(header_label(&line), "END OF HEADER"));
+    }
+
+    #[test]
+    fn label_has_an_empty_text_does_not_panic() {
+        // Rule of the helper (RR-9 reuses it): the empty text is in every label.
+        assert!(label_has(b"", ""));
+        assert!(label_has(b"COMMENT", ""));
     }
 
     #[test]
