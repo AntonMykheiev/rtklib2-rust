@@ -60,13 +60,16 @@ const THREAD_NAME: &str = "rtklib2-io";
 const MSGOUT_ON: f64 = 1.0;
 
 /// The `CFG-MSGOUT-*_USB` items that the panels need: NAV-PVT, NAV-HPPOSLLH, NAV-DOP,
-/// NAV-SAT and NAV-SIG (decision 3 of RR-23).
-const GUI_MESSAGE_ITEMS: [KeyInfo; 5] = [
+/// NAV-SAT and NAV-SIG (decision 3 of RR-23), and MON-RF for the device panel (decision
+/// D1 of RR-24; 3.14.9: MON-RF is periodic or polled, 6.9.11: the value 1 gives one
+/// message for each navigation solution).
+const GUI_MESSAGE_ITEMS: [KeyInfo; 6] = [
     keys::MSGOUT_UBX_NAV_PVT_USB,
     keys::MSGOUT_UBX_NAV_HPPOSLLH_USB,
     keys::MSGOUT_UBX_NAV_DOP_USB,
     keys::MSGOUT_UBX_NAV_SAT_USB,
     keys::MSGOUT_UBX_NAV_SIG_USB,
+    keys::MSGOUT_UBX_MON_RF_USB,
 ];
 
 /// The `CFG-MSGOUT-*_USB` items of the raw measurements: RXM-RAWX and RXM-SFRBX
@@ -1172,13 +1175,14 @@ mod tests {
     #[test]
     fn the_two_valset_frames_are_the_library_valset_of_the_listed_keys_in_ram() {
         // CFG-MSGOUT-UBX_NAV_PVT_USB, _NAV_HPPOSLLH_USB, _NAV_DOP_USB, _NAV_SAT_USB,
-        // _NAV_SIG_USB.
+        // _NAV_SIG_USB, _MON_RF_USB.
         let gui = [
             0x2091_0009,
             0x2091_0036,
             0x2091_003b,
             0x2091_0018,
             0x2091_0348,
+            0x2091_035c,
         ];
         // CFG-MSGOUT-UBX_RXM_RAWX_USB and _RXM_SFRBX_USB.
         let raw = [0x2091_02a7, 0x2091_0234];
@@ -1202,6 +1206,99 @@ mod tests {
             assert_eq!((frame.class(), frame.id()), VALSET);
             assert_eq!(frame.payload(), expected_valset(keys));
         }
+    }
+
+    // The bytes of the six-key GUI VALSET, written by hand from UBX-22008968 R01:
+    // 3.10.26.1 (payload: version 0, layers 0x01, two reserved bytes, then key U4 and
+    // value U1 for each item), 6.9.11 (key IDs), 3.4 (frame: B5 62, class, id, length
+    // U2, payload, Fletcher checksum over class to payload end). Payload 4 + 5 * 6 = 34
+    // (0x22) bytes. The checksum bytes 1b b8 come from the 8-bit Fletcher sum of the
+    // document (3.4), worked out with a separate script, not with the program.
+    const GUI_VALSET_BYTES: [u8; 42] = [
+        0xb5, 0x62, 0x06, 0x8a, 0x22, 0x00, // header, class, id, length
+        0x00, 0x01, 0x00, 0x00, // version, layers RAM, reserved
+        0x09, 0x00, 0x91, 0x20, 0x01, // NAV_PVT_USB
+        0x36, 0x00, 0x91, 0x20, 0x01, // NAV_HPPOSLLH_USB
+        0x3b, 0x00, 0x91, 0x20, 0x01, // NAV_DOP_USB
+        0x18, 0x00, 0x91, 0x20, 0x01, // NAV_SAT_USB
+        0x48, 0x03, 0x91, 0x20, 0x01, // NAV_SIG_USB
+        0x5c, 0x03, 0x91, 0x20, 0x01, // MON_RF_USB
+        0x1b, 0xb8, // checksum
+    ];
+
+    #[test]
+    fn the_gui_valset_bytes_are_the_hand_written_frame() {
+        assert_eq!(gui_messages_frame().unwrap().to_bytes(), GUI_VALSET_BYTES);
+    }
+
+    // The safety rule: every frame that can reach the link is either a CFG-VALSET to
+    // the RAM layer only (version 0, layers byte 0x01, 4 + 5k bytes, each key a
+    // `CFG-MSGOUT-*_USB` item with the value 1) or the poll of MON-VER (0x0a 0x04, no
+    // payload). The bytes are read by hand (3.10.26.1), not with the library decoder.
+    #[test]
+    fn every_frame_that_can_reach_the_link_is_ram_only_msgout_or_the_version_poll() {
+        let frames = [
+            gui_messages_frame().unwrap().to_bytes(),
+            raw_measurements_frame().unwrap().to_bytes(),
+            mon_ver_poll().to_bytes(),
+        ];
+        let mut valsets = 0;
+        for bytes in frames {
+            assert_eq!(bytes[..2], [0xb5, 0x62]);
+            let (class, id) = (bytes[2], bytes[3]);
+            let length = usize::from(bytes[4]) | usize::from(bytes[5]) << 8;
+            assert_eq!(bytes.len(), 6 + length + 2);
+            let payload = &bytes[6..6 + length];
+            if (class, id) == (0x06, 0x8a) {
+                valsets += 1;
+                assert_eq!(payload[0], 0, "version 0");
+                assert_eq!(payload[1], 0x01, "RAM layer only");
+                assert_eq!((length - 4) % 5, 0);
+                assert!(length > 4);
+                for item in payload[4..].chunks(5) {
+                    let key = u32::from_le_bytes([item[0], item[1], item[2], item[3]]);
+                    let info = keys::ALL
+                        .iter()
+                        .find(|info| info.id.value() == key)
+                        .expect("the key is in the key list");
+                    assert!(info.name.starts_with("CFG-MSGOUT-"), "{}", info.name);
+                    assert!(info.name.ends_with("_USB"), "{}", info.name);
+                    assert_eq!(item[4], 1, "value 1");
+                }
+            } else {
+                assert_eq!((class, id), (0x0a, 0x04));
+                assert_eq!(length, 0);
+            }
+        }
+        assert_eq!(valsets, 2);
+    }
+
+    // The MON-RF frame that comes after the startup frames writes nothing: the
+    // written bytes stay the VALSET and the MON-VER poll, and the event is MonRf.
+    // Source of the MON-RF frame: 3.14.9.1 (version 0, no block).
+    #[test]
+    fn a_mon_rf_frame_is_decoded_and_writes_nothing() {
+        let rf = Frame::new(0x0a, 0x38, vec![0, 0, 0, 0]).unwrap().to_bytes();
+        let (link, written) = FakeLink::new(vec![
+            Ok(Vec::new()),
+            Ok(ack_bytes(true, VALSET.0, VALSET.1)),
+            Ok(rf),
+        ]);
+        let (mut session, events, _commands) =
+            make_session_with(link, 64, vec![gui_messages_frame().unwrap()]);
+        let now = Cell::new(Duration::ZERO);
+        session.start_with(&|| now.get());
+        for ms in [100, 200, 300] {
+            now.set(Duration::from_millis(ms));
+            session.step_with(&|| now.get());
+        }
+        let mut expected = GUI_VALSET_BYTES.to_vec();
+        expected.extend_from_slice(&mon_ver_poll().to_bytes());
+        assert_eq!(*written.lock().unwrap(), expected);
+        let got_rf = drain(&events)
+            .iter()
+            .any(|e| matches!(e, Event::Message(Decoded::MonRf(_), _)));
+        assert!(got_rf);
     }
 
     // Planner comment 19116, test 1 and 2: the VALSET goes out first; the poll that was
