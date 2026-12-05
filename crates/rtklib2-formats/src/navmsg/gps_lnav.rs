@@ -39,15 +39,16 @@
 //!   standard say (improvement X1 of the epic). C has `P2_33`, `P2_43` and `P2_55`
 //!   (`src/rtklib.h:549`, `554`, `557`) as decimal literals of 16 digits. Their `f64`
 //!   values are below the power of two by 1 ulp (`P2_33`), 2 ulp (`P2_43`) and 1 ulp
-//!   (`P2_55`; measured with a script on the bit patterns). So `e`, `f1`, `f2`,
-//!   `deln`, `omgd` and `idot` can differ from C by up to 2 ulp (relative 4.4e-16).
-//!   The RINEX navigation text of the C tools has 12 significant digits
-//!   (`outnavf`, `outnavf_n(fp,value,12)`, `src/rinex.c:2596-2606`). The difference
-//!   shows there only as 1 unit of the last digit, and only for rare values (about a
-//!   few in 100000). Example: `idot` raw 1558 gives `.556451749877-09` with the C
-//!   literal and `.556451749878-09` with the exact power of two (the exact
-//!   product is 5.564517498774999e-10, the C one 5.564517498774998e-10; C prints
-//!   the value divided by `10^(e-12)`, 556451749877.5 against 556451749877.4999).
+//!   (`P2_55`). So `e`, `f1`, `f2`, `deln`, `omgd` and `idot` can differ from C by a
+//!   few ulp (relative below 1e-15).
+//! - C writes RINEX navigation values with 12 significant digits (`outnavf`,
+//!   `src/rinex.c:2596-2606`). For some values of these six fields the last printed
+//!   digit then differs by 1 unit from the C text: up to about 2 in 10000 values of
+//!   `deln` and `idot`, fewer for `e`, `f1` and `omgd`, none for `f2`. Example: `idot`
+//!   raw 1558 prints as `.556451749877D-09` from the C value and as
+//!   `.556451749878D-09` from the exact value. As numbers, both values are within
+//!   half a unit of the last printed digit of the C text, so a check against C
+//!   compares numbers with that bound (epic rule X1), not the text.
 //! - A subframe id outside 1 to 5 gives `None` here. C returns -1, an error
 //!   (`src/rcv/ublox.c:909-912`). The same holds for a word count below 10, which
 //!   is an error in both (see `SfrbxDecoder`).

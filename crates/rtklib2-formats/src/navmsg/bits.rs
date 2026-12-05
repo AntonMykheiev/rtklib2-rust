@@ -11,7 +11,7 @@
 //! when the field is not completely inside the buffer or is wider than 32 bits.
 
 /// Widest field in bits (`len<=32`, `src/rtkcmn.c:845`).
-pub const MAX_FIELD_BITS: usize = 32;
+pub(crate) const MAX_FIELD_BITS: usize = 32;
 
 /// Number of bits of a byte.
 const BYTE_BITS: usize = 8;
@@ -37,14 +37,7 @@ fn bit_at(buff: &[u8], index: usize) -> u32 {
 /// C: `getbitu`, `src/rtkcmn.c:848`. Position 0 is the most significant bit of the
 /// first byte. A field of 0 bits is 0. Gives `None` when `len` is above 32 or the
 /// field is not inside `buff`.
-///
-/// ```
-/// use rtklib2_formats::navmsg::bits::get_bitu;
-///
-/// assert_eq!(get_bitu(&[0b1010_0000], 0, 3), Some(0b101));
-/// assert_eq!(get_bitu(&[0xff], 4, 8), None);
-/// ```
-pub fn get_bitu(buff: &[u8], pos: usize, len: usize) -> Option<u32> {
+pub(crate) fn get_bitu(buff: &[u8], pos: usize, len: usize) -> Option<u32> {
     if !in_range(buff.len(), pos, len) {
         return None;
     }
@@ -59,14 +52,7 @@ pub fn get_bitu(buff: &[u8], pos: usize, len: usize) -> Option<u32> {
 ///
 /// C: `getbits`, `src/rtkcmn.c:855`. A field of 0 bits is 0; a field of 32 bits is
 /// the `u32` value read as `i32`. Gives `None` as [`get_bitu`] does.
-///
-/// ```
-/// use rtklib2_formats::navmsg::bits::get_bits;
-///
-/// assert_eq!(get_bits(&[0b1110_0000], 0, 3), Some(-1));
-/// assert_eq!(get_bits(&[0b0110_0000], 0, 3), Some(3));
-/// ```
-pub fn get_bits(buff: &[u8], pos: usize, len: usize) -> Option<i32> {
+pub(crate) fn get_bits(buff: &[u8], pos: usize, len: usize) -> Option<i32> {
     let bits = get_bitu(buff, pos, len)?;
     if len == 0 || len >= MAX_FIELD_BITS || bits & (1_u32 << (len - 1)) == 0 {
         return Some(bits as i32);
@@ -81,7 +67,7 @@ pub fn get_bits(buff: &[u8], pos: usize, len: usize) -> Option<i32> {
 /// Gives `None` and writes nothing when `len` is above 32 or the field is not inside
 /// `buff` (C returns without a write for `len>32` and writes outside the buffer for
 /// a large position). A field of 0 bits writes nothing and gives `Some(())`.
-pub fn set_bitu(buff: &mut [u8], pos: usize, len: usize, data: u32) -> Option<()> {
+pub(crate) fn set_bitu(buff: &mut [u8], pos: usize, len: usize, data: u32) -> Option<()> {
     if !in_range(buff.len(), pos, len) {
         return None;
     }

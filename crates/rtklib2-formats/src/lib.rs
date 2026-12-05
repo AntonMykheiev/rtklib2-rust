@@ -4,6 +4,8 @@
 //! reader ([`rinex::read_obs`]), the RINEX 2 GPS navigation reader ([`rinex::read_nav`])
 //! and the writer of the `.pos` solution file ([`pos::PosWriter`]).
 //! The module [`ubx`] has the frame codec of the u-blox UBX protocol.
+//! The module [`navmsg`] decodes the navigation messages of the satellites (now GPS
+//! LNAV); all receiver formats share it.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
