@@ -16,7 +16,7 @@ use common::{
 };
 use rtklib2_core::Error;
 use rtklib2_core::coord::{ecef_to_geodetic, geodetic_to_ecef};
-use rtklib2_core::ephemeris::Navigation;
+use rtklib2_core::ephemeris::{GroupDelay, Navigation};
 use rtklib2_core::geometry::{azimuth_elevation, geometric_distance};
 use rtklib2_core::obs::{ObsEpoch, SatObs, SignalObs};
 use rtklib2_core::sat::{Satellite, System};
@@ -259,6 +259,14 @@ fn distance(a: &Solution, b: &Solution) -> f64 {
         .sqrt()
 }
 
+/// The TGD (s) of a GPS record.
+fn tgd_of(group_delay: GroupDelay) -> f64 {
+    match group_delay {
+        GroupDelay::Tgd(tgd) => tgd,
+        other => panic!("a GPS record has a TGD, not {other:?}"),
+    }
+}
+
 /// K1 (design, section 7): C `gettgd` (`src/pntpos.c:78-93`) takes the TGD of the first
 /// record of the satellite in the whole list (called by `prange`, `src/pntpos.c:165`);
 /// this engine takes the TGD of the selected record (`SatState::tgd`). A record of
@@ -290,15 +298,15 @@ fn k1_group_delay_comes_from_the_selected_record() {
         nav.ephemerides()
             .iter()
             .find(|e| e.satellite == sat)
+            .map(|e| tgd_of(e.group_delay))
             .expect("a record")
-            .tgd
     };
     for epoch in &epochs {
         for obs in &epoch.satellites {
             let sat = obs.satellite;
             let selected = nav.select(sat, epoch.time).expect("a record");
             assert_eq!(
-                selected.tgd,
+                tgd_of(selected.group_delay),
                 first_tgd(sat),
                 "{sat} at {}",
                 epoch.time.format(0)
@@ -308,19 +316,19 @@ fn k1_group_delay_comes_from_the_selected_record() {
     assert!(
         nav.ephemerides()
             .iter()
-            .any(|e| e.satellite == gps(24) && e.tgd != first_tgd(gps(24)))
+            .any(|e| e.satellite == gps(24) && tgd_of(e.group_delay) != first_tgd(gps(24)))
     );
 
     let selected = nav
         .select(g11, epoch.time)
         .expect("a record for G11")
         .clone();
-    let other_tgd = selected.tgd + 1.0e-8; // 3 m
+    let other_tgd = tgd_of(selected.group_delay) + 1.0e-8; // 3 m
     let mut earlier = selected.clone();
     earlier.toe = earlier.toe - 86400.0;
     earlier.toc = earlier.toc - 86400.0;
     earlier.ttr = earlier.ttr - 86400.0;
-    earlier.tgd = other_tgd;
+    earlier.group_delay = GroupDelay::Tgd(other_tgd);
     let mut records = nav.ephemerides().to_vec();
     records.push(earlier);
     let with_earlier = Navigation::new(records, nav.klobuchar().copied());
@@ -330,10 +338,10 @@ fn k1_group_delay_comes_from_the_selected_record() {
         .iter()
         .find(|e| e.satellite == g11)
         .unwrap();
-    assert_eq!(first_of_g11.tgd, other_tgd);
+    assert_eq!(first_of_g11.group_delay, GroupDelay::Tgd(other_tgd));
     assert_eq!(
-        with_earlier.select(g11, epoch.time).unwrap().tgd,
-        selected.tgd
+        with_earlier.select(g11, epoch.time).unwrap().group_delay,
+        selected.group_delay
     );
     // This engine ignores it: the same solution to the last bit.
     assert_eq!(solve_first(epoch, &with_earlier), Ok(reference.clone()));
@@ -341,7 +349,7 @@ fn k1_group_delay_comes_from_the_selected_record() {
     // What C would compute: the selected record with the TGD of the first record.
     let mut records = nav.ephemerides().to_vec();
     for record in records.iter_mut().filter(|e| e.satellite == g11) {
-        record.tgd = other_tgd;
+        record.group_delay = GroupDelay::Tgd(other_tgd);
     }
     let as_in_c = Navigation::new(records, nav.klobuchar().copied());
     let c_solution = solve_first(epoch, &as_in_c).expect("solution with the other TGD");

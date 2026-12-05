@@ -12,7 +12,7 @@ use super::{
 };
 use crate::Error;
 use rtklib2_core::atmos::Klobuchar;
-use rtklib2_core::ephemeris::{Ephemeris, Navigation, ura_index};
+use rtklib2_core::ephemeris::{Ephemeris, GroupDelay, Navigation, ura_index};
 use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::time::Time;
 use std::io::BufRead;
@@ -476,6 +476,6 @@ fn decode_eph(
         f0: value(F0),
         f1: value(F1),
         f2: value(F2),
-        tgd: value(TGD),
+        group_delay: GroupDelay::Tgd(value(TGD)),
     })
 }

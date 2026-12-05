@@ -49,6 +49,34 @@ const URA_UNKNOWN: u8 = 15;
 /// `src/ephemeris.c:128`.
 const URA_MAX_VALUE: f64 = 6144.0;
 
+/// Group delay of a satellite as the broadcast message gives it (s).
+///
+/// C keeps these values in the array `tgd[]` of `eph_t`, and the meaning of each slot
+/// depends on the system (`decode_eph`, `src/rinex.c:1197`). This type names the
+/// values by their meaning. A variant is chosen by the system of the record.
+///
+/// More variants can be added, so a `match` on this type needs a wildcard arm.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GroupDelay {
+    /// TGD (s) of GPS, QZSS and NavIC. C: `tgd[0]`.
+    Tgd(f64),
+    /// Galileo broadcast group delays (s).
+    Galileo {
+        /// BGD E5a/E1. C: `tgd[0]`.
+        e1_e5a: f64,
+        /// BGD E5b/E1. C: `tgd[1]`.
+        e1_e5b: f64,
+    },
+    /// BeiDou broadcast group delays (s).
+    BeiDou {
+        /// TGD1 B1/B3. C: `tgd[0]`.
+        tgd1: f64,
+        /// TGD2 B2/B3. C: `tgd[1]`.
+        tgd2: f64,
+    },
+}
+
 /// A GPS broadcast ephemeris record.
 ///
 /// This is the C type `eph_t` (`src/rtklib.h`), limited to the fields that GPS uses.
@@ -118,8 +146,8 @@ pub struct Ephemeris {
     pub f1: f64,
     /// Clock drift rate (s/s^2).
     pub f2: f64,
-    /// Group delay TGD (s). C: `tgd[0]`.
-    pub tgd: f64,
+    /// Group delay of the satellite. See [`GroupDelay`].
+    pub group_delay: GroupDelay,
 }
 
 /// Satellite position and clock from one ephemeris record at one time.
@@ -261,7 +289,7 @@ pub fn ura_variance(sva: u8) -> f64 {
 /// values are the line `4 satposs: 3,...` of `testdata/reference/spp_gps_0759_trace.txt`.
 ///
 /// ```
-/// use rtklib2_core::ephemeris::{Ephemeris, Navigation};
+/// use rtklib2_core::ephemeris::{Ephemeris, GroupDelay, Navigation};
 /// use rtklib2_core::sat::{Satellite, System};
 /// use rtklib2_core::time::Time;
 ///
@@ -299,7 +327,7 @@ pub fn ura_variance(sva: u8) -> f64 {
 ///     f0: 9.673088788990E-05,
 ///     f1: 3.069544618480E-12,
 ///     f2: 0.0,
-///     tgd: -4.190951585770E-09,
+///     group_delay: GroupDelay::Tgd(-4.190951585770E-09),
 /// };
 /// let nav = Navigation::new(vec![eph], None);
 ///
@@ -336,13 +364,8 @@ pub struct SatState {
     pub variance: f64,
     /// Satellite health of the selected record; 0 is healthy.
     pub health: u32,
-    /// TGD (s) of the selected record.
-    ///
-    /// Known difference K1 from C: `pntpos` takes the TGD of the first record of the
-    /// satellite in the whole list (`gettgd`, `src/pntpos.c:78-94`), not of the
-    /// record that was selected for the time. This field is the TGD of the selected
-    /// record, as the record holds it.
-    pub tgd: f64,
+    /// Group delay of the selected record (changed below).
+    pub group_delay: GroupDelay,
 }
 
 /// Order of two records as C `cmpeph` (`src/rtkcmn.c:2958`) for GPS: whole seconds of
@@ -478,7 +501,7 @@ impl Navigation {
             clock_bias: state.clock_bias,
             variance: state.variance,
             health: eph.svh,
-            tgd: eph.tgd,
+            group_delay: eph.group_delay,
         })
     }
 }
@@ -538,7 +561,7 @@ mod tests {
                 f0: d[0],
                 f1: d[1],
                 f2: d[2],
-                tgd: d[25],
+                group_delay: GroupDelay::Tgd(d[25]),
             }
         }
     }
@@ -1119,7 +1142,7 @@ mod tests {
                 0.0005 + 1e-9,
             );
             assert_eq!(state.health, 0);
-            assert_eq!(state.tgd, eph.tgd);
+            assert_eq!(state.group_delay, eph.group_delay);
         }
         println!("largest differences dt, time, x, y, z, dts, var: {worst:?}");
     }
@@ -1162,7 +1185,7 @@ mod tests {
             f0: 0.0,
             f1: 0.0,
             f2: 0.0,
-            tgd: 0.0,
+            group_delay: GroupDelay::Tgd(0.0),
         }
     }
 
