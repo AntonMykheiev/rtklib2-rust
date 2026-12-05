@@ -38,6 +38,10 @@ const SBAS_ID_OFFSET: u32 = 100;
 
 /// A satellite navigation system. The order is the order of the C satellite numbers
 /// (`satno`, `src/rtkcmn.c:398`).
+///
+/// The enum is `non_exhaustive`: a later version can add a system, so a `match` on a
+/// system outside this crate needs a `_` arm.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum System {
     /// GPS. C: `SYS_GPS`, `src/rtklib.h:130`.

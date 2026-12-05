@@ -213,14 +213,32 @@ mod tests {
         assert_eq!(c.best_pseudorange(0), Some((Code::L1Z, 2.0e7)));
     }
 
+    /// The rules hold for every system, with the table of that system: the Galileo string
+    /// of band 1 is "CABXZ" (src/rtkcmn.c:273), so C=14, A=13, X=11 and P is not listed.
+    /// The GPS string "CPYWMNSLX" (src/rtkcmn.c:271) would rank P above X.
     #[test]
-    fn best_pseudorange_other_system_gives_none_in_s2() {
-        let sat = SatObs {
+    fn best_pseudorange_uses_the_table_of_the_system() {
+        let galileo = |signals| SatObs {
             satellite: Satellite::new(System::Galileo, 1).unwrap(),
-            signals: vec![signal(Code::L1C, Some(2.0e7))],
+            signals,
         };
+        let sat = galileo(vec![
+            signal(Code::L1P, Some(2.0e7)),
+            signal(Code::L1X, Some(2.1e7)),
+            signal(Code::L1A, Some(2.2e7)),
+        ]);
+        assert_eq!(sat.best_pseudorange(0), Some((Code::L1A, 2.2e7)));
+        let sat = galileo(vec![
+            signal(Code::L1P, Some(2.0e7)),
+            signal(Code::L1X, Some(2.1e7)),
+        ]);
+        assert_eq!(sat.best_pseudorange(0), Some((Code::L1X, 2.1e7)));
+        assert_eq!(sat.first_pseudorange(), Some(2.1e7));
+        // Galileo E5b (band 7) is index 1 (src/rtkcmn.c:649), not index 0.
+        let sat = galileo(vec![signal(Code::L7Q, Some(2.3e7))]);
         assert_eq!(sat.best_pseudorange(0), None);
-        assert_eq!(sat.first_pseudorange(), None);
+        assert_eq!(sat.best_pseudorange(1), Some((Code::L7Q, 2.3e7)));
+        assert_eq!(sat.first_pseudorange(), Some(2.3e7));
     }
 
     #[test]
