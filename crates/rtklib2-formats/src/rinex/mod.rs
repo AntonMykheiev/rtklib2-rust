@@ -7,12 +7,30 @@
 //! hold bytes that are not UTF-8 (for example in a `COMMENT` line), and a column
 //! position can cut a multi-byte character.
 
+mod nav;
 mod obs;
 
+pub use nav::{read_nav, read_nav_file};
 pub use obs::{RinexObs, read_obs, read_obs_file};
 
+use crate::Error;
 use rtklib2_core::time::Time;
 use std::io::BufRead;
+
+/// First RINEX version that the readers accept (RINEX 2).
+pub(crate) const FIRST_VERSION: f64 = 2.0;
+
+/// Last RINEX version that the readers accept. C: `ver<=2.99` selects the RINEX 2
+/// layout of the observation reader (`src/rinex.c:460`, `:743`) and `ver>=3.0` the
+/// RINEX 3 layout of the navigation reader (`src/rinex.c:1421`).
+const LAST_VERSION: f64 = 2.99;
+
+/// Column and width of the version. C: `str2num(buff,0,9)`, `src/rinex.c:673`.
+const VERSION_COLUMN: usize = 0;
+const VERSION_WIDTH: usize = 9;
+
+/// Column of the file type letter. C: `*type=buff[20]`, `src/rinex.c:693`.
+const FILE_TYPE_COLUMN: usize = 20;
 
 /// Column of the header label. C: `label=buff+60`, `src/rinex.c:660` and `:358`.
 const LABEL_COLUMN: usize = 60;
@@ -75,6 +93,11 @@ fn trim(bytes: &[u8]) -> &[u8] {
     bytes.get(start..end).unwrap_or_default()
 }
 
+/// True when the bytes are empty or only blanks (C `isspace`).
+pub(crate) fn is_blank(bytes: &[u8]) -> bool {
+    trim(bytes).is_empty()
+}
+
 /// Reads a number field. C: `str2num`, `src/rtkcmn.c:1576`.
 ///
 /// A field of blanks (or an empty one) is `Ok(None)`. The letters `d` and `D` are an
@@ -132,6 +155,35 @@ pub(crate) fn label_has(label: &[u8], text: &str) -> bool {
         return true;
     }
     label.windows(text.len()).any(|window| window == text)
+}
+
+/// Reads the line `RINEX VERSION / TYPE` for a reader of one file type and gives the
+/// version. C: `readrnxh`, `src/rinex.c:672-712`; the file type decides the header
+/// decoder (`src/rinex.c:720-727`).
+///
+/// A file type other than `file_type` is [`Error::WrongFileType`]. This is checked
+/// first, as the reader needs the type before it reads the version. A version that
+/// does not parse is [`Error::Header`]; a version outside 2.00 to 2.99 is
+/// [`Error::UnsupportedVersion`]. C has no such limits in `readrnxh`: it reads any
+/// number and keeps going with the layout that the version selects.
+pub(crate) fn parse_version_line(line: &Line, file_type: u8) -> Result<f64, Error> {
+    let found = line.bytes.get(FILE_TYPE_COLUMN).copied().unwrap_or(b' ');
+    if found != file_type {
+        return Err(Error::WrongFileType {
+            found: char::from(found),
+        });
+    }
+    let version = parse_number(field(&line.bytes, VERSION_COLUMN, VERSION_WIDTH))
+        .ok()
+        .flatten()
+        .ok_or(Error::Header {
+            line: line.number,
+            reason: "the RINEX version does not parse",
+        })?;
+    if !(FIRST_VERSION..=LAST_VERSION).contains(&version) {
+        return Err(Error::UnsupportedVersion { version });
+    }
+    Ok(version)
 }
 
 /// One line of a file, without the line end (LF or CR LF).
@@ -371,5 +423,52 @@ mod tests {
         );
         assert_eq!(lines.number(), 5);
         assert!(lines.next_line().unwrap().is_none());
+    }
+
+    fn version_line(text: &str) -> Line {
+        Line {
+            number: 7,
+            bytes: format!("{text:<60}RINEX VERSION / TYPE").into_bytes(),
+        }
+    }
+
+    // Source: `readrnxh`, `src/rinex.c:673` (version from column 0, width 9) and `:693`
+    // (file type from column 20). The limits 2.00 to 2.99 are the rule of the readers.
+    #[test]
+    fn version_line_gives_the_version_for_the_expected_type() {
+        let line = version_line("     2.10           N: GPS NAV DATA");
+        assert_eq!(parse_version_line(&line, b'N').unwrap(), 2.10);
+        let line = version_line("     2.99           O");
+        assert_eq!(parse_version_line(&line, b'O').unwrap(), 2.99);
+    }
+
+    #[test]
+    fn version_line_errors() {
+        let line = version_line("     2.10           N: GPS NAV DATA");
+        assert!(matches!(
+            parse_version_line(&line, b'O'),
+            Err(Error::WrongFileType { found: 'N' })
+        ));
+        let line = version_line("     3.04           N");
+        assert!(matches!(
+            parse_version_line(&line, b'N'),
+            Err(Error::UnsupportedVersion { version }) if version == 3.04
+        ));
+        let line = version_line("     1.99           N");
+        assert!(matches!(
+            parse_version_line(&line, b'N'),
+            Err(Error::UnsupportedVersion { .. })
+        ));
+        let line = version_line("     abc            N");
+        assert!(matches!(
+            parse_version_line(&line, b'N'),
+            Err(Error::Header { line: 7, .. })
+        ));
+        // A blank version is an error, not 0.0.
+        let line = version_line("                    N");
+        assert!(matches!(
+            parse_version_line(&line, b'N'),
+            Err(Error::Header { line: 7, .. })
+        ));
     }
 }
