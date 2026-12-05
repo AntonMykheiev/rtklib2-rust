@@ -664,32 +664,126 @@ fn type_names_are_converted_by_version_and_system() {
     assert_eq!(sats[1].signals[1].code, Code::L1C);
 }
 
-// Source: the record rule of RR-8, decision 4 ("when two types of one kind map to the
-// same code, the first non-empty value wins"). C keeps the last value
-// (`src/rinex.c:912-926`); this test is to be replaced by the rule of finding RR-8-F6.
-#[test]
-fn first_non_empty_value_of_a_kind_wins() {
-    // The type C1 twice (a repeated name): the first non-empty value wins.
-    let text = [
+/// A header with the given version text and observation types (2 columns each).
+fn header_with_types(version: &str, types: &[&str]) -> String {
+    let names: String = types.iter().map(|t| format!("    {t}")).collect();
+    [
         header(
-            "     2.10           OBSERVATION DATA    G (GPS)",
+            &format!("     {version}           OBSERVATION DATA    G (GPS)"),
             "RINEX VERSION / TYPE",
         ),
-        header("     2    C1    C1", "# / TYPES OF OBSERV"),
+        header(&format!("{:>6}{names}", types.len()), "# / TYPES OF OBSERV"),
         header("", "END OF HEADER"),
     ]
-    .concat();
-    let both = [obs_field("5.000", ' ', ' '), obs_field("6.000", ' ', ' ')].concat();
-    let second = [obs_field("0.000", ' ', ' '), obs_field("6.000", ' ', ' ')].concat();
+    .concat()
+}
+
+// Source: `convcode` (`src/rinex.c:266`): for version 2.12 or higher GPS `C2` and `P2`
+// both give `C2W` (`src/rinex.c:286-288` and the `P2` case, `src/rinex.c:274`), so both
+// are the pseudorange of the code 2W. C chain: `set_index` gives both types the same
+// slot (`ind->pos`, `src/rinex.c:1025-1036`); `decode_obsdata` takes the path of
+// version 2.12 or higher (the first-value rule `ver<=2.11` is at `src/rinex.c:858`),
+// and its save loop writes the fields in the order of the header, a field that is not
+// zero over the one before (`src/rinex.c:912-926`); `sortobs` and `inputobs` pass the
+// value. C result: the last non-zero value. G3: C2 5.0 and P2 6.0 give 6.0; G7: C2 5.0
+// and P2 0.000 give 5.0; G8: C2 blank and P2 6.0 give 6.0. The same save loop for the
+// phase: types L2 L2 (the same code 2W): G11: 1.0 with LLI 1, then 2.0 with LLI 0 gives
+// the second value and its LLI; G19: 1.0 with LLI 1, then 0.000 with LLI 0 (an empty
+// field) keeps the first.
+#[test]
+fn last_non_empty_value_of_a_kind_wins_from_version_2_12() {
+    let pairs = |first: (&str, char), second: (&str, char)| {
+        [
+            obs_field(first.0, first.1, ' '),
+            obs_field(second.0, second.1, ' '),
+        ]
+        .concat()
+    };
+    let rows = [
+        ("G 3", pairs(("5.000", ' '), ("6.000", ' '))),
+        ("G 7", pairs(("5.000", ' '), ("0.000", ' '))),
+        ("G 8", pairs(("", ' '), ("6.000", ' '))),
+    ];
+    let text = rows.iter().fold(
+        format!(
+            "{}{}  0  3G 3G 7G 8\n",
+            header_with_types("2.12", &["C2", "P2"]),
+            epoch_time("0.0000000")
+        ),
+        |text, (_, line)| format!("{text}{line}\n"),
+    );
+    let obs = parse(&text).unwrap();
+    let pseudoranges: Vec<_> = obs.epochs[0]
+        .satellites
+        .iter()
+        .map(|s| (s.signals[0].code, s.signals[0].pseudorange))
+        .collect();
+    assert_eq!(
+        pseudoranges,
+        [
+            (Code::L2W, Some(6.0)),
+            (Code::L2W, Some(5.0)),
+            (Code::L2W, Some(6.0))
+        ]
+    );
+    // The phase of a repeated type: the last non-empty field, with its LLI.
     let text = format!(
-        "{text}{}  0  2G 3G 7\n{both}\n{second}\n",
-        epoch_time("0.0000000")
+        "{}{}  0  2G11G19\n{}\n{}\n",
+        header_with_types("2.12", &["L2", "L2"]),
+        epoch_time("0.0000000"),
+        pairs(("1.000", '1'), ("2.000", ' ')),
+        pairs(("1.000", '1'), ("0.000", ' ')),
     );
     let obs = parse(&text).unwrap();
     let sats = &obs.epochs[0].satellites;
-    assert_eq!(sats[0].signals.len(), 1);
-    assert_eq!(sats[0].signals[0].pseudorange, Some(5.0));
-    assert_eq!(sats[1].signals[0].pseudorange, Some(6.0));
+    assert_eq!(
+        (sats[0].signals[0].phase, sats[0].signals[0].lli),
+        (Some(2.0), 0)
+    );
+    assert_eq!(
+        (sats[1].signals[0].phase, sats[1].signals[0].lli),
+        (Some(1.0), 1)
+    );
+}
+
+// Known difference K8, version 2.11 or lower, two types of one code. Source: `convcode`
+// (`src/rinex.c:266`): `C5` and `P5` both give the GPS code 5X as a pseudorange (the
+// pair `C6`/`P6`, `C7`/`P7`, `C8`/`P8` for the systems that have these bands is the same).
+// C chain: `decode_obsdata` takes the path `ver<=2.11` (`src/rinex.c:858`); for a pair of
+// pseudoranges of equal priority it puts the first value in the primary slot and the
+// second in the extra slot (`NEXOBS=3`, `src/rinex.c:873`); the third-frequency branch
+// (`src/rinex.c:894-910`) does the same for slot 2; a zero value gives its place to the other one
+// (`src/rinex.c:863-868`). Positioning uses the primary slot (`satposs`, first
+// pseudorange of the satellite). C result of this file: G3 primary 5.0 (extra 6.0);
+// G7 primary 5.0 (extra none); G8 primary 6.0. This reader keeps one value: 5.0, 5.0,
+// 6.0; the extra value of C is dropped.
+#[test]
+fn k8_version_2_11_keeps_the_first_of_two_types_of_one_code() {
+    let pair = |first: &str, second: &str| {
+        [obs_field(first, ' ', ' '), obs_field(second, ' ', ' ')].concat()
+    };
+    let text = format!(
+        "{}{}  0  3G 3G 7G 8\n{}\n{}\n{}\n",
+        header_with_types("2.11", &["C5", "P5"]),
+        epoch_time("0.0000000"),
+        pair("5.000", "6.000"),
+        pair("5.000", "0.000"),
+        pair("", "6.000"),
+    );
+    let obs = parse(&text).unwrap();
+    let values: Vec<_> = obs.epochs[0]
+        .satellites
+        .iter()
+        .map(|s| (s.signals[0].code, s.signals[0].pseudorange))
+        .collect();
+    assert_eq!(
+        values,
+        [
+            (Code::L5X, Some(5.0)),
+            (Code::L5X, Some(5.0)),
+            (Code::L5X, Some(6.0))
+        ]
+    );
 }
 
 #[test]

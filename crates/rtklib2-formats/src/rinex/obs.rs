@@ -113,6 +113,11 @@ const LLI_OFFSET: usize = 14;
 /// Observation fields on one data line: 80 columns of 16. C: `j>=80`, `src/rinex.c:828`.
 const FIELDS_PER_LINE: usize = 5;
 
+/// Up to this version C keeps the first of two pseudoranges of one code in the primary
+/// slot (`ver<=2.11`, `src/rinex.c:858`); for a later version the last value wins (the
+/// save loop, `src/rinex.c:912-926`).
+const FIRST_PSEUDORANGE_WINS_UP_TO: f64 = 2.11;
+
 /// The smallest count of types or of satellites that is read. C: `n<=0` skips,
 /// `src/rinex.c:752`.
 const MIN_COUNT: f64 = 1.0;
@@ -173,8 +178,11 @@ pub struct RinexObs {
 /// header types. The names of RINEX 2 are converted to RINEX 3 codes for the system
 /// of the satellite (C: `convcode`, `src/rinex.c:266`; for example `C1` is `1C` and
 /// `P2` is `2W` for GPS). A pseudorange, phase, Doppler and strength of one code are in
-/// one signal. When two types of one kind give the same code, the first non-empty
-/// value wins. A value that is blank or 0.0 is `None` (C: `src/rinex.c:914`), so the
+/// one signal. When two types of one kind give the same code (for example `C2`
+/// and `P2` of a version 2.12 file, both `2W`), the last non-empty value wins, as in
+/// the C save loop (`src/rinex.c:912-926`); for a pseudorange in a file of version 2.11
+/// or lower the first non-empty value wins, the value of the primary slot of C
+/// (`ver<=2.11`, `src/rinex.c:858`). A value that is blank or 0.0 is `None` (C: `src/rinex.c:914`), so the
 /// choice of [`SatObs::best_pseudorange`] never takes a 0.0. The LLI is the digit of
 /// the file; C keeps only its low two bits (`src/rinex.c:834`). The signal strength
 /// digit after the value is not stored.
@@ -216,6 +224,11 @@ pub struct RinexObs {
 ///      (`src/rinex.c:924-925`, `src/rtklib.h:596-597`).
 ///   8. An epoch has no limit of satellites. C reads at most 96 (`MAXOBS`,
 ///      `src/rtklib.h:253`) and drops the rest (`src/rinex.c:765` and `:1113`).
+///   9. For version 2.11 or lower, two pseudorange types of one code (`C5` and `P5`,
+///      `C6` and `P6`, `C7` and `P7`, `C8` and `P8`, from `convcode`,
+///      `src/rinex.c:266`) give two values in C: the first in the primary slot and the
+///      second in an extra slot (`NEXOBS`, `src/rinex.c:873`). This reader keeps the
+///      first value only. Positioning in C uses the first value.
 ///
 /// # Limit of slice S2
 ///
@@ -479,6 +492,7 @@ fn read_record<R: BufRead>(
     columns: &[Option<Column>],
     first: Line,
     decode: bool,
+    first_pseudorange_wins: bool,
 ) -> Result<Vec<SignalObs>, Fail> {
     let line_count = type_count.div_ceil(FIELDS_PER_LINE).max(1);
     let mut signals: Vec<SignalObs> = Vec::new();
@@ -518,16 +532,18 @@ fn read_record<R: BufRead>(
             let Some(target) = signals.get_mut(index) else {
                 continue;
             };
-            // The first non-empty value of a kind wins.
+            // Two types of one kind and one code: the last non-empty value wins, as in
+            // the C save loop (`src/rinex.c:912-926`). Up to version 2.11 the first
+            // pseudorange wins (`src/rinex.c:858`).
             match column.kind {
-                Kind::Pseudorange if target.pseudorange.is_none() => target.pseudorange = value,
-                Kind::Phase if target.phase.is_none() && target.lli == 0 => {
+                Kind::Pseudorange if first_pseudorange_wins && target.pseudorange.is_some() => {}
+                Kind::Pseudorange => target.pseudorange = value,
+                Kind::Phase => {
                     target.phase = value;
                     target.lli = lli;
                 }
-                Kind::Doppler if target.doppler.is_none() => target.doppler = value,
-                Kind::Strength if target.snr.is_none() => target.snr = value,
-                _ => {}
+                Kind::Doppler => target.doppler = value,
+                Kind::Strength => target.snr = value,
             }
         }
     }
@@ -749,7 +765,14 @@ impl<R: BufRead> Decoder<R> {
                         .find(|(system, _)| *system == sat.system())
                 })
                 .map_or(&[][..], |(_, columns)| columns.as_slice());
-            let signals = read_record(&mut self.lines, self.names.len(), columns, first, decode)?;
+            let signals = read_record(
+                &mut self.lines,
+                self.names.len(),
+                columns,
+                first,
+                decode,
+                self.version <= FIRST_PSEUDORANGE_WINS_UP_TO,
+            )?;
             if let (true, Some(satellite)) = (decode, satellite) {
                 records.push(SatObs { satellite, signals });
             }
