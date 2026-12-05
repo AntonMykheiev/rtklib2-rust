@@ -497,3 +497,17 @@ pub fn local_testdata(relative: &str) -> PathBuf {
     );
     path
 }
+
+/// Reads the number `ng` of the single line `4 uniqgeph: ng=<int>` of a stored trace file
+/// of the folder `testdata/reference/` (for example `glo2_brdc0910_trace.txt`, task
+/// RR-48). Panics when the file or the line is missing.
+pub fn read_uniqgeph_count(relative: &str) -> usize {
+    let path = testdata("reference").join(relative);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("4 uniqgeph:"))
+        .unwrap_or_else(|| panic!("no uniqgeph line in {}", path.display()));
+    number(value_after(line, "ng="))
+}
