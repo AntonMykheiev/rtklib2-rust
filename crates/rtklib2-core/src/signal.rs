@@ -489,7 +489,7 @@ mod tests {
     }
 
     /// The same code has a different index in each system: `L1C` is band 1 (rtkcmn.c:616,
-    /// 628, 648, 662, 675, 690, 703). This replaces the S2 rule "GPS only".
+    /// 628, 648, 662, 675, 690, 703). The rule holds for every system.
     #[test]
     fn same_code_has_the_index_of_its_system() {
         let expected = [
