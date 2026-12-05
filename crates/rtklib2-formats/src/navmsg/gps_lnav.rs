@@ -192,8 +192,10 @@ const ION_VALUE_BITS: usize = 8;
 
 /// Number of semi-circles to radians: the value of pi of the GPS interface document.
 /// C: `SC2RAD`, `src/rtklib.h:90` (the same value, 3.1415926535898).
-// The value is the one of the interface document, not `std::f64::consts::PI`.
-#[allow(clippy::approx_constant)]
+#[allow(
+    clippy::approx_constant,
+    reason = "the value is the pi of the GPS interface document that C SC2RAD uses (src/rtklib.h:90), not core::f64::consts::PI"
+)]
 const SC2RAD: f64 = 3.1415926535898;
 
 /// Power of two, `2^-n`. The C code has a decimal literal of each factor
@@ -537,7 +539,10 @@ pub(crate) mod tests {
     // `src/rtklib.h:90`).
 
     /// The value of `SC2RAD` (`src/rtklib.h:90`), the pi of the GPS interface document.
-    #[allow(clippy::approx_constant)]
+    #[allow(
+        clippy::approx_constant,
+        reason = "the value is the pi of the GPS interface document that C SC2RAD uses (src/rtklib.h:90), not core::f64::consts::PI"
+    )]
     const PI_GPS: f64 = 3.1415926535898;
 
     /// Junk that is put in the six parity bits of every word. The decoder must drop it.
