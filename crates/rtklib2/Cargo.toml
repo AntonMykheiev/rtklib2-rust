@@ -1,8 +1,12 @@
 [package]
 name = "rtklib2"
-description = "The main crate of a Rust rewrite of RTKLIB, with no API yet."
+description = "The main crate of a Rust rewrite of RTKLIB: GPS single point positioning from RINEX 2 files to a .pos file."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[dependencies]
+rtklib2-core = { path = "../rtklib2-core", version = "0.1.0" }
+rtklib2-formats = { path = "../rtklib2-formats", version = "0.1.0" }
