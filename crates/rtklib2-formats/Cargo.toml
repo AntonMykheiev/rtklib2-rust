@@ -1,0 +1,11 @@
+[package]
+name = "rtklib2-formats"
+description = "RINEX and other GNSS file formats for a Rust rewrite of RTKLIB."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rtklib2-core = { path = "../rtklib2-core", version = "0.1.0" }

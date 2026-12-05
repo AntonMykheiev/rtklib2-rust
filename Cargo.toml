@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/rtklib2", "crates/rtklib2-core"]
+members = ["crates/rtklib2", "crates/rtklib2-core", "crates/rtklib2-formats"]
 resolver = "3"
 
 [workspace.package]
