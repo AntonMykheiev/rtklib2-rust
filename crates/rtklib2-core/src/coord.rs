@@ -35,6 +35,16 @@ pub(crate) fn dot2(a: &[f64], b: &[f64]) -> f64 {
     a[0] * b[0] + a[1] * b[1]
 }
 
+/// Sum of products in the order of the C `matmul`: starts at 0.0 and adds the
+/// terms one by one. C: `d=0.0; d+=A[..]*B[..]`, `src/rtkcmn.c:1203-1215`.
+fn sum_products(terms: impl Iterator<Item = f64>) -> f64 {
+    let mut d = 0.0;
+    for t in terms {
+        d += t;
+    }
+    d
+}
+
 /// Euclidean norm. The sum runs from the last element to the first, as in C:
 /// `norm` and `dot`, `src/rtkcmn.c:1057` and `1071`.
 pub(crate) fn norm(a: &[f64]) -> f64 {
@@ -135,12 +145,8 @@ pub fn enu_rotation(pos: &[f64; 3]) -> [[f64; 3]; 3] {
 pub fn ecef_to_enu(pos: &[f64; 3], r: &[f64; 3]) -> [f64; 3] {
     let m = enu_rotation(pos);
     let mut e = [0.0; 3];
-    for (i, row) in m.iter().enumerate() {
-        let mut d = 0.0;
-        for x in 0..3 {
-            d += row[x] * r[x];
-        }
-        e[i] = d;
+    for (out, row) in e.iter_mut().zip(&m) {
+        *out = sum_products(row.iter().zip(r).map(|(a, b)| a * b));
     }
     e
 }
@@ -156,24 +162,16 @@ pub fn covariance_to_enu(pos: &[f64; 3], p: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
     let e = enu_rotation(pos);
     // EP = E * P
     let mut ep = [[0.0; 3]; 3];
-    for j in 0..3 {
-        for i in 0..3 {
-            let mut d = 0.0;
-            for x in 0..3 {
-                d += e[i][x] * p[x][j];
-            }
-            ep[i][j] = d;
+    for (ep_row, e_row) in ep.iter_mut().zip(&e) {
+        for (j, out) in ep_row.iter_mut().enumerate() {
+            *out = sum_products(e_row.iter().zip(p).map(|(a, p_row)| a * p_row[j]));
         }
     }
     // Q = EP * E'
     let mut q = [[0.0; 3]; 3];
-    for j in 0..3 {
-        for i in 0..3 {
-            let mut d = 0.0;
-            for x in 0..3 {
-                d += ep[i][x] * e[j][x];
-            }
-            q[i][j] = d;
+    for (q_row, ep_row) in q.iter_mut().zip(&ep) {
+        for (out, e_row) in q_row.iter_mut().zip(&e) {
+            *out = sum_products(ep_row.iter().zip(e_row).map(|(a, b)| a * b));
         }
     }
     q
@@ -303,9 +301,9 @@ mod tests {
             [PI / 2.0, 1.0, 0.0],
         ] {
             let m = enu_rotation(&pos);
-            for i in 0..3 {
-                for j in 0..3 {
-                    let d: f64 = (0..3).map(|k| m[i][k] * m[j][k]).sum();
+            for (i, ri) in m.iter().enumerate() {
+                for (j, rj) in m.iter().enumerate() {
+                    let d: f64 = ri.iter().zip(rj).map(|(a, b)| a * b).sum();
                     let want = if i == j { 1.0 } else { 0.0 };
                     assert!((d - want).abs() < 1e-15, "rows {i} {j} at {pos:?}");
                 }
@@ -332,9 +330,9 @@ mod tests {
             [-80.0 * D2R, -170.0 * D2R, 0.0],
         ] {
             let q = covariance_to_enu(&pos, &id);
-            for i in 0..3 {
-                for j in 0..3 {
-                    assert!((q[i][j] - id[i][j]).abs() < 1e-15, "{i} {j}");
+            for (i, (q_row, id_row)) in q.iter().zip(&id).enumerate() {
+                for (j, (a, b)) in q_row.iter().zip(id_row).enumerate() {
+                    assert!((a - b).abs() < 1e-15, "{i} {j}");
                 }
             }
         }

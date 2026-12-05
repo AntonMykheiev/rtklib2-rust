@@ -26,8 +26,8 @@ pub fn geometric_distance(rs: &[f64; 3], rr: &[f64; 3]) -> Option<(f64, [f64; 3]
         return None;
     }
     let mut e = [0.0; 3];
-    for i in 0..3 {
-        e[i] = rs[i] - rr[i];
+    for (out, (s, r)) in e.iter_mut().zip(rs.iter().zip(rr)) {
+        *out = s - r;
     }
     let r = norm(&e);
     for x in e.iter_mut() {
