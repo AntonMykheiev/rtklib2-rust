@@ -2,7 +2,10 @@
 
 //! Observation signal codes (RINEX 3.04 observation codes).
 
-use crate::consts::{FREQL1, FREQL2, FREQL5};
+use crate::consts::{
+    DFRQ1_GLO, DFRQ2_GLO, FREQ1_CMP, FREQ1_GLO, FREQ1A_GLO, FREQ2_CMP, FREQ2_GLO, FREQ2A_GLO,
+    FREQ3_CMP, FREQ3_GLO, FREQE5AB, FREQE5B, FREQL1, FREQL2, FREQL5, FREQL6, FREQS,
+};
 use crate::sat::System;
 use core::fmt;
 
@@ -10,9 +13,60 @@ use core::fmt;
 /// C: `14` in `getcodepri`, `src/rtkcmn.c:839`.
 const TOP_PRIORITY: u8 = 14;
 
-/// Attribute letters of the GPS codes of each frequency index, best first.
-/// C: row 0 (GPS) of `codepris`, `src/rtkcmn.c:269-271`. The indexes 3 to 5 are empty.
-const GPS_PRIORITY: [&str; 3] = ["CPYWMNSLX", "CPYWMNDLSX", "IQX"];
+/// Number of frequency indexes in a row of `codepris`. C: `MAXFREQ`, `src/rtklib.h:101`.
+const MAX_FREQ: usize = 6;
+
+/// Attribute letters of the codes of each system and frequency index, best first.
+/// C: `codepris`, `src/rtkcmn.c:269-278`. The rows are in the order of the C table
+/// (GPS, GLONASS, Galileo, QZSS, SBAS, BeiDou, NavIC); `priority_row` gives the row of
+/// a system. An empty text means that no code of that index has a priority.
+const CODE_PRIORITIES: [[&str; MAX_FREQ]; 7] = [
+    // GPS, src/rtkcmn.c:271
+    ["CPYWMNSLX", "CPYWMNDLSX", "IQX", "", "", ""],
+    // GLONASS, src/rtkcmn.c:272
+    ["CPABX", "CPABX", "IQX", "", "", ""],
+    // Galileo, src/rtkcmn.c:273
+    ["CABXZ", "XIQ", "XIQ", "ABCXZ", "IQX", ""],
+    // QZSS, src/rtkcmn.c:274
+    ["CLSXZBE", "LSX", "IQXDPZ", "LSXEZ", "", ""],
+    // SBAS, src/rtkcmn.c:275
+    ["C", "IQX", "", "", "", ""],
+    // BeiDou, src/rtkcmn.c:276
+    ["IQX", "IQXDPZ", "DPX", "IQXDPZA", "DPXSLZAN", "DPX"],
+    // NavIC, src/rtkcmn.c:277
+    ["ABCX", "ABCX", "DPX", "", "", ""],
+];
+
+/// The row of `CODE_PRIORITIES` of a system. C: the `switch` of `getcodepri`,
+/// `src/rtkcmn.c:820-829`: GPS 0, GLONASS 1, Galileo 2, QZSS 3, SBAS 4, BeiDou 5, NavIC 6.
+fn priority_row(system: System) -> usize {
+    match system {
+        System::Gps => 0,
+        System::Glonass => 1,
+        System::Galileo => 2,
+        System::Qzss => 3,
+        System::Sbas => 4,
+        System::BeiDou => 5,
+        System::Navic => 6,
+    }
+}
+
+/// The lowest channel number of a GLONASS satellite that `code2freq_GLO` accepts.
+/// C: `fcn<-7`, `src/rtkcmn.c:629` and `633`.
+const GLONASS_MIN_CHANNEL: i32 = -7;
+
+/// The highest channel number of a GLONASS satellite that `code2freq_GLO` accepts.
+/// C: `fcn>6`, `src/rtkcmn.c:629` and `633`.
+const GLONASS_MAX_CHANNEL: i32 = 6;
+
+/// The carrier of a code in a system, before the channel number is known.
+#[derive(Clone, Copy)]
+enum Carrier {
+    /// One frequency (Hz) for every satellite.
+    Fixed(f64),
+    /// GLONASS FDMA: `base + step * channel` (Hz). C: `FREQn_GLO+DFRQn_GLO*fcn`.
+    Fdma { base: f64, step: f64 },
+}
 
 /// Makes the enum `Code` and the functions that depend on the table `obscodes`.
 macro_rules! codes {
@@ -83,43 +137,140 @@ impl Code {
         Code::ALL.iter().copied().find(|c| c.rinex() == code)
     }
 
-    /// The frequency index and the carrier frequency (Hz) of a GPS code, from the
-    /// band digit of the RINEX code. C: `code2freq_GPS`, `src/rtkcmn.c:611`.
-    fn gps_frequency(self) -> Option<(usize, f64)> {
-        match self.rinex().as_bytes().first()? {
-            b'1' => Some((0, FREQL1)),
-            b'2' => Some((1, FREQL2)),
-            b'5' => Some((2, FREQL5)),
-            _ => None,
+    /// The frequency index and the carrier of the code, from the band digit of the
+    /// RINEX code. C: `code2freq_GPS` (`src/rtkcmn.c:611`), `code2freq_GLO` (`:623`),
+    /// `code2freq_GAL` (`:643`), `code2freq_QZS` (`:657`), `code2freq_SBS` (`:670`),
+    /// `code2freq_BDS` (`:681`) and `code2freq_IRN` (`:696`).
+    fn carrier(self, system: System) -> Option<(usize, Carrier)> {
+        let band = *self.rinex().as_bytes().first()?;
+        let fixed = |index: usize, frequency: f64| Some((index, Carrier::Fixed(frequency)));
+        match system {
+            System::Gps => match band {
+                b'1' => fixed(0, FREQL1),
+                b'2' => fixed(1, FREQL2),
+                b'5' => fixed(2, FREQL5),
+                _ => None,
+            },
+            System::Glonass => match band {
+                // G1 and G2 need the channel number: src/rtkcmn.c:628-635.
+                b'1' => Some((
+                    0,
+                    Carrier::Fdma {
+                        base: FREQ1_GLO,
+                        step: DFRQ1_GLO,
+                    },
+                )),
+                b'2' => Some((
+                    1,
+                    Carrier::Fdma {
+                        base: FREQ2_GLO,
+                        step: DFRQ2_GLO,
+                    },
+                )),
+                b'3' => fixed(2, FREQ3_GLO),
+                b'4' => fixed(0, FREQ1A_GLO),
+                b'6' => fixed(1, FREQ2A_GLO),
+                _ => None,
+            },
+            System::Galileo => match band {
+                b'1' => fixed(0, FREQL1),
+                b'7' => fixed(1, FREQE5B),
+                b'5' => fixed(2, FREQL5),
+                b'6' => fixed(3, FREQL6),
+                b'8' => fixed(4, FREQE5AB),
+                _ => None,
+            },
+            System::Qzss => match band {
+                b'1' => fixed(0, FREQL1),
+                b'2' => fixed(1, FREQL2),
+                b'5' => fixed(2, FREQL5),
+                b'6' => fixed(3, FREQL6),
+                _ => None,
+            },
+            System::Sbas => match band {
+                b'1' => fixed(0, FREQL1),
+                b'5' => fixed(1, FREQL5),
+                _ => None,
+            },
+            System::BeiDou => match band {
+                b'2' => fixed(0, FREQ1_CMP),
+                b'7' => fixed(1, FREQ2_CMP),
+                b'5' => fixed(2, FREQL5),
+                b'6' => fixed(3, FREQ3_CMP),
+                b'1' => fixed(4, FREQL1),
+                b'8' => fixed(5, FREQE5AB),
+                _ => None,
+            },
+            System::Navic => match band {
+                b'5' => fixed(0, FREQL5),
+                b'9' => fixed(1, FREQS),
+                b'1' => fixed(2, FREQL1),
+                _ => None,
+            },
         }
     }
 
-    /// The index of the carrier frequency of the code in the system: 0 is L1, 1 is
-    /// L2, 2 is L5 for GPS. C: `code2idx`, `src/rtkcmn.c:722`.
+    /// The index of the carrier frequency of the code in the system. C: `code2idx`,
+    /// `src/rtkcmn.c:722`.
+    ///
+    /// | System | 0 | 1 | 2 | 3 | 4 | 5 |
+    /// | --- | --- | --- | --- | --- | --- | --- |
+    /// | GPS | L1 | L2 | L5 | | | |
+    /// | GLONASS | G1, G1a | G2, G2a | G3 | | | |
+    /// | Galileo | E1 | E5b | E5a | E6 | E5ab | |
+    /// | QZSS | L1 | L2 | L5 | L6 | | |
+    /// | SBAS | L1 | L5 | | | | |
+    /// | BeiDou | B1I | B2b | B2a | B3 | B1C | B2ab |
+    /// | NavIC | L5 | S | L1 | | | |
     ///
     /// A code of a band that the system does not have (for example `L7Q` for GPS)
-    /// gives `None`.
-    ///
-    /// Slice S2 covers GPS only. For every other system the result is `None`; slice
-    /// S3 adds them in this function.
+    /// gives `None`. C returns -1. For GLONASS the index does not depend on the channel
+    /// number: C calls `code2freq_GLO` with channel 0 (`src/rtkcmn.c:728`).
     pub fn frequency_index(self, system: System) -> Option<usize> {
-        match system {
-            System::Gps => self.gps_frequency().map(|(index, _)| index),
-            _ => None,
-        }
+        self.carrier(system).map(|(index, _)| index)
     }
 
     /// The carrier frequency (Hz) of the code in the system. C: `code2freq`,
     /// `src/rtkcmn.c:744`. `None` replaces the C result `0.0`.
-    /// A code of a band that the system does not have (for example `L7Q` for GPS)
-    /// gives `None`.
     ///
-    /// Slice S2 covers GPS only. For every other system the result is `None`; slice
-    /// S3 adds them in this function.
+    /// A code of a band that the system does not have (for example `L7Q` for GPS)
+    /// gives `None`. GLONASS bands 1 and 2 (FDMA) also give `None`, because the
+    /// frequency depends on the channel number of the satellite: use
+    /// [`Code::glonass_frequency`] for them. The other GLONASS bands (3, 4 and 6) have one
+    /// frequency and are answered here.
     pub fn frequency(self, system: System) -> Option<f64> {
-        match system {
-            System::Gps => self.gps_frequency().map(|(_, frequency)| frequency),
-            _ => None,
+        match self.carrier(system)? {
+            (_, Carrier::Fixed(frequency)) => Some(frequency),
+            (_, Carrier::Fdma { .. }) => None,
+        }
+    }
+
+    /// The carrier frequency (Hz) of a GLONASS code for a satellite with the given
+    /// channel number. C: `code2freq_GLO`, `src/rtkcmn.c:623-641`, called with this
+    /// channel by `code2freq` (`src/rtkcmn.c:750`).
+    ///
+    /// Bands 1 and 2 give `FREQ1_GLO + DFRQ1_GLO * channel` and
+    /// `FREQ2_GLO + DFRQ2_GLO * channel`, and need a channel from -7 to 6; another
+    /// channel gives `None` (C returns -1 and the frequency stays `0.0`,
+    /// `src/rtkcmn.c:629` and `633`). Bands 3, 4 and 6 do not use the channel, so any
+    /// value gives the same frequency. Other bands give `None`.
+    ///
+    /// ```
+    /// use rtklib2_core::signal::Code;
+    ///
+    /// assert_eq!(Code::L1C.glonass_frequency(0), Some(1.60200E9));
+    /// assert_eq!(Code::L1C.glonass_frequency(7), None);
+    /// assert_eq!(Code::L3I.glonass_frequency(100), Some(1.202025E9));
+    /// ```
+    pub fn glonass_frequency(self, channel: i32) -> Option<f64> {
+        match self.carrier(System::Glonass)? {
+            (_, Carrier::Fixed(frequency)) => Some(frequency),
+            (_, Carrier::Fdma { base, step }) => {
+                if !(GLONASS_MIN_CHANNEL..=GLONASS_MAX_CHANNEL).contains(&channel) {
+                    return None;
+                }
+                Some(base + step * f64::from(channel))
+            }
         }
     }
 
@@ -127,19 +278,15 @@ impl Code {
     /// number is better. C: `getcodepri` without options, `src/rtkcmn.c:814-839`.
     /// The best listed code has 14 and each next one has one less.
     ///
+    /// The letters of each system and frequency index are the table `codepris`
+    /// (`src/rtkcmn.c:269-278`); the earlier the letter, the higher the priority.
     /// `None` replaces the C result `0` for a code that the table does not list
     /// and for a code with no frequency in the system. The code options of C
     /// (`-GL1C`) are not supported.
-    ///
-    /// Slice S2 covers GPS only. For every other system the result is `None`; slice
-    /// S3 adds them in this function.
     pub fn priority(self, system: System) -> Option<u8> {
         let index = self.frequency_index(system)?;
         let attribute = char::from(*self.rinex().as_bytes().get(1)?);
-        let letters = match system {
-            System::Gps => GPS_PRIORITY.get(index)?,
-            _ => return None,
-        };
+        let letters = CODE_PRIORITIES.get(priority_row(system))?.get(index)?;
         let position = u8::try_from(letters.find(attribute)?).ok()?;
         TOP_PRIORITY.checked_sub(position)
     }
@@ -157,8 +304,8 @@ mod tests {
     use super::*;
 
     // Source of all expected values: reference/RTKLIB-EX/src/rtkcmn.c, table
-    // `obscodes` (259-268), `codepris` (269-277), `code2freq_GPS` (611-619),
-    // and the RINEX 3.04 observation codes.
+    // `obscodes` (259-268), `codepris` (269-277), `code2freq_GPS` (611-619) and the
+    // other `code2freq_*` functions (623-706), and the RINEX 3.04 observation codes.
 
     /// rtkcmn.c:259-268 obscodes, entries 1 to 70 (entry 0 is the empty text).
     const OBSCODES: [&str; 70] = [
@@ -261,20 +408,245 @@ mod tests {
         assert_eq!(Code::L5D.priority(System::Gps), None);
     }
 
-    /// Slice S2 covers GPS only: the other systems give `None`.
+    /// One row per `case` line of the `code2freq_*` functions, rtkcmn.c:611-706:
+    /// (system, C line, band digit, frequency index, fixed frequency in Hz). The
+    /// frequency of a GLONASS band 1 or 2 is `None` here: it needs a channel
+    /// (rtkcmn.c:629 and 633). The frequencies are the literals of rtklib.h:103-119.
+    const CASES: [(System, u32, char, usize, Option<f64>); 28] = [
+        (System::Gps, 616, '1', 0, Some(1.57542E9)),
+        (System::Gps, 617, '2', 1, Some(1.22760E9)),
+        (System::Gps, 618, '5', 2, Some(1.17645E9)),
+        (System::Glonass, 628, '1', 0, None),
+        (System::Glonass, 632, '2', 1, None),
+        (System::Glonass, 636, '3', 2, Some(1.202025E9)),
+        (System::Glonass, 637, '4', 0, Some(1.600995E9)),
+        (System::Glonass, 638, '6', 1, Some(1.248060E9)),
+        (System::Galileo, 648, '1', 0, Some(1.57542E9)),
+        (System::Galileo, 649, '7', 1, Some(1.20714E9)),
+        (System::Galileo, 650, '5', 2, Some(1.17645E9)),
+        (System::Galileo, 651, '6', 3, Some(1.27875E9)),
+        (System::Galileo, 652, '8', 4, Some(1.191795E9)),
+        (System::Qzss, 662, '1', 0, Some(1.57542E9)),
+        (System::Qzss, 663, '2', 1, Some(1.22760E9)),
+        (System::Qzss, 664, '5', 2, Some(1.17645E9)),
+        (System::Qzss, 665, '6', 3, Some(1.27875E9)),
+        (System::Sbas, 675, '1', 0, Some(1.57542E9)),
+        (System::Sbas, 676, '5', 1, Some(1.17645E9)),
+        (System::BeiDou, 686, '2', 0, Some(1.561098E9)),
+        (System::BeiDou, 687, '7', 1, Some(1.20714E9)),
+        (System::BeiDou, 688, '5', 2, Some(1.17645E9)),
+        (System::BeiDou, 689, '6', 3, Some(1.26852E9)),
+        (System::BeiDou, 690, '1', 4, Some(1.57542E9)),
+        (System::BeiDou, 691, '8', 5, Some(1.191795E9)),
+        (System::Navic, 701, '5', 0, Some(1.17645E9)),
+        (System::Navic, 702, '9', 1, Some(2.492028E9)),
+        (System::Navic, 703, '1', 2, Some(1.57542E9)),
+    ];
+
+    const ALL_SYSTEMS: [System; 7] = [
+        System::Gps,
+        System::Glonass,
+        System::Galileo,
+        System::Qzss,
+        System::Sbas,
+        System::BeiDou,
+        System::Navic,
+    ];
+
+    /// Every code of every system against the rows of `CASES`: the band of a row gives its
+    /// index and frequency; a code of any other band gives nothing (rtkcmn.c:620, 640,
+    /// 654, 667, 678, 693, 705: `return -1`).
     #[test]
-    fn other_systems_give_none_in_s2() {
-        for system in [
-            System::Glonass,
-            System::Galileo,
-            System::Qzss,
-            System::BeiDou,
-            System::Navic,
-            System::Sbas,
-        ] {
-            assert_eq!(Code::L1C.frequency_index(system), None);
-            assert_eq!(Code::L1C.frequency(system), None);
-            assert_eq!(Code::L1C.priority(system), None);
+    fn code2freq_table_every_system() {
+        for system in ALL_SYSTEMS {
+            let mut checked = 0;
+            for code in Code::ALL.iter().copied() {
+                let band = code.rinex().chars().next().unwrap();
+                let row = CASES.iter().find(|r| r.0 == system && r.2 == band);
+                match row {
+                    Some(&(_, line, _, index, frequency)) => {
+                        assert_eq!(
+                            code.frequency_index(system),
+                            Some(index),
+                            "{system:?} {code} rtkcmn.c:{line}"
+                        );
+                        assert_eq!(
+                            code.frequency(system),
+                            frequency,
+                            "{system:?} {code} rtkcmn.c:{line}"
+                        );
+                        checked += 1;
+                    }
+                    None => {
+                        assert_eq!(code.frequency_index(system), None, "{system:?} {code}");
+                        assert_eq!(code.frequency(system), None, "{system:?} {code}");
+                        assert_eq!(code.priority(system), None, "{system:?} {code}");
+                    }
+                }
+            }
+            assert!(checked > 0, "{system:?}");
         }
+    }
+
+    /// The same code has a different index in each system: `L1C` is band 1 (rtkcmn.c:616,
+    /// 628, 648, 662, 675, 690, 703). This replaces the S2 rule "GPS only".
+    #[test]
+    fn same_code_has_the_index_of_its_system() {
+        let expected = [
+            (System::Gps, 0, Some(1.57542E9)),
+            (System::Glonass, 0, None),
+            (System::Galileo, 0, Some(1.57542E9)),
+            (System::Qzss, 0, Some(1.57542E9)),
+            (System::Sbas, 0, Some(1.57542E9)),
+            (System::BeiDou, 4, Some(1.57542E9)),
+            (System::Navic, 2, Some(1.57542E9)),
+        ];
+        for (system, index, frequency) in expected {
+            assert_eq!(Code::L1C.frequency_index(system), Some(index), "{system:?}");
+            assert_eq!(Code::L1C.frequency(system), frequency, "{system:?}");
+        }
+        // Band 5 is index 2 for GPS, 1 for SBAS and 0 for NavIC (rtkcmn.c:618, 676, 701).
+        assert_eq!(Code::L5Q.frequency_index(System::Gps), Some(2));
+        assert_eq!(Code::L5Q.frequency_index(System::Sbas), Some(1));
+        assert_eq!(Code::L5Q.frequency_index(System::Navic), Some(0));
+    }
+
+    /// GLONASS bands 1 and 2: `FREQ + DFRQ * channel` for -7..=6 (rtkcmn.c:629-635),
+    /// `None` for 7 and -8 (return -1, the frequency stays 0.0). Literals of rtklib.h:110-113.
+    #[test]
+    fn glonass_frequency_by_channel() {
+        for (code, base, step) in [
+            (Code::L1C, 1.60200E9, 0.56250E6),
+            (Code::L1P, 1.60200E9, 0.56250E6),
+            (Code::L2C, 1.24600E9, 0.43750E6),
+            (Code::L2P, 1.24600E9, 0.43750E6),
+        ] {
+            for channel in -7..=6 {
+                assert_eq!(
+                    code.glonass_frequency(channel),
+                    Some(base + step * f64::from(channel)),
+                    "{code} channel {channel}"
+                );
+            }
+            for channel in [-8, 7, i32::MIN, i32::MAX] {
+                assert_eq!(code.glonass_frequency(channel), None, "{code} {channel}");
+            }
+            // The channel is needed: no channel-free frequency (rtkcmn.c:629, 633).
+            assert_eq!(code.frequency(System::Glonass), None);
+        }
+        // Spot values: channel -7 and 6 of G1 (rtklib.h:110-111).
+        assert_eq!(
+            Code::L1C.glonass_frequency(-7),
+            Some(1.60200E9 - 7.0 * 0.56250E6)
+        );
+        assert_eq!(
+            Code::L1C.glonass_frequency(6),
+            Some(1.60200E9 + 6.0 * 0.56250E6)
+        );
+        assert_eq!(Code::L2C.glonass_frequency(0), Some(1.24600E9));
+    }
+
+    /// Bands 3, 4 and 6 ignore the channel (rtkcmn.c:636-638); other bands have no
+    /// GLONASS frequency (rtkcmn.c:640).
+    #[test]
+    fn glonass_frequency_ignores_channel_for_other_bands() {
+        for channel in [-8, -7, 0, 6, 7, 1000] {
+            assert_eq!(Code::L3I.glonass_frequency(channel), Some(1.202025E9));
+            assert_eq!(Code::L4A.glonass_frequency(channel), Some(1.600995E9));
+            assert_eq!(Code::L6A.glonass_frequency(channel), Some(1.248060E9));
+            assert_eq!(Code::L5I.glonass_frequency(channel), None);
+            assert_eq!(Code::L7Q.glonass_frequency(channel), None);
+        }
+        assert_eq!(Code::L3I.frequency(System::Glonass), Some(1.202025E9));
+    }
+
+    /// One row per line of `codepris`, rtkcmn.c:271-277: (system, C line, frequency index,
+    /// band digits of the index, letters). Band digits come from `CASES` (the bands of
+    /// that index); the letters are copied from the C line.
+    const PRIORITY_ROWS: [(System, u32, usize, &str, &str); 26] = [
+        (System::Gps, 271, 0, "1", "CPYWMNSLX"),
+        (System::Gps, 271, 1, "2", "CPYWMNDLSX"),
+        (System::Gps, 271, 2, "5", "IQX"),
+        (System::Glonass, 272, 0, "14", "CPABX"),
+        (System::Glonass, 272, 1, "26", "CPABX"),
+        (System::Glonass, 272, 2, "3", "IQX"),
+        (System::Galileo, 273, 0, "1", "CABXZ"),
+        (System::Galileo, 273, 1, "7", "XIQ"),
+        (System::Galileo, 273, 2, "5", "XIQ"),
+        (System::Galileo, 273, 3, "6", "ABCXZ"),
+        (System::Galileo, 273, 4, "8", "IQX"),
+        (System::Qzss, 274, 0, "1", "CLSXZBE"),
+        (System::Qzss, 274, 1, "2", "LSX"),
+        (System::Qzss, 274, 2, "5", "IQXDPZ"),
+        (System::Qzss, 274, 3, "6", "LSXEZ"),
+        (System::Sbas, 275, 0, "1", "C"),
+        (System::Sbas, 275, 1, "5", "IQX"),
+        (System::BeiDou, 276, 0, "2", "IQX"),
+        (System::BeiDou, 276, 1, "7", "IQXDPZ"),
+        (System::BeiDou, 276, 2, "5", "DPX"),
+        (System::BeiDou, 276, 3, "6", "IQXDPZA"),
+        (System::BeiDou, 276, 4, "1", "DPXSLZAN"),
+        (System::BeiDou, 276, 5, "8", "DPX"),
+        (System::Navic, 277, 0, "5", "ABCX"),
+        (System::Navic, 277, 1, "9", "ABCX"),
+        (System::Navic, 277, 2, "1", "DPX"),
+    ];
+
+    /// For every row: each letter of the string gives 14 minus its position, every other
+    /// code of the bands of that index gives `None` (rtkcmn.c:839).
+    #[test]
+    fn priority_follows_codepris_strings() {
+        for (system, line, index, bands, letters) in PRIORITY_ROWS {
+            let mut listed = 0;
+            for code in Code::ALL.iter().copied() {
+                let mut chars = code.rinex().chars();
+                let (band, letter) = (chars.next().unwrap(), chars.next().unwrap());
+                if !bands.contains(band) {
+                    continue;
+                }
+                assert_eq!(
+                    code.frequency_index(system),
+                    Some(index),
+                    "{system:?} {code}"
+                );
+                let expected = letters
+                    .find(letter)
+                    .map(|position| 14 - u8::try_from(position).unwrap());
+                assert_eq!(
+                    code.priority(system),
+                    expected,
+                    "{system:?} {code} rtkcmn.c:{line}"
+                );
+                listed += usize::from(expected.is_some());
+            }
+            // Every letter of a string that is a real code was checked: the count is the
+            // number of letters that make a code with the band digits of the row.
+            let codes = letters
+                .chars()
+                .flat_map(|l| bands.chars().map(move |b| format!("{b}{l}")))
+                .filter(|text| Code::from_rinex(text).is_some())
+                .count();
+            assert_eq!(listed, codes, "{system:?} index {index} rtkcmn.c:{line}");
+        }
+    }
+
+    /// Two codes of one band where a reversed order would pick the other one (R5). The
+    /// Galileo E5b string is "XIQ" (rtkcmn.c:273), the GPS L5 string is "IQX" (rtkcmn.c:271):
+    /// the same three letters rank in a different order.
+    #[test]
+    fn priority_order_differs_between_systems() {
+        assert!(Code::L7X.priority(System::Galileo) > Code::L7I.priority(System::Galileo));
+        assert!(Code::L7I.priority(System::Galileo) > Code::L7Q.priority(System::Galileo));
+        assert!(Code::L5I.priority(System::Gps) > Code::L5Q.priority(System::Gps));
+        assert!(Code::L5Q.priority(System::Gps) > Code::L5X.priority(System::Gps));
+        // BeiDou B2a "DPX" (rtkcmn.c:276): D is best, X is last.
+        assert_eq!(Code::L5D.priority(System::BeiDou), Some(14));
+        assert_eq!(Code::L5X.priority(System::BeiDou), Some(12));
+        // Letter `P` of band 1 is in the GPS string (13) but not in the Galileo string.
+        assert_eq!(Code::L1P.priority(System::Gps), Some(13));
+        assert_eq!(Code::L1P.priority(System::Galileo), None);
+        // GLONASS G1 "CPABX": A is better than X (rtkcmn.c:272).
+        assert_eq!(Code::L1A.priority(System::Glonass), Some(12));
+        assert_eq!(Code::L1X.priority(System::Glonass), Some(10));
     }
 }
