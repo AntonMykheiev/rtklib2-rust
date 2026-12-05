@@ -762,12 +762,14 @@ fn health_values_come_from_the_file() {
 // `readrnxnavb`: `nglo = ver >= 3.05 ? 19 : 15` (`src/rinex.c:1414`) and `decode_geph`
 // (`src/rinex.c:1352-1357`): `flags = (int)data[15]`, `dtaun = data[16]`, `sva = data[17]`
 // and `svh |= ((int)data[18]) << 1`. The versions 3.04 and 3.05 are the two sides of the
-// test. Health 4 and the extension 1 give 4 | (1 << 1) = 6.
+// test. Health 4 and the extension 1 give 4 | (1 << 1) = 6. Every value of the record
+// differs (health 4, channel 5, age 2, flags 3, accuracy 7, extension 1), so a swap of two
+// columns changes an assert.
 #[test]
 fn glonass_record_of_3_05_has_5_lines_and_of_3_04_has_4() {
     let toc = "2026 10 27 00 15 00";
     let mut values305 = glonass_values(173250.0, 4.0, 5.0);
-    values305.extend([3.0, 2.5e-9, 4.0, 1.0]);
+    values305.extend([3.0, 2.5e-9, 7.0, 1.0]);
     let text305 = [
         header3("3.05"),
         record3("R03", toc, &values305),
@@ -781,7 +783,7 @@ fn glonass_record_of_3_05_has_5_lines_and_of_3_04_has_4() {
     assert_eq!(geph.svh, 4 | (1 << 1));
     assert_eq!(geph.flags, Some(3));
     assert_eq!(geph.dtaun, Some(2.5e-9));
-    assert_eq!(geph.sva, Some(4));
+    assert_eq!(geph.sva, Some(7));
     assert_eq!(geph.channel, 5);
     assert_eq!(geph.age, 2);
 
@@ -810,13 +812,13 @@ fn glonass_record_of_3_05_has_5_lines_and_of_3_04_has_4() {
 }
 
 // Rule 7, the rounding of the time of clock (C `decode_geph`, `src/rinex.c:1325-1327`):
-// `toc = gpst2time(week, floor((tow+450.0)/900.0)*900)`, taken as UTC, and `toe =
-// utc2gpst(toc)`, with 18 leap seconds in 2026. 00:07:29 gives tow +449+450 = 899 -> 0,
+// `toc=gpst2time(week,floor((tow+450.0)/900.0)*900);`, taken as UTC, and
+// `geph->toe=utc2gpst(toc);`, with 18 leap seconds in 2026. 00:07:29 gives tow +449+450 = 899 -> 0,
 // so 00:00:00 UTC and 00:00:18 GPST; 00:07:30 gives 900 -> 00:15:00 UTC and 00:15:18 GPST.
-// The time of the frame, a time of the week in RINEX 3: `fmod(data[2], 86400)` (`:1331`):
+// The time of the frame, a time of the week in RINEX 3: `fmod(data[2],86400.0)` (`:1331`):
 // 173250 gives 450 s of the day of `toc` (the day is Tuesday, `dow` 2), so 00:07:30 UTC,
-// 00:07:48 GPST (`tof`, 1332-1336). `iode` is `(int)(fmod(tow+10800,86400)/900+0.5)`
-// (`:1339`) uses the tow of the file time before the rounding: 173249 s (00:07:29) gives
+// 00:07:48 GPST (`tof`, 1332-1336). `iode` is `(int)(fmod(tow+10800.0,86400.0)/900.0+0.5)`
+// (`:1339`) and uses the tow of the file time before the rounding: 173249 s (00:07:29) gives
 // (10800 + 173249) mod 86400 = 11249 s, 11249/900 = 12.4989, +0.5 = 12.9989, cast 12; 00:07:30
 // gives 11250/900 = 12.5, +0.5 = 13.
 #[test]
@@ -947,7 +949,7 @@ fn sbas_records_are_read_over() {
 
 // Rule 7: RINEX 2 `N` PRN 95 is the QZSS satellite with the PRN 195 (`93<=prn&&prn<=97`,
 // `satno(SYS_QZS,prn+100)`, `src/rinex.c:1441-1442`); `decode_eph` handles QZSS as GPS. The
-// PRNs 92 and 98 are not in the extension: `satno(SYS_GPS, prn)` is 0 and the record is read
+// PRNs 92 and 98 are not in the extension: `satno(SYS_GPS,prn)` is 0 and the record is read
 // over.
 #[test]
 fn rinex2_prn_95_is_qzss_195() {
@@ -1065,6 +1067,25 @@ fn beidou_times_are_14_s_later_in_gps_time() {
             tgd2: -1.4e-9
         }
     );
+
+    // C31 has AODE = AODC = 1 and TGD1 = TGD2, so a swap of the columns data[3] and data[28]
+    // or of data[25] and data[26] would not show. The record C09 (lines 17237 to 17244, toc
+    // 2026 10 27 16 00 00 BDT) has data[3] = 1 (AODE), data[28] = 9 (AODC), data[25] =
+    // -1.04e-8 (TGD1) and data[26] = 2.6e-9 (TGD2): all four differ.
+    assert!(stored_lines()[17236].starts_with("C09 2026 10 27 16 00 00"));
+    let c09 = kepler_of(
+        nav,
+        sat(System::BeiDou, 9),
+        [2026.0, 10.0, 27.0, 16.0, 0.0, 14.0],
+    );
+    assert_eq!((c09.iode, c09.iodc), (1, 9));
+    assert_eq!(
+        c09.group_delay,
+        GroupDelay::BeiDou {
+            tgd1: -1.04e-8,
+            tgd2: 2.6e-9
+        }
+    );
 }
 
 // Rule 7: QZSS and NavIC, by hand from the stored file. J02 (lines 77 to 84, toc 01:00:00):
@@ -1111,6 +1132,200 @@ fn qzss_and_navic_records_map_their_values() {
     assert_eq!(g13.group_delay, GroupDelay::Tgd(-8.381903171539e-9));
 }
 
+// Rule 7: every column of a Kepler record that a system maps has its own value, so that a
+// swap of two columns cannot pass. Text records, one per system, expected values by hand
+// from `decode_eph` (`src/rinex.c:1222-1297`, printed before). The stored records have
+// equal values in some pairs (J02: flag, URA index and health are 1; C31 and C09: URA
+// index and health are 0; G13: flag, URA index and health are 0), so this test checks the
+// pairs that they leave open. The URA index is `uraindex(13.0)` = 5: `ura_eph[4]` = 9.65 is
+// below 13.0 and `ura_eph[5]` = 13.65 is not (`src/rinex.c:209-214`), `sisa_index(3.12)` =
+// 107 (as in the Galileo test). The input is: data[3] 11, data[20] 2, data[22] 1, data[23]
+// 13.0, data[24] 4 (QZSS 7, Galileo 99), data[25] 2.5e-9, data[26] 777 (BeiDou and Galileo
+// 3.5e-9), data[28] 6 (QZSS 1 -> fit 4, BeiDou AODC 22, NavIC 6). NavIC has data[20],
+// data[22], data[26] and data[28] non-zero in the text; C reads none of them
+// (`src/rinex.c:1288-1297`), so code, flag, IODC and fit stay 0.
+#[test]
+fn kepler_columns_have_their_own_value_in_every_system() {
+    let toc = "2026 10 27 00 00 00";
+    let record = |id: &str, week: f64, edits: &[(usize, f64)]| {
+        let mut values = vec![0.0; 31];
+        values[10] = 5153.78; // sqrt(A)
+        values[11] = 172800.0; // toes
+        values[21] = week;
+        values[27] = 172818.0; // transmission time
+        for (index, value) in edits {
+            values[*index] = *value;
+        }
+        record3(id, toc, &values)
+    };
+    let text = [
+        header3("3.04"),
+        // GPS: IODE 11, code 2, flag 1, URA index 5, health 4, TGD, IODC 777, fit 6.
+        record(
+            "G07",
+            2442.0,
+            &[
+                (3, 11.0),
+                (20, 2.0),
+                (22, 1.0),
+                (23, 13.0),
+                (24, 4.0),
+                (25, 2.5e-9),
+                (26, 777.0),
+                (28, 6.0),
+            ],
+        ),
+        // QZSS: the same, health 7 and data[28] = 1 -> fit 4.
+        record(
+            "J02",
+            2442.0,
+            &[
+                (3, 11.0),
+                (20, 2.0),
+                (22, 1.0),
+                (23, 13.0),
+                (24, 7.0),
+                (25, 2.5e-9),
+                (26, 777.0),
+                (28, 1.0),
+            ],
+        ),
+        // Galileo: IODnav 11, data source 2, SISA 3.12 -> 107, health 99, BGD 2.5e-9 and
+        // 3.5e-9. Flag and IODC stay 0 although data[22] and [28] are non-zero.
+        record(
+            "E11",
+            2442.0,
+            &[
+                (3, 11.0),
+                (20, 2.0),
+                (22, 1.0),
+                (23, 3.12),
+                (24, 99.0),
+                (25, 2.5e-9),
+                (26, 3.5e-9),
+                (28, 6.0),
+            ],
+        ),
+        // BeiDou: AODE 11, URA index 5, health 4, TGD1 2.5e-9, TGD2 3.5e-9, AODC 22.
+        record(
+            "C12",
+            1086.0,
+            &[
+                (3, 11.0),
+                (20, 2.0),
+                (22, 1.0),
+                (23, 13.0),
+                (24, 4.0),
+                (25, 2.5e-9),
+                (26, 3.5e-9),
+                (28, 22.0),
+            ],
+        ),
+        // NavIC: IODEC 11, URA index 5, health 4, TGD 2.5e-9. Four columns that C ignores
+        // are non-zero.
+        record(
+            "I05",
+            2442.0,
+            &[
+                (3, 11.0),
+                (20, 2.0),
+                (22, 1.0),
+                (23, 13.0),
+                (24, 4.0),
+                (25, 2.5e-9),
+                (26, 777.0),
+                (28, 6.0),
+            ],
+        ),
+    ]
+    .concat();
+    let nav = parse(&text).expect("file reads");
+    assert_eq!(nav.ephemerides().len(), 5);
+    let find = |satellite: Satellite| {
+        nav.ephemerides()
+            .iter()
+            .find(|e| e.satellite == satellite)
+            .unwrap_or_else(|| panic!("no record of {satellite}"))
+    };
+
+    let gps = find(sat(System::Gps, 7));
+    assert_eq!((gps.iode, gps.iodc, gps.code, gps.flag), (11, 777, 2, 1));
+    assert_eq!((gps.sva, gps.svh, gps.fit), (5, 4, 6.0));
+    assert_eq!(gps.group_delay, GroupDelay::Tgd(2.5e-9));
+
+    let qzss = find(sat(System::Qzss, 194));
+    assert_eq!(
+        (qzss.iode, qzss.iodc, qzss.code, qzss.flag),
+        (11, 777, 2, 1)
+    );
+    assert_eq!((qzss.sva, qzss.svh, qzss.fit), (5, 7, 4.0));
+    assert_eq!(qzss.group_delay, GroupDelay::Tgd(2.5e-9));
+
+    let galileo = find(sat(System::Galileo, 11));
+    assert_eq!((galileo.iode, galileo.iodc, galileo.code), (11, 0, 2));
+    assert_eq!((galileo.flag, galileo.sva, galileo.svh), (0, 107, 99));
+    assert_eq!(galileo.fit, 0.0);
+    assert_eq!(
+        galileo.group_delay,
+        GroupDelay::Galileo {
+            e1_e5a: 2.5e-9,
+            e1_e5b: 3.5e-9
+        }
+    );
+
+    let beidou = find(sat(System::BeiDou, 12));
+    assert_eq!((beidou.iode, beidou.iodc), (11, 22));
+    assert_eq!((beidou.code, beidou.flag, beidou.fit), (0, 0, 0.0));
+    assert_eq!((beidou.sva, beidou.svh), (5, 4));
+    assert_eq!(
+        beidou.group_delay,
+        GroupDelay::BeiDou {
+            tgd1: 2.5e-9,
+            tgd2: 3.5e-9
+        }
+    );
+
+    let navic = find(sat(System::Navic, 5));
+    assert_eq!(navic.iode, 11);
+    assert_eq!(
+        (navic.iodc, navic.code, navic.flag, navic.fit),
+        (0, 0, 0, 0.0)
+    );
+    assert_eq!((navic.sva, navic.svh), (5, 4));
+    assert_eq!(navic.group_delay, GroupDelay::Tgd(2.5e-9));
+}
+
+// Rule 7: every column of a GLONASS record has its own value (the stored record R22 has
+// equal values in the acceleration y and z, in health and in age). C `decode_geph`
+// (`src/rinex.c:1341-1350`): taun = -data[0], gamn = data[1], x, y, z = data[3], [7], [11],
+// velocity data[4], [8], [12], acceleration data[5], [9], [13], each times 1e3, svh =
+// data[6], channel = data[10], age = data[14]. Input: -1.5e-4, 3.0e-12, frame time,
+// x 1.1e4, 1.2, 1.3e-9, health 3, y 2.2e4, 2.3, 2.4e-9, channel 7, z 3.3e4, 3.4, 3.5e-9,
+// age 9.
+#[test]
+fn glonass_columns_have_their_own_value() {
+    let values = [
+        -1.5e-4, 3.0e-12, 173250.0, 1.1e4, 1.2, 1.3e-9, 3.0, 2.2e4, 2.3, 2.4e-9, 7.0, 3.3e4, 3.4,
+        3.5e-9, 9.0,
+    ];
+    let text = [
+        header3("3.04"),
+        record3("R05", "2026 10 27 00 15 00", &values),
+    ]
+    .concat();
+    let nav = parse(&text).expect("file reads");
+    let geph = &nav.glonass_ephemerides()[0];
+    assert_eq!(geph.satellite, sat(System::Glonass, 5));
+    assert_eq!(geph.position, [1.1e4 * 1e3, 2.2e4 * 1e3, 3.3e4 * 1e3]);
+    assert_eq!(geph.velocity, [1.2 * 1e3, 2.3 * 1e3, 3.4 * 1e3]);
+    assert_eq!(
+        geph.acceleration,
+        [1.3e-9 * 1e3, 2.4e-9 * 1e3, 3.5e-9 * 1e3]
+    );
+    assert_eq!((geph.taun, geph.gamn), (1.5e-4, 3.0e-12));
+    assert_eq!((geph.svh, geph.channel, geph.age), (3, 7, 9));
+}
+
 // Rule 7: two files (a RINEX 2 `N` file with GPS and a RINEX 2 `G` file with GLONASS) give
 // the records of both after `Navigation::merge`, in the order of the files as C reads them.
 #[test]
@@ -1128,7 +1343,7 @@ fn two_files_are_merged() {
 }
 
 // The versions on each side of every C test of the navigation reader: `ver>=3.0`
-// (`src/rinex.c:1421`, `:1425`), `ver>=3.05` (`:1414`, `:1352`), `ver<=2.99` (`:1331`; the
+// (`src/rinex.c:1421`, `:1425`), `ver >= 3.05` (`:1414`, `:1352`), `ver<=2.99` (`:1331`; the
 // `ver >= 3.04` of `readrnxh`, `:675`, decides only where the clock file type is read).
 // A version between 2.99 and 3.00 is an error (D9: C would read the RINEX 2 layout with the
 // RINEX 3 time rule), and so are RINEX 4 and a version below 2.00.
@@ -1238,6 +1453,27 @@ fn file_types_and_the_system_letter() {
             "{kind}"
         );
     }
+    // A RINEX 2 `N` file with the system letter E or J has the satellite id as well:
+    // `ver>=3.0||sys==SYS_GAL||sys==SYS_QZS` (`src/rinex.c:1421`) is true for these letters.
+    for (letter, id, expected) in [
+        ("E", "E05", sat(System::Galileo, 5)),
+        ("J", "J02", sat(System::Qzss, 194)),
+    ] {
+        let nav = parse(&with_id(&format!("N: GPS NAV DATA     {letter}"), id)).expect("N file");
+        assert_eq!(nav.ephemerides().len(), 1, "letter {letter}");
+        assert_eq!(nav.ephemerides()[0].satellite, expected, "letter {letter}");
+    }
+    // A RINEX 2 `N` file with the system letter S (SBAS) has the PRN and records of 15
+    // values: C reads them into `seph`, this reader reads them over (D10). The record is a
+    // 4 line record with the PRN 1 and no error follows.
+    let sbas = record_text(
+        " 1 05  4  2  0  0  0.0",
+        3,
+        &glonass_values(900.0, 0.0, 1.0),
+    );
+    let text = [header("2.11", "N: SBAS NAV DATA    S"), sbas].concat();
+    let nav = parse(&text).expect("SBAS file reads");
+    assert!(nav.ephemerides().is_empty() && nav.glonass_ephemerides().is_empty());
     // RINEX 2 N file with the system letter M: records are read and not kept.
     let mixed = [header("2.11", "N: GPS NAV DATA     M"), gps.clone()].concat();
     let nav = parse(&mixed).expect("file reads");
@@ -1251,6 +1487,32 @@ fn file_types_and_the_system_letter() {
         .concat();
         assert_eq!(parse(&text).expect("file reads").ephemerides().len(), 1);
     }
+}
+
+// K5, the wide side: `Satellite::from_str` skips blanks before the system letter, C does
+// not. The id ` G5` of a RINEX 3 record is G05 here. In C `satid2no` runs `sscanf(id,
+// "%c%d",&code,&prn)` (`src/rtkcmn.c:487`): `%c` reads the blank, `%d` fails on `G`, so it
+// returns 0 and the record is dropped. The record length comes from the first character of
+// the id (`src/rinex.c:1428`): a blank selects `SYS_GPS`, so C reads 31 values for ` R5`
+// too, while this reader reads the GLONASS length of R05.
+#[test]
+fn blank_before_the_system_letter_is_read_here_and_dropped_in_c() {
+    let gps = [header3("3.04"), g13_record(" G5")].concat();
+    let nav = parse(&gps).expect("file reads");
+    assert_eq!(nav.ephemerides().len(), 1);
+    assert_eq!(nav.ephemerides()[0].satellite, sat(System::Gps, 5));
+    let toc = "2026 10 27 00 15 00";
+    let glonass = [
+        header3("3.04"),
+        record3(" R5", toc, &glonass_values(173250.0, 0.0, 5.0)),
+    ]
+    .concat();
+    let nav = parse(&glonass).expect("file reads");
+    assert_eq!(nav.glonass_ephemerides().len(), 1);
+    assert_eq!(
+        nav.glonass_ephemerides()[0].satellite,
+        sat(System::Glonass, 5)
+    );
 }
 
 // Bad input never panics (R6): short lines, values that do not parse, a record cut off at
