@@ -437,7 +437,7 @@ pub fn parse_multi_trace_extract(text: &str) -> MultiTraceExtract {
     let mut rest = String::new();
     for line in text.lines() {
         if line.starts_with("4 uniqgeph:") {
-            uniqgeph = Some(number(value_after(line, "ng=")));
+            uniqgeph = Some(uniqgeph_of_line(line));
         } else {
             rest.push_str(line);
             rest.push('\n');
@@ -498,6 +498,12 @@ pub fn local_testdata(relative: &str) -> PathBuf {
     path
 }
 
+/// The number `ng` of a line `4 uniqgeph: ng=<int>` of a stored trace. The one owner of
+/// this parse.
+fn uniqgeph_of_line(line: &str) -> usize {
+    number(value_after(line, "ng="))
+}
+
 /// Reads the number `ng` of the single line `4 uniqgeph: ng=<int>` of a stored trace file
 /// of the folder `testdata/reference/` (for example `glo2_brdc0910_trace.txt`, task
 /// RR-48). Panics when the file or the line is missing.
@@ -509,5 +515,5 @@ pub fn read_uniqgeph_count(relative: &str) -> usize {
         .lines()
         .find(|line| line.starts_with("4 uniqgeph:"))
         .unwrap_or_else(|| panic!("no uniqgeph line in {}", path.display()));
-    number(value_after(line, "ng="))
+    uniqgeph_of_line(line)
 }
