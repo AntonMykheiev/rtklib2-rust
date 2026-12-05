@@ -558,13 +558,14 @@ fn bytes_that_are_not_utf8_never_panic() {
 }
 
 // Source: C reads the time of clock of a line that starts a record from `buff+3`
-// (`src/rinex.c:1447`). For a blank line of 3 or more columns `fgets` puts the line end
-// at column 3 or later, so C reads "\n" (`str2time` copies up to the NUL, `src/rtkcmn.c:1600`),
-// `sscanf` finds fewer than 6 numbers and `str2time` fails; C skips the line and goes on
-// (`src/rinex.c:1447-1449`). Both blank lines here have 3 columns, so C agrees. A line of
-// fewer than 3 columns is not tested: `buff` is a local array of `readrnxnavb`
-// (`src/rinex.c:1406`) with a new call for each record (`src/rinex.c:1544`), so C reads
-// a buffer that is not set. A last line without a line end: C `fgets` gives the text
+// (`src/rinex.c:1447`). For a blank line of 2 or more columns `fgets` puts the line end
+// at column 2 or later, so C reads an empty text or "\n" (`str2time` copies up to the NUL,
+// `src/rtkcmn.c:1600`), `sscanf` finds fewer than 6 numbers and `str2time` fails; C skips
+// the line and goes on (`src/rinex.c:1447-1449`). Both blank lines here have 3 columns,
+// so C agrees. A line of fewer than 2 columns (0 or 1) is not tested: `buff` is a local
+// array of `readrnxnavb` (`src/rinex.c:1406`) with a new call for each record
+// (`src/rinex.c:1543`), and `buff+3` lies behind the NUL, so C reads a buffer that is
+// not set. A last line without a line end: C `fgets` gives the text
 // without `\n`, and the field of the value 28 starts at the NUL, so it reads 0.0
 // (`src/rtkcmn.c:1583-1591`).
 #[test]

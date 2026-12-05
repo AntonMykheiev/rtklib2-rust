@@ -29,7 +29,7 @@ const POLAR_AXIS_R2: f64 = 1e-12;
 /// first step is at most about 42.9 km (`v * e2` with `v` at most 6399594 m, the
 /// radius of curvature at the pole, gives 42.84 km). For `|r|` of 52.2 km or more
 /// the factor is at most 0.818 (`e2 * RE_WGS84` is 42697.7 m, divided by 52200 m),
-/// and 42.9 km * 0.818^99 is 0.098 mm, below `HEIGHT_ITER_TOL` (0.1 mm), so the C
+/// and 42.9 km * 0.818^99 is 0.0989 mm, below `HEIGHT_ITER_TOL` (0.1 mm), so the C
 /// loop ends within 100 rounds (a derived, sufficient bound). At the surface the
 /// factor is about 0.0067 and 5 rounds are enough. Nearer to the centre of the Earth the C loop can
 /// need many more rounds (about 1300 for `[43000, 0, 1]`) and the result of this
