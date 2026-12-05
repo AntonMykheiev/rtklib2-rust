@@ -8,8 +8,8 @@
 //! reader.
 
 use super::{
-    FILE_TYPE_COLUMN, LAST_VERSION, Line, Lines, field, header_label, is_blank, label_has,
-    parse_number, parse_time, parse_version_line_up_to,
+    FIRST_VERSION_3, LAST_VERSION, Line, Lines, field, file_type_letter, header_label, is_blank,
+    label_has, parse_number, parse_satellite, parse_time, parse_version_line_up_to, system_letter,
 };
 use crate::Error;
 use rtklib2_core::atmos::Klobuchar;
@@ -32,18 +32,9 @@ const SBAS_FILE_TYPE: u8 = b'H';
 const QZSS_FILE_TYPE: u8 = b'J';
 const GALILEO_FILE_TYPE: u8 = b'L';
 
-/// Column of the satellite system letter of `RINEX VERSION / TYPE`. C: `sc=buff[40]`,
-/// `src/rinex.c:694`.
-const SYSTEM_COLUMN: usize = 40;
-
 /// Last RINEX version that the reader accepts. A later version (RINEX 4) gives
 /// [`Error::UnsupportedVersion`] (known difference D9).
 const LAST_NAV_VERSION: f64 = 3.05;
-
-/// First RINEX 3 version. C: `ver>=3.0` selects the RINEX 3 layout of a record
-/// (`src/rinex.c:1421` and `:1425`). A version between 2.99 and 3.00 is not a version of
-/// the standard and gives [`Error::UnsupportedVersion`] (known difference D9).
-const FIRST_VERSION_3: f64 = 3.0;
 
 /// First version whose GLONASS record has 5 lines. C: `ver>=3.05`, `src/rinex.c:1414`
 /// (the record length) and `:1352` (the extra values).
@@ -555,11 +546,9 @@ fn system_of_letter(letter: u8) -> Option<System> {
 /// type and the system) and `:720-727`, `readrnxfp`, `src/rinex.c:1667-1671` (the system
 /// of the other file types).
 fn read_version_line(line: &Line) -> Result<Layout, Error> {
-    let file_type = line.bytes.get(FILE_TYPE_COLUMN).copied().unwrap_or(b' ');
+    let file_type = file_type_letter(&line.bytes);
     let system = match file_type {
-        NAVIGATION_FILE_TYPE => {
-            system_of_letter(line.bytes.get(SYSTEM_COLUMN).copied().unwrap_or(b' '))
-        }
+        NAVIGATION_FILE_TYPE => system_of_letter(system_letter(&line.bytes)),
         GLONASS_FILE_TYPE => Some(System::Glonass),
         SBAS_FILE_TYPE => Some(System::Sbas),
         QZSS_FILE_TYPE => Some(System::Qzss),
@@ -571,9 +560,6 @@ fn read_version_line(line: &Line) -> Result<Layout, Error> {
         }
     };
     let version = parse_version_line_up_to(line, file_type, LAST_NAV_VERSION)?;
-    if version > LAST_VERSION && version < FIRST_VERSION_3 {
-        return Err(Error::UnsupportedVersion { version });
-    }
     Ok(Layout {
         version,
         file_type,
@@ -664,15 +650,6 @@ fn read_line_values(
     Ok(())
 }
 
-/// The satellite of a record id of 3 characters. C: `satid2no`, `src/rtkcmn.c:475`; see
-/// the known difference K5 of [`read_nav`].
-fn satellite_of_id(line: &Line) -> Option<Satellite> {
-    std::str::from_utf8(field(&line.bytes, 0, ID_WIDTH))
-        .ok()?
-        .parse()
-        .ok()
-}
-
 /// The system that C gives to a RINEX 3 record whose satellite is not known: the letter
 /// `S` is SBAS, `R` GLONASS and any other letter GPS (the Kepler length). C:
 /// `src/rinex.c:1428`.
@@ -723,7 +700,7 @@ fn read_record<R: BufRead>(
     let has_id =
         layout.is_version_3() || matches!(layout.system, Some(System::Galileo | System::Qzss));
     let (satellite, system, column) = if has_id {
-        let satellite = satellite_of_id(first);
+        let satellite = parse_satellite(field(&first.bytes, 0, ID_WIDTH));
         let system = if layout.is_version_3() {
             Some(satellite.map_or_else(|| system_of_unknown_id(first), Satellite::system))
         } else {
