@@ -294,8 +294,10 @@ pub(crate) struct Fields<'a> {
 }
 
 // Some methods are used only by the tasks of the later UBX messages (see `ubx/mod.rs`).
-// `allow`, not `expect`: this lint fires on stable 1.100 but not on Rust 1.89 (CI run
-// 47534946401), and an unfulfilled `expect` is an error with `-D warnings`.
+// `allow`, not `expect`: an unfulfilled `expect` is an error with `-D warnings`, and the
+// set of unused methods changes with each of these tasks. The attribute is under
+// `cfg_attr(not(test), ...)`: the test build has no `allow`, so a test must use every
+// helper.
 #[cfg_attr(
     not(test),
     allow(dead_code, reason = "used by the later UBX message tasks")
@@ -414,19 +416,16 @@ impl<'a> Fields<'a> {
 }
 
 /// Writer of a payload: little-endian fields one after the other (3.3).
-// `allow`, not `expect`: this lint fires on stable 1.100 but not on Rust 1.89 (CI run
-// 47534946401), and an unfulfilled `expect` is an error with `-D warnings`.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "used by the later UBX message tasks")
-)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PayloadWriter {
     data: Vec<u8>,
 }
 
-// `allow`, not `expect`: this lint fires on stable 1.100 but not on Rust 1.89 (CI run
-// 47534946401), and an unfulfilled `expect` is an error with `-D warnings`.
+// Some methods are used only by tests and by the tasks of the later UBX messages.
+// `allow`, not `expect`: an unfulfilled `expect` is an error with `-D warnings`, and the
+// set of unused methods changes with each of these tasks. The attribute is under
+// `cfg_attr(not(test), ...)`: the test build has no `allow`, so a test must use every
+// helper.
 #[cfg_attr(
     not(test),
     allow(dead_code, reason = "used by the later UBX message tasks")
@@ -654,13 +653,14 @@ mod tests {
     const NMEA_LINE: &[u8] = b"$GNGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M*47\r\n";
 
     /// Bytes of the shape of an RTCM 3 frame: 0xD3, 6 bits reserved and a 10-bit
-    /// length (here 4), then bytes that stand for payload and CRC. The reader does
-    /// not read RTCM 3. The bytes hold a lone 0xb5 (index 3, followed by 0x3e) and a
-    /// false start `b5 62 01 02 ff ff` (indexes 6 to 11, length 0xffff above the limit).
-    /// By hand: no byte is part of a frame, so all 15 bytes are skipped, and the false
-    /// start counts `too_long` once; the lone 0xb5 counts nothing but its own byte.
+    /// length (here 9), then 9 bytes of payload and 3 bytes of CRC, so 15 bytes in all.
+    /// The reader does not read RTCM 3. The bytes hold a lone 0xb5 (index 3, followed by
+    /// 0x3e) and a false start `b5 62 01 02 ff ff` (indexes 6 to 11, length 0xffff above
+    /// the limit). By hand: no byte is part of a frame, so all 15 bytes are skipped, and
+    /// the false start counts `too_long` once; the lone 0xb5 counts nothing but its own
+    /// byte.
     const RTCM_SHAPED: [u8; 15] = [
-        0xd3, 0x00, 0x04, 0xb5, 0x3e, 0xd7, 0xb5, 0x62, 0x01, 0x02, 0xff, 0xff, 0x11, 0x22, 0x33,
+        0xd3, 0x00, 0x09, 0xb5, 0x3e, 0xd7, 0xb5, 0x62, 0x01, 0x02, 0xff, 0xff, 0x11, 0x22, 0x33,
     ];
 
     // Source: ticket decision 4 (bytes outside frames count as `skipped_bytes`).
