@@ -238,11 +238,11 @@ mod tests {
 
     #[test]
     fn baud_field_starts_with_the_library_default() {
-        let text = SerialSettings::default().baud_rate.to_string();
-        assert_eq!(
-            parse_baud_rate(&text),
-            Ok(SerialSettings::default().baud_rate)
-        );
+        // `new` lists the ports but opens none.
+        let panel = ConnectionPanel::new();
+        let default = SerialSettings::default().baud_rate;
+        assert_eq!(panel.baud_text, default.to_string());
+        assert_eq!(parse_baud_rate(&panel.baud_text), Ok(default));
     }
 
     #[test]
