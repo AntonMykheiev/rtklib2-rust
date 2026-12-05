@@ -193,13 +193,15 @@ impl FromStr for Satellite {
     /// - a sign (`"G+5"`, `"+5"`): the C `%d` accepts it (`src/rtkcmn.c:480` and
     ///   `487`);
     /// - a number that does not fit: the C `%d` has undefined behavior;
-    /// - the letter `L` (LEO), which is not supported (C: `src/rtkcmn.c:496`).
     ///
     /// Wider than C: blanks before the system letter are skipped (`"  G05"`). C gives
     /// an error, because `%c` reads the first blank (`src/rtkcmn.c:487`).
     ///
-    /// The empty text, a text of blanks, an unknown letter and a PRN outside the range
-    /// of the system also give [`Error::InvalidSatellite`], as in C.
+    /// The empty text, a text of blanks, an unknown letter, a PRN outside the range of
+    /// the system and the letter `L` (LEO, not supported) also give
+    /// [`Error::InvalidSatellite`], as in C. The reference build has no `ENALEO`, so
+    /// `MINPRNLEO` and `MAXPRNLEO` are 0 (`src/rtklib.h:237-238`) and `satno` rejects
+    /// every LEO number (`src/rtkcmn.c:400` and `421`).
     fn from_str(s: &str) -> Result<Satellite, Error> {
         let s = s.trim_matches(is_c_space);
         let first = s.chars().next().ok_or(Error::InvalidSatellite)?;
@@ -310,7 +312,7 @@ mod tests {
         assert_eq!("202".parse(), Ok(sat(System::Qzss, 202)));
     }
 
-    /// rtkcmn.c:475-501 satid2no (Rust and C agree): `L01` is LEO (not supported), `X01` is no system,
+    /// rtkcmn.c:475-501 satid2no (Rust and C agree): `L01` is LEO (not enabled in the reference build, rtklib.h:237-238, so `satno` returns 0, rtkcmn.c:421), `X01` is no system,
     /// "" does not scan, `G33` is outside the GPS range.
     #[test]
     fn parse_rejected_ids() {
@@ -339,8 +341,13 @@ mod tests {
             "G-1",
             "g05",
             "é",
-            // C `isspace` in the "C" locale does not know these: `%d` stops at the
-            // first byte (0xC2), and `%c%d` then fails on the next byte.
+            // C `isspace` in the "C" locale does not know U+00A0 and U+2003, so they
+            // are not blanks. Rust and C both reject:
+            // - "\u{a0}G05": the first `%d` stops at the byte 0xC2; `%c` reads 0xC2
+            //   and `%d` fails on the next byte 0xA0.
+            // - "\u{2003}5": the same with the first byte 0xE2 (next byte 0x80).
+            // - "G\u{a0}5": the first `%d` stops at 'G'; `%c` reads 'G' and `%d`
+            //   fails on the byte 0xC2.
             "\u{a0}G05",
             "\u{2003}5",
             "G\u{a0}5",
@@ -388,28 +395,41 @@ mod tests {
         // C: error, because the first `%d` fails on 'G' and then `%c` reads the
         // first blank and `%d` fails on 'G' (`sscanf` returns 1, not 2).
         // Rust: GPS 5, K5 (blanks before the system letter are skipped).
-        for id in ["  G05", " G05", "\tG05"] {
+        for id in [
+            "  G05", " G05", "\tG05", "\nG05", "\u{b}G05", "\u{c}G05", "\rG05",
+        ] {
             assert_eq!(id.parse::<Satellite>(), Ok(sat(System::Gps, 5)), "{id:?}");
         }
+        // C: GPS 5. The first `%d` fails on 'G'; `%c` reads 'G', `%d` reads "05" and
+        // ignores the two bytes 0xC2 0xA0 (U+00A0). Rust: error, K5 (no trailing
+        // text; U+00A0 is not a blank for Rust either).
+        assert_eq!(
+            "G05\u{a0}".parse::<Satellite>(),
+            Err(Error::InvalidSatellite)
+        );
+        // C: GPS 5. The first `%d` reads "5" and ignores the bytes 0xC2 0x85
+        // (U+0085). Rust: error, K5 (no trailing text).
+        assert_eq!("5\u{85}".parse::<Satellite>(), Err(Error::InvalidSatellite));
     }
 
     /// Blanks are the ASCII whitespace of C `isspace` in the "C" locale: space,
-    /// `\t`, `\n`, `\v`, `\f`, `\r`. Other Unicode whitespace is not a blank.
+    /// `\t`, `\n`, `\v`, `\f`, `\r`. Other Unicode whitespace is not a blank. Only
+    /// cases where Rust and C agree are here; the others are in
+    /// `parse_differences_from_c`.
     #[test]
     fn parse_skips_only_c_whitespace() {
-        let gps5 = sat(System::Gps, 5);
-        for id in [
-            " G05", "\tG05", "\nG05", "\u{b}G05", "\u{c}G05", "\rG05", "G05 \r\n",
-        ] {
-            assert_eq!(id.parse::<Satellite>(), Ok(gps5), "{id:?}");
+        // C: GPS 5. The first `%d` skips the blanks, reads "5" and ignores the rest.
+        for id in ["\t5\n", "\u{b}5\u{c}", "\r5 "] {
+            assert_eq!(id.parse::<Satellite>(), Ok(sat(System::Gps, 5)), "{id:?}");
         }
-        for id in [
-            "\u{a0}G05",
-            "G05\u{a0}",
-            "G\u{2003}5",
-            "\u{3000}5",
-            "5\u{85}",
-        ] {
+        // C: GPS 5. `%c` reads 'G', `%d` skips the blanks and reads "05"; the blanks
+        // after the number are ignored.
+        assert_eq!("G \t\u{b}\u{c}05 \r\n".parse(), Ok(sat(System::Gps, 5)));
+        // C: error. U+2003 (bytes 0xE2 0x80 0x83) is no blank for `isspace`, so the
+        // first `%d` fails at 0xE2 and `%d` after `%c` fails at 0x80; for "G\u{2003}5"
+        // `%d` fails at 0xE2 after `%c` has read 'G'.
+        // U+3000 (bytes 0xE3 0x80 0x80) is the same. Rust: error.
+        for id in ["G\u{2003}5", "\u{3000}5"] {
             assert_eq!(
                 id.parse::<Satellite>(),
                 Err(Error::InvalidSatellite),
