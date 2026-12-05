@@ -383,6 +383,80 @@ pub fn compare_pos_line(solution: &Solution, line: &PosLine) -> PosDifference {
     }
 }
 
+// Helpers of the multi-system data set STR1 (task RR-52). The format of the extract
+// `testdata/reference/spp_multi_str1_trace.txt` is the one of `parse_trace_extract` and
+// the extra line `4 uniqgeph: ng=`; see `testdata/reference/commands.txt`, section 9.
+
+/// First C satellite number of each system, minus one: the number of the satellite with
+/// the PRN `MINPRN` of the system is this value plus one (R17 of the task RR-50;
+/// `satno`, `src/rtkcmn.c:398-430`).
+const C_NUMBER_GLONASS_BASE: u8 = 32;
+const C_NUMBER_GALILEO_BASE: u8 = 59;
+const C_NUMBER_QZSS_BASE: u8 = 95;
+const C_NUMBER_BEIDOU_BASE: u8 = 105;
+const C_NUMBER_NAVIC_BASE: u8 = 155;
+/// The number of an SBAS satellite is its PRN plus this value (R17).
+const C_NUMBER_SBAS_OFFSET: u8 = 50;
+/// The C number of the last NavIC satellite (`NSATGPS` ... `NSATIRN` summed, R17).
+const C_NUMBER_LAST_NAVIC: u8 = 169;
+/// The PRN that the library gives to the first QZSS satellite (`MINPRNQZS`, 193).
+const QZSS_PRN_BASE: u8 = 192;
+
+/// The satellite of a C satellite number (the number in the lines `4 satposs`), or
+/// `None` for a number without a satellite. The numbers follow R17: GPS PRN; GLONASS 32
+/// plus slot; Galileo 59 plus PRN; QZSS 95 plus the number of `Jnn` (J01 is 96); BeiDou
+/// 105 plus PRN; NavIC 155 plus PRN; SBAS PRN minus 50.
+pub fn satellite_of_c_number(number: u8) -> Option<rtklib2_core::sat::Satellite> {
+    use rtklib2_core::sat::{Satellite, System};
+    let (system, prn) = match number {
+        0 => return None,
+        1..=32 => (System::Gps, number),
+        33..=59 => (System::Glonass, number - C_NUMBER_GLONASS_BASE),
+        60..=95 => (System::Galileo, number - C_NUMBER_GALILEO_BASE),
+        96..=105 => (System::Qzss, QZSS_PRN_BASE + (number - C_NUMBER_QZSS_BASE)),
+        106..=155 => (System::BeiDou, number - C_NUMBER_BEIDOU_BASE),
+        156..=C_NUMBER_LAST_NAVIC => (System::Navic, number - C_NUMBER_NAVIC_BASE),
+        _ => (System::Sbas, number.checked_sub(C_NUMBER_SBAS_OFFSET)?),
+    };
+    Satellite::new(system, prn).ok()
+}
+
+/// The extract of the trace of a multi-system run: the lines of `TraceExtract` and the
+/// number `ng` of the line `4 uniqgeph`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultiTraceExtract {
+    /// The lines that `parse_trace_extract` reads.
+    pub extract: TraceExtract,
+    /// `ng` of the line `4 uniqgeph`.
+    pub uniqgeph: usize,
+}
+
+/// Parses the text of `testdata/reference/spp_multi_str1_trace.txt`.
+pub fn parse_multi_trace_extract(text: &str) -> MultiTraceExtract {
+    let mut uniqgeph = None;
+    let mut rest = String::new();
+    for line in text.lines() {
+        if line.starts_with("4 uniqgeph:") {
+            uniqgeph = Some(number(value_after(line, "ng=")));
+        } else {
+            rest.push_str(line);
+            rest.push('\n');
+        }
+    }
+    MultiTraceExtract {
+        extract: parse_trace_extract(&rest),
+        uniqgeph: uniqgeph.expect("uniqgeph line"),
+    }
+}
+
+/// Reads `testdata/reference/spp_multi_str1_trace.txt` and parses it.
+pub fn read_multi_trace_extract() -> MultiTraceExtract {
+    let path = testdata("reference").join("spp_multi_str1_trace.txt");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    parse_multi_trace_extract(&text)
+}
+
 /// Name of the environment variable with the absolute path of the local test data
 /// folder (rule "Local data (Q3)" of the GUI epic).
 pub const LOCAL_TESTDATA_VARIABLE: &str = "RTKLIB2_LOCAL_TESTDATA";
