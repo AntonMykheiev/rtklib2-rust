@@ -30,6 +30,24 @@ community as open source. This project would not exist without that work.
 Many thanks also to rtklibexplorer and to the contributors of RTKLIB-EX for
 their work on the fork.
 
+## Programs
+
+`rtklib2-gui` is a desktop program for u-blox receivers. It shows the fix, the
+signals, the sky, a dashboard, the device and the messages. It records the bytes
+that it reads to a file, and it reads and changes the configuration of the
+receiver. It is a program, not part of the library, and it is not published on
+crates.io.
+
+Start it with `cargo run -p rtklib2-gui --release`. It needs Rust 1.95 or newer.
+
+The program is built and its tests run on Linux, macOS and Windows, each on x86-64
+and ARM64. It was tried with a u-blox ZED-F9P (HPG 1.32) over USB on macOS: the
+connection, the fix and sky views, the dashboard and device views, and the
+recording of the bytes. The configuration screen is checked by unit tests. Its
+writes to the BBR and Flash layers, the return to defaults and the resets have not
+been tried on a receiver. No other receiver and no other system with a receiver was
+checked.
+
 ## License
 
 This project is under the BSD 2-Clause License. See the file `LICENSE`.

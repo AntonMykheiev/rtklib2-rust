@@ -15,7 +15,7 @@ pub(crate) const HISTORY_WINDOW: Duration = Duration::from_secs(600);
 /// The shortest period of the measurements that the receiver allows: the minimum of
 /// `CFG-RATE-MEAS` is 25 ms, with `CFG-RATE-NAV` 1 (UBX-22008968 R01, 6.9.18). So at
 /// most 40 navigation solutions come in each second.
-const SHORTEST_MEASUREMENT_PERIOD: Duration = Duration::from_millis(25);
+pub(crate) const SHORTEST_MEASUREMENT_PERIOD: Duration = Duration::from_millis(25);
 
 /// The most samples of one series. This is a memory bound, not a start value: the
 /// window divided by the shortest measurement period. The window is inclusive (a sample
