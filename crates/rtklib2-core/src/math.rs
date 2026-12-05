@@ -3,7 +3,7 @@
 //! This module is the one owner of these functions in the crate. With the feature
 //! `std` each function calls the `f64` method of `std`, so the default build gives
 //! the same bits as a direct method call. Without `std` each function calls the
-//! function of the crate `libm`. Other modules call `math::name(x)` and have no
+//! function of the crate `libm`; `powi` has its own loop, because `libm` has no `powi`. Other modules call `math::name(x)` and have no
 //! `cfg` on `std` or `libm`.
 
 /// Square root.

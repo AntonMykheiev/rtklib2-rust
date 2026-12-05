@@ -5,17 +5,17 @@
 //!
 //! # Features
 //!
-//! * `std` (default): the crate uses the math of `std`. This is the math that the
-//!   results are checked with against the C program, bit for bit. The default
-//!   build keeps these bits also when another crate of the build turns on
-//!   `num-traits/libm`, because with `std` on, `nalgebra` and the crate use the
-//!   `std` math.
+//! * `std` (default): the crate uses the math of `std`. The checks against the
+//!   stored output of the C program use this math. They compare within the bounds
+//!   that each test states, not bit for bit. Another crate of the build that turns
+//!   on `num-traits/libm` does not change this math: with `std` on, `nalgebra` and
+//!   the crate use the `std` math.
 //! * `libm`: the crate builds without `std`. It needs `alloc` and takes the float
 //!   functions from the crate `libm`. When `std` and `libm` are both on, the `std`
 //!   math is used. The results of the `libm` path can differ in the last bits from
 //!   the `std` path. The tests of the core run on this path on the CI hosts.
 //!
-//! One of the two features must be on: without both, the crate does not compile.
+//! One of the two features must be on: with neither of them, the crate does not compile.
 //!
 //! # Embedded targets
 //!
