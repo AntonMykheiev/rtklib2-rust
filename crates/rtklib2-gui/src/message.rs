@@ -4,9 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use rtklib2_formats::ubx::ack::{AckAck, AckNak};
-use rtklib2_formats::ubx::mon::{MonRf, MonVer};
-use rtklib2_formats::ubx::nav::{NavDop, NavHpPosLlh, NavPvt};
-use rtklib2_formats::ubx::nav_sat::{NavSat, NavSig};
+use rtklib2_formats::ubx::mon::MonVer;
 use rtklib2_formats::ubx::{Frame, Message};
 
 /// Width of the window of the rate counter (start value of RR-22, `untested`).
@@ -59,23 +57,6 @@ impl Decoded {
             Decoded::Other { class, id } => (*class, *id),
         }
     }
-}
-
-/// The name of a message, for the messages that the library or the design knows.
-pub(crate) fn message_name(class: u8, id: u8) -> Option<&'static str> {
-    let key = (class, id);
-    let names: &[((u8, u8), &str)] = &[
-        ((AckAck::CLASS, AckAck::ID), "ACK-ACK"),
-        ((AckNak::CLASS, AckNak::ID), "ACK-NAK"),
-        ((NavPvt::CLASS, NavPvt::ID), "NAV-PVT"),
-        ((NavHpPosLlh::CLASS, NavHpPosLlh::ID), "NAV-HPPOSLLH"),
-        ((NavDop::CLASS, NavDop::ID), "NAV-DOP"),
-        ((NavSat::CLASS, NavSat::ID), "NAV-SAT"),
-        ((NavSig::CLASS, NavSig::ID), "NAV-SIG"),
-        ((MonVer::CLASS, MonVer::ID), "MON-VER"),
-        ((MonRf::CLASS, MonRf::ID), "MON-RF"),
-    ];
-    names.iter().find(|(k, _)| *k == key).map(|(_, name)| *name)
 }
 
 /// The text of the version for the status bar: module, firmware and protocol version
@@ -270,23 +251,6 @@ mod tests {
             }
         );
         assert_eq!(Decoded::from_frame(&frame).class_id(), (0x01, 0x07));
-    }
-
-    // Source of the numbers: UBX-22008968 R01, class and id of ACK-ACK 05 01 (3.9.1),
-    // ACK-NAK 05 00 (3.9.2), MON-VER 0A 04 (3.14.15), NAV-PVT 01 07 (3.15.13) and
-    // NAV-SAT 01 35 (3.15.16).
-    #[test]
-    fn names_of_known_messages() {
-        assert_eq!(message_name(0x01, 0x07), Some("NAV-PVT"));
-        assert_eq!(message_name(0x01, 0x35), Some("NAV-SAT"));
-        assert_eq!(message_name(0x0a, 0x04), Some("MON-VER"));
-        // RXM frames have no library type yet, so they show without a name.
-        assert_eq!(message_name(0x02, 0x15), None);
-        assert_eq!(message_name(0x02, 0x13), None);
-        assert_eq!(message_name(0x05, 0x01), Some("ACK-ACK"));
-        assert_eq!(message_name(0x05, 0x00), Some("ACK-NAK"));
-        assert_eq!(message_name(0x06, 0x8a), None);
-        assert_eq!(message_name(0xff, 0xff), None);
     }
 
     // Hand calculation. Times are seconds after a base instant. Messages arrive at

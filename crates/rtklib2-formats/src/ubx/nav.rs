@@ -473,6 +473,7 @@ pub struct NavPvt {
 impl Message for NavPvt {
     const CLASS: u8 = CLASS_NAV;
     const ID: u8 = 0x07;
+    const NAME: &'static str = "NAV-PVT";
 
     fn from_payload(payload: &[u8]) -> Result<NavPvt, Error> {
         let f = Fields::new(Self::CLASS, Self::ID, payload);
@@ -600,6 +601,7 @@ pub struct NavHpPosLlh {
 impl Message for NavHpPosLlh {
     const CLASS: u8 = CLASS_NAV;
     const ID: u8 = 0x14;
+    const NAME: &'static str = "NAV-HPPOSLLH";
 
     fn from_payload(payload: &[u8]) -> Result<NavHpPosLlh, Error> {
         let f = Fields::new(Self::CLASS, Self::ID, payload);
@@ -659,6 +661,7 @@ pub struct NavDop {
 impl Message for NavDop {
     const CLASS: u8 = CLASS_NAV;
     const ID: u8 = 0x04;
+    const NAME: &'static str = "NAV-DOP";
 
     fn from_payload(payload: &[u8]) -> Result<NavDop, Error> {
         let f = Fields::new(Self::CLASS, Self::ID, payload);

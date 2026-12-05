@@ -4,8 +4,9 @@ use std::time::Instant;
 
 use eframe::egui;
 
-use crate::message::{MessageCounts, RATE_WINDOW, message_name};
+use crate::message::{MessageCounts, RATE_WINDOW};
 use crate::session::StreamStats;
+use rtklib2_formats::ubx::message_name;
 
 /// Draws the reader counters and the table of messages.
 pub(crate) fn show(
