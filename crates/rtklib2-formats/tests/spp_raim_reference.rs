@@ -57,8 +57,8 @@ const FIELD_CHARACTERS: usize = 132;
 /// The epochs 1 to 5 of the fault runs: before the fault.
 const EPOCHS_BEFORE_FAULT: usize = 5;
 
-/// The last bound of the number of iterations that C prints in `iteration divergent i=<i>`:
-/// `MAXITR`, `src/pntpos.c:40`.
+/// The number `i` in the C message `iteration divergent i=<i>`: the loop ends at `MAXITR`,
+/// `src/pntpos.c:40`.
 const C_MAX_ITERATIONS: usize = 10;
 
 fn nav() -> &'static Navigation {
