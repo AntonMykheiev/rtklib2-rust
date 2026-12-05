@@ -307,8 +307,8 @@ fn satellite_states_match_the_c_trace() {
     assert_eq!(checked, 948);
 }
 
-// Source: the record rule of RR-9 (outcome rule 4) and `src/rinex.c:1400` for the
-// layout. The version is read from column 0 to 8 of the first line.
+// Source: outcome rule 4 of RR-9 (the version limits are a limit of slice S2: C has no
+// such check). C reads the version from column 0, width 9 (`src/rinex.c:673`).
 #[test]
 fn version_3_gives_unsupported_version() {
     let text = standard_header().replacen("     2.10", "     3.04", 1);
@@ -320,6 +320,8 @@ fn version_3_gives_unsupported_version() {
     assert!(matches!(parse(&old), Err(Error::UnsupportedVersion { .. })));
 }
 
+// Source: outcome rule 4 of RR-9 (limit of slice S2: C reads the letters G, H, J and L
+// as other layouts, `src/rinex.c:722-726`). The file type is column 20 (`src/rinex.c:693`).
 #[test]
 fn other_file_types_give_wrong_file_type() {
     for letter in ['G', 'H', 'O', 'M'] {
@@ -337,6 +339,10 @@ fn other_file_types_give_wrong_file_type() {
     ));
 }
 
+// Source: known difference K7 (design, section 7): C ignores a file without `END OF
+// HEADER` (`readrnxh` returns 0, `src/rinex.c:732`) or without a version line
+// (`readrnxfp` returns 0 for the blank type, `src/rinex.c:1674-1675`), and reads a
+// version that does not parse as 0.0 (`src/rinex.c:673`).
 #[test]
 fn header_errors() {
     // No END OF HEADER.
@@ -387,6 +393,8 @@ fn klobuchar_missing_lines() {
     assert_eq!(klobuchar.beta, [8.8060e4, 1.6380e4, -1.9660e5, -1.3110e5]);
 }
 
+// Source: known difference K7 (design, section 7): C `readrnxnav` returns 0 for a file
+// with no record (`src/rinex.c:1556`); this reader gives an empty `Navigation`.
 #[test]
 fn header_only_file_is_an_empty_navigation() {
     let nav = parse(&standard_header()).unwrap();
@@ -463,8 +471,8 @@ fn integer_values_keep_their_whole_part_and_sign() {
 
 // Source: decision 3 of RR-9. `satno(SYS_GPS,prn)` is 0 for a PRN outside 1 to 32, and
 // `decode_eph` returns 0 for it (`src/rinex.c:1444` and `:1207`); the record is read
-// and dropped. C stores PRN 93 to 97 as QZSS (known difference, see the rustdoc of
-// `read_nav`), so the PRN 95 case holds the result of this reader only.
+// and dropped. C stores PRN 93 to 97 as QZSS (a limit of slice S2, see the rustdoc of
+// `read_nav`), so the cases 93, 95 and 97 hold the result of this reader only.
 #[test]
 fn prn_outside_gps_skips_the_record() {
     for prn in ["95", "93", "97", " 0", "33", "  ", "99"] {
@@ -496,7 +504,7 @@ fn crlf_gives_the_same_result_as_lf() {
 }
 
 // Known difference: the file ends inside a record. C drops the record silently
-// (`src/rinex.c:1479`, `:1545`); this reader gives `Error::Record` with the line of
+// (`src/rinex.c:1479`, `:1544`); this reader gives `Error::Record` with the line of
 // the first line of the record. The test cuts the stored file after every line.
 #[test]
 fn stored_file_cut_after_every_line_never_panics() {
@@ -522,6 +530,7 @@ fn stored_file_cut_after_every_line_never_panics() {
     }
 }
 
+// Source: the rule of RR-9 (design section 6): bad input never panics. No C result.
 #[test]
 fn stored_file_cut_inside_lines_never_panics() {
     let text = stored_text();
@@ -531,6 +540,9 @@ fn stored_file_cut_inside_lines_never_panics() {
     }
 }
 
+// Source: the rule of RR-9 (design section 6): bad input never panics. A byte that
+// is not UTF-8 is not a number; this is known difference K7 (C reads 0.0 or a prefix,
+// `str2num`, `src/rtkcmn.c:1576`).
 #[test]
 fn bytes_that_are_not_utf8_never_panic() {
     let mut bytes = standard_header().into_bytes();
@@ -545,10 +557,17 @@ fn bytes_that_are_not_utf8_never_panic() {
     ));
 }
 
+// Source: C reads the time of clock of a blank line after a record from the bytes that
+// the last line of the record left in its buffer (`src/rinex.c:1447`; `str2time` with a
+// start of 0 has no length check, `src/rtkcmn.c:1600`). Those bytes hold one number,
+// `sscanf` finds fewer than 6 and `str2time` fails, so C skips the line
+// (`src/rinex.c:1447-1449`). Both blank lines here come after a record, so C agrees. A
+// blank line before the first record is not tested: C's buffer is not set there. A last
+// line without a line end: C `fgets` gives the text without `\n`, and the field of the
+// value 28 starts at the NUL, so it reads 0.0 (`src/rtkcmn.c:1583-1591`).
 #[test]
-fn blank_lines_between_records_and_no_final_line_end() {
+fn blank_lines_after_a_record_and_no_final_line_end() {
     let mut text = standard_header();
-    text.push('\n');
     text.push_str(&G03_RECORD.concat());
     text.push_str("   \n\n");
     text.push_str(&G03_RECORD.concat());
@@ -559,6 +578,8 @@ fn blank_lines_between_records_and_no_final_line_end() {
     assert_eq!(nav.ephemerides().len(), 1);
 }
 
+// Source: `Navigation::new` owns the rules (C `uniqeph`, `src/rtkcmn.c:2972`); this test
+// checks only that the reader passes the records on and does not sort or dedup itself.
 #[test]
 fn navigation_new_does_the_sorting_and_the_dedup() {
     // The same record twice and an earlier one: sorted by ttr, duplicate removed.
@@ -574,6 +595,8 @@ fn navigation_new_does_the_sorting_and_the_dedup() {
     assert!(ttrs.windows(2).all(|w| w[0] <= w[1]));
 }
 
+// Source: the rule of RR-9 (design section 6): an error is a typed `Result`. C has no
+// such case: `fopen` fails and `readrnxfile` returns 0 (`src/rinex.c:1695-1697`).
 #[test]
 fn missing_file_gives_io_error() {
     let path = testdata("rinex/no_such_file.05n");
@@ -631,12 +654,12 @@ fn week_handover_moves_toe_and_ttr_by_one_week() {
     assert_eq!(eph.ttr, calendar([2005.0, 4.0, 3.0, 0.0, 0.0, 50.0]));
 }
 
-// Source: C `str2num` reads a blank field as 0.0 (`src/rtkcmn.c:1576`; the loop of
-// `readrnxnavb` stores it, `src/rinex.c:1452-1459`). The blank fields here are inside
-// the record, not only the last value: f2 (value 2, line 1), the second value of
-// line 2 (`crs`, value 4, columns 22 to 40), the TGD (value 25, line 7) and a whole
-// short line (line 4 cut to 3 columns: values 11 to 14 are 0.0). The other values stay
-// as in the file lines 21 to 28.
+// Source: C `str2num` reads a field of blanks as 0.0 (`strtod` of blanks, `src/rtkcmn.c:1576`;
+// `readrnxnavb` stores it, `src/rinex.c:1452-1459`). All blank fields here lie inside
+// their lines, so C agrees: f2 (value 2, line 1, columns 60 to 78), `crs` (value 4,
+// line 2, columns 22 to 40), the TGD (value 25, line 7, columns 41 to 59) and the whole
+// line 4 (columns 3 to 78: values 11 to 14, `toes`, `cic`, `omg0`, `cis`). The other
+// values stay as in the file lines 21 to 28.
 #[test]
 fn blank_values_inside_a_record_are_zero() {
     let blank = |line: &str, from: usize, to: usize| {
@@ -648,14 +671,14 @@ fn blank_values_inside_a_record_are_zero() {
     lines[0] = blank(&lines[0], 60, 79);
     lines[1] = blank(&lines[1], 22, 41);
     lines[6] = blank(&lines[6], 41, 60);
-    lines[3] = "   \n".to_string();
+    lines[3] = blank(&lines[3], 3, 79);
     let nav = parse_lines(&lines).unwrap();
     let eph = &nav.ephemerides()[0];
     assert_eq!(eph.f2, 0.0);
     assert_eq!(eph.crs, 0.0);
     assert_eq!(eph.deln, 5.376652456590E-09);
     assert_eq!(eph.tgd, 0.0);
-    // Line 4 holds toes, cic, OMG0 and cis: all 0.0, so toe is the start of the week.
+    // Line 4 holds toes, cic, OMG0 and cis: all 0.0.
     assert_eq!(eph.toes, 0.0);
     assert_eq!(eph.cic, 0.0);
     assert_eq!(eph.omg0, 0.0);
@@ -668,4 +691,97 @@ fn blank_values_inside_a_record_are_zero() {
     assert_eq!(eph.iodc, 595);
     assert_eq!(eph.sva, 0);
     assert_eq!(eph.svh, 0);
+}
+
+// Known difference K7 (design, section 7). A value that starts behind the end of its
+// line: this reader reads 0.0 (a blank value). C reads the bytes that an earlier line
+// left in the buffer of `readrnxnavb`, because `str2num(p,0,19)` with a start of 0
+// skips the length check (`src/rinex.c:1458`, `src/rtkcmn.c:1583`); `fgets` writes only
+// the text of the new line and its NUL.
+//
+// The test line 4 is "   \n" (3 blanks). `fgets` puts `\n` at index 3 and NUL at index
+// 4 of the buffer; the bytes from index 5 on are those of line 3
+// ("    1.018866896630D-06 6.735791102980D-03 7.564201951030D-06 5.153730749130D+03").
+// C reads: value 11 (`toes`), start 3: the text "\n" gives 0.0. Value 12 (`cic`), start
+// 22: line 3 at columns 22 to 40, 6.735791102980D-03. Value 13 (`omg0`), start 41:
+// 7.564201951030D-06. Value 14 (`cis`), start 60: 5.153730749130D+03. This reader gives
+// 0.0 for all four.
+#[test]
+fn k7_value_behind_the_end_of_a_line_is_zero() {
+    let lines = g03_with_line(3, "   \n");
+    let nav = parse_lines(&lines).unwrap();
+    let eph = &nav.ephemerides()[0];
+    assert_eq!(eph.toes, 0.0);
+    assert_eq!(eph.cic, 0.0);
+    assert_eq!(eph.omg0, 0.0);
+    assert_eq!(eph.cis, 0.0);
+    // The values of the other lines are read as usual.
+    assert_eq!(eph.m0, 2.471116819930E+00);
+    assert_eq!(eph.cuc, 1.018866896630E-06);
+}
+
+// Source: lines 21 to 28 and 29 to 36 of the stored file, and the C chain `readrnxnavb`
+// then `decode_eph` (`fit=data[28]`, `src/rinex.c:1240`). The last line of every one of
+// the 162 records has 22 characters, so the field of value 28 starts at column 22, which
+// is the line end. C reads `\n` there (`str2num` stops at the NUL, `strtod` of `\n` is
+// 0.0) and gets `fit` 0.0, as this reader; C agrees on the stored file. Here a record
+// with value 28 present (4.0) and a `f2` (value 2, 2.5e-20) that differs from it: a swap
+// of the two values would show.
+#[test]
+fn fit_and_f2_are_read_from_their_own_values() {
+    let mut lines: Vec<String> = G03_RECORD.iter().map(|l| l.to_string()).collect();
+    lines[0] = G03_RECORD[0].replacen(" 0.000000000000D+00\n", " 2.500000000000D-20\n", 1);
+    lines[7] = "    5.112180000000D+05 4.000000000000D+00\n".to_string();
+    let nav = parse_lines(&lines).unwrap();
+    let eph = &nav.ephemerides()[0];
+    assert_eq!(eph.f2, 2.5e-20);
+    assert_eq!(eph.fit, 4.0);
+    assert_eq!(eph.f0, 9.673088788990E-05);
+    assert_eq!(
+        eph.ttr,
+        Time::from_gps_week(1316, 5.112180000000E+05).unwrap()
+    );
+    // The stored records have no value 28: fit is 0.0 (C: the line end, see above).
+    assert!(stored_nav().ephemerides().iter().all(|e| e.fit == 0.0));
+}
+
+// Source: the limit of `gpst2time` is `sec<-1E9||1E9<sec` (`src/rtkcmn.c:1676`): exactly
+// 1e9 s is kept by C. `Time::from_gps_week` has the same limit (`MAX_TOW`), so this
+// reader accepts exactly 1e9 s and rejects a larger value (known difference K7: C uses
+// 0 for it).
+#[test]
+fn time_of_week_of_exactly_1e9_is_accepted() {
+    let toes = |value: &str| {
+        let line = G03_RECORD[3].replacen("5.184000000000D+05", value, 1);
+        parse_lines(&g03_with_line(3, &line))
+    };
+    assert!(toes("1.000000000000D+09").is_ok());
+    assert!(matches!(
+        toes("1.000000001000D+09"),
+        Err(Error::Record { .. })
+    ));
+    assert!(toes("-1.00000000000D+09").is_ok());
+}
+
+// Source: C `adjweek` (`src/rinex.c:161`) and `decode_eph` (`src/rinex.c:1225-1245`):
+// `toe` and `ttr` are both adjusted against `toc`, not against each other.
+// Case C: toc = 2005-03-27 00:00:00 (week 1316, 0 s), toes = 200000 s, ttr = 400000 s.
+// toe - toc = 200000, within 302400: toe stays, 200000 s = 2 days (172800) + 27200 s =
+// 2005-03-29 07:33:20. ttr - toc = 400000 > 302400, so ttr = 400000 - 604800 = -204800 s
+// = 2005-03-27 00:00:00 minus 2 days (172800) and 32000 s = 2005-03-24 15:06:40. A reader
+// that adjusts `ttr` against the adjusted `toe` finds 400000 - 200000 = 200000, which
+// is within the limit, and keeps ttr = 400000 s = 2005-03-31 15:06:40.
+#[test]
+fn week_handover_ttr_is_adjusted_against_toc() {
+    let calendar = |ep: [f64; 6]| Time::from_calendar(ep).unwrap();
+    let mut lines = g03_with_line(
+        0,
+        &G03_RECORD[0].replacen("05  4  2  0  0  0.0", "05  3 27  0  0  0.0", 1),
+    );
+    lines[3] = G03_RECORD[3].replacen("5.184000000000D+05", "2.000000000000D+05", 1);
+    lines[7] = G03_RECORD[7].replacen("5.112180000000D+05", "4.000000000000D+05", 1);
+    let nav = parse_lines(&lines).unwrap();
+    let eph = &nav.ephemerides()[0];
+    assert_eq!(eph.toe, calendar([2005.0, 3.0, 29.0, 7.0, 33.0, 20.0]));
+    assert_eq!(eph.ttr, calendar([2005.0, 3.0, 24.0, 15.0, 6.0, 40.0]));
 }
