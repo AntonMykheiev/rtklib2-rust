@@ -14,24 +14,35 @@ pub use nav::{read_nav, read_nav_file};
 pub use obs::{RinexObs, read_obs, read_obs_file};
 
 use crate::Error;
+use rtklib2_core::sat::Satellite;
 use rtklib2_core::time::Time;
 use std::io::BufRead;
 
 /// First RINEX version that the readers accept (RINEX 2).
 pub(crate) const FIRST_VERSION: f64 = 2.0;
 
-/// Last RINEX 2 version. [`parse_version_line`] accepts up to it (the navigation reader);
-/// the observation reader accepts up to its own, larger limit. C: `ver<=2.99` selects the
-/// RINEX 2 layout of the observation reader (`src/rinex.c:460`, `:743`) and `ver>=3.0` the
-/// RINEX 3 layout of the navigation reader (`src/rinex.c:1421`).
+/// Last RINEX 2 version. The readers accept a larger limit of their own (RINEX 3). C:
+/// `ver<=2.99` selects the RINEX 2 layout of the observation reader (`src/rinex.c:460`,
+/// `:743`) and the time of the day of a GLONASS record (`src/rinex.c:1331`), and
+/// `ver>=3.0` the RINEX 3 layout of the navigation reader (`src/rinex.c:1421`).
 pub(crate) const LAST_VERSION: f64 = 2.99;
 
 /// Column and width of the version. C: `str2num(buff,0,9)`, `src/rinex.c:673`.
 const VERSION_COLUMN: usize = 0;
 const VERSION_WIDTH: usize = 9;
 
+/// First RINEX 3 version. C: `ver<=2.99` selects the RINEX 2 layout and any larger number
+/// the RINEX 3 layout in the observation reader (`src/rinex.c:743`, `:771`); the navigation
+/// reader takes the RINEX 3 layout for `ver>=3.0` (`src/rinex.c:1421`, `:1425`). A version
+/// between [`LAST_VERSION`] and this one is not a version of the standard: the readers give
+/// [`Error::UnsupportedVersion`] for it (known difference D9).
+pub(crate) const FIRST_VERSION_3: f64 = 3.0;
+
 /// Column of the file type letter. C: `*type=buff[20]`, `src/rinex.c:693`.
 const FILE_TYPE_COLUMN: usize = 20;
+
+/// Column of the satellite system letter. C: `sc = buff[40];`, `src/rinex.c:694`.
+const SYSTEM_COLUMN: usize = 40;
 
 /// Column of the header label. C: `label=buff+60`, `src/rinex.c:660` and `:358`.
 const LABEL_COLUMN: usize = 60;
@@ -158,28 +169,40 @@ pub(crate) fn label_has(label: &[u8], text: &str) -> bool {
     label.windows(text.len()).any(|window| window == text)
 }
 
+/// The file type letter of the line `RINEX VERSION / TYPE` (column 20): a blank for a
+/// short line. C: `src/rinex.c:693`.
+pub(crate) fn file_type_letter(line: &[u8]) -> u8 {
+    line.get(FILE_TYPE_COLUMN).copied().unwrap_or(b' ')
+}
+
+/// The satellite system letter of the line `RINEX VERSION / TYPE` (column 40): a blank for
+/// a short line. C: `src/rinex.c:694`. Each reader keeps its own map of the letter.
+pub(crate) fn system_letter(line: &[u8]) -> u8 {
+    line.get(SYSTEM_COLUMN).copied().unwrap_or(b' ')
+}
+
+/// Reads a satellite id of 3 columns. An id that is not valid gives `None`, and C
+/// drops the record (`satid2no`, `src/rtkcmn.c:475`).
+pub(crate) fn parse_satellite(id: &[u8]) -> Option<Satellite> {
+    std::str::from_utf8(id).ok()?.parse().ok()
+}
+
 /// Reads the line `RINEX VERSION / TYPE` for a reader of one file type and gives the
 /// version. C: `readrnxh`, `src/rinex.c:672-712`; the file type decides the header
 /// decoder (`src/rinex.c:720-727`).
 ///
 /// A file type other than `file_type` is [`Error::WrongFileType`]. This is checked
 /// first, as the reader needs the type before it reads the version. A version that
-/// does not parse is [`Error::Header`]; a version outside 2.00 to 2.99 is
+/// does not parse is [`Error::Header`]; a version outside 2.00 to `last`, and a version
+/// above [`LAST_VERSION`] and below [`FIRST_VERSION_3`] (the gap, D9), is
 /// [`Error::UnsupportedVersion`]. C has no such limits in `readrnxh`: it reads any
 /// number and keeps going with the layout that the version selects.
-pub(crate) fn parse_version_line(line: &Line, file_type: u8) -> Result<f64, Error> {
-    parse_version_line_up_to(line, file_type, LAST_VERSION)
-}
-
-/// Like [`parse_version_line`], with the last accepted version `last` instead of 2.99.
-/// The observation reader accepts the RINEX 3 versions too; the check of the gap
-/// between 2.99 and 3.00 is up to the caller.
 pub(crate) fn parse_version_line_up_to(
     line: &Line,
     file_type: u8,
     last: f64,
 ) -> Result<f64, Error> {
-    let found = line.bytes.get(FILE_TYPE_COLUMN).copied().unwrap_or(b' ');
+    let found = file_type_letter(&line.bytes);
     if found != file_type {
         return Err(Error::WrongFileType {
             found: char::from(found),
@@ -192,7 +215,9 @@ pub(crate) fn parse_version_line_up_to(
             line: line.number,
             reason: "the RINEX version does not parse",
         })?;
-    if !(FIRST_VERSION..=last).contains(&version) {
+    if !(FIRST_VERSION..=last).contains(&version)
+        || (version > LAST_VERSION && version < FIRST_VERSION_3)
+    {
         return Err(Error::UnsupportedVersion { version });
     }
     Ok(version)
@@ -445,42 +470,87 @@ mod tests {
     }
 
     // Source: `readrnxh`, `src/rinex.c:673` (version from column 0, width 9) and `:693`
-    // (file type from column 20). The limits 2.00 to 2.99 are the rule of the readers.
+    // (file type from column 20). The limits are the rule of `parse_version_line_up_to`: 2.00 to
+    // `last`, without the gap between 2.99 and 3.00 (D9).
     #[test]
     fn version_line_gives_the_version_for_the_expected_type() {
         let line = version_line("     2.10           N: GPS NAV DATA");
-        assert_eq!(parse_version_line(&line, b'N').unwrap(), 2.10);
+        assert_eq!(
+            parse_version_line_up_to(&line, b'N', LAST_VERSION).unwrap(),
+            2.10
+        );
         let line = version_line("     2.99           O");
-        assert_eq!(parse_version_line(&line, b'O').unwrap(), 2.99);
+        assert_eq!(
+            parse_version_line_up_to(&line, b'O', LAST_VERSION).unwrap(),
+            2.99
+        );
     }
 
     #[test]
     fn version_line_errors() {
         let line = version_line("     2.10           N: GPS NAV DATA");
         assert!(matches!(
-            parse_version_line(&line, b'O'),
+            parse_version_line_up_to(&line, b'O', LAST_VERSION),
             Err(Error::WrongFileType { found: 'N' })
         ));
         let line = version_line("     3.04           N");
         assert!(matches!(
-            parse_version_line(&line, b'N'),
+            parse_version_line_up_to(&line, b'N', LAST_VERSION),
             Err(Error::UnsupportedVersion { version }) if version == 3.04
         ));
         let line = version_line("     1.99           N");
         assert!(matches!(
-            parse_version_line(&line, b'N'),
+            parse_version_line_up_to(&line, b'N', LAST_VERSION),
             Err(Error::UnsupportedVersion { .. })
         ));
         let line = version_line("     abc            N");
         assert!(matches!(
-            parse_version_line(&line, b'N'),
+            parse_version_line_up_to(&line, b'N', LAST_VERSION),
             Err(Error::Header { line: 7, .. })
         ));
         // A blank version is an error, not 0.0.
         let line = version_line("                    N");
         assert!(matches!(
-            parse_version_line(&line, b'N'),
+            parse_version_line_up_to(&line, b'N', LAST_VERSION),
             Err(Error::Header { line: 7, .. })
         ));
+    }
+
+    // The gap (D9): with `last` 3.05, 2.99 and 3.00 read and 2.995 is an error; the versions
+    // above `last` and below 2.00 are errors too.
+    #[test]
+    fn version_line_gap_between_2_99_and_3_00_is_an_error() {
+        let read = |text: &str| {
+            let line = version_line(&format!("{text:>9}           N"));
+            parse_version_line_up_to(&line, b'N', 3.05)
+        };
+        assert_eq!(read("2.99").unwrap(), 2.99);
+        assert_eq!(read("3.00").unwrap(), 3.0);
+        assert_eq!(read("3.05").unwrap(), 3.05);
+        for text in ["2.995", "2.991", "3.051", "1.99"] {
+            assert!(
+                matches!(read(text), Err(Error::UnsupportedVersion { .. })),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn letters_of_the_version_line_are_blank_for_a_short_line() {
+        let line = version_line("     3.04           N: GNSS NAV DATA    M: MIXED");
+        assert_eq!(file_type_letter(&line.bytes), b'N');
+        assert_eq!(system_letter(&line.bytes), b'M');
+        assert_eq!(file_type_letter(b"short"), b' ');
+        assert_eq!(system_letter(b"short"), b' ');
+    }
+
+    #[test]
+    fn satellite_id_is_read_with_the_c_rules_of_the_core() {
+        assert_eq!(
+            parse_satellite(b"E14"),
+            Some(Satellite::new(rtklib2_core::sat::System::Galileo, 14).unwrap())
+        );
+        assert_eq!(parse_satellite(b"C57"), None);
+        assert_eq!(parse_satellite(b"\xff\xfe\xfd"), None);
     }
 }
