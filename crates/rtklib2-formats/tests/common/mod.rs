@@ -230,9 +230,70 @@ pub struct PosLine {
 /// Number of columns of a solution line.
 const POS_COLUMNS: usize = 15;
 
-fn parse_pos_line(line: &str) -> PosLine {
+/// The names of the 15 columns of a solution line, in the order of the line.
+pub const POS_COLUMN_NAMES: [&str; POS_COLUMNS] = [
+    "week",
+    "tow",
+    "latitude",
+    "longitude",
+    "height",
+    "Q",
+    "ns",
+    "sdn",
+    "sde",
+    "sdu",
+    "sdne",
+    "sdeu",
+    "sdun",
+    "age",
+    "ratio",
+];
+
+/// The columns of the six standard deviations (`sdn` to `sdun`) in a solution line.
+pub const POS_DEVIATION_COLUMNS: std::ops::Range<usize> = 7..13;
+
+/// Bound of a standard deviation (m): the `.pos` file prints 4 decimals (one print step
+/// is 0.0001 m); the margin covers the `float` storage of C (K10). It is also the bound
+/// of the difference of two printed standard deviations, which differ by one print step
+/// at most. `untested`.
+pub const DEVIATION_BOUND: f64 = 0.0001 + 1e-9;
+
+/// The 15 whitespace separated fields of a solution line, as text.
+pub fn split_pos_fields(line: &str) -> Vec<&str> {
     let fields: Vec<&str> = line.split_whitespace().collect();
     assert_eq!(fields.len(), POS_COLUMNS, "not 15 columns: {line:?}");
+    fields
+}
+
+/// One field that has another text in two solution lines.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PosFieldDifference {
+    /// Index of the column, 0 to 14 (see `POS_COLUMN_NAMES`).
+    pub column: usize,
+    /// The text of the first line.
+    pub first: String,
+    /// The text of the second line.
+    pub second: String,
+}
+
+/// Compares two solution lines field by field as text and returns the fields that
+/// differ. The widths of the fields are not compared, only the text of each field.
+pub fn pos_field_differences(first: &str, second: &str) -> Vec<PosFieldDifference> {
+    split_pos_fields(first)
+        .into_iter()
+        .zip(split_pos_fields(second))
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(column, (a, b))| PosFieldDifference {
+            column,
+            first: a.to_string(),
+            second: b.to_string(),
+        })
+        .collect()
+}
+
+fn parse_pos_line(line: &str) -> PosLine {
+    let fields = split_pos_fields(line);
     PosLine {
         week: number(fields[0]),
         tow: number(fields[1]),

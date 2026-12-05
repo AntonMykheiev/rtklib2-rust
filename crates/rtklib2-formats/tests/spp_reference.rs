@@ -11,7 +11,9 @@
 
 mod common;
 
-use common::{PosDifference, compare_pos_line, read_pos_lines, read_trace_extract, testdata};
+use common::{
+    DEVIATION_BOUND, PosDifference, compare_pos_line, read_pos_lines, read_trace_extract, testdata,
+};
 use rtklib2_core::Error;
 use rtklib2_core::coord::{ecef_to_geodetic, geodetic_to_ecef};
 use rtklib2_core::ephemeris::Navigation;
@@ -35,11 +37,6 @@ const TIME_BOUND: f64 = 0.0005 + 1e-6;
 /// rounding. The bound is 1e-4 m, a little below twice the largest print rounding. The
 /// old start value of the record was 0.001 m. `untested`.
 const POSITION_BOUND: f64 = 1e-4;
-
-/// Start value of the bound of a standard deviation (m): the `.pos` file prints 4
-/// decimals (at most 0.00005); the margin covers the `float` storage of C (K10).
-/// `untested`.
-const DEVIATION_BOUND: f64 = 0.0001 + 1e-9;
 
 /// Start value of the bound of the GDOP of a rejected epoch: the trace prints 1
 /// decimal (at most 0.05). `untested`.
