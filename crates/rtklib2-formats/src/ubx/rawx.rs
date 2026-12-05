@@ -509,7 +509,11 @@ impl RawxDecoder {
                 None => signals.push(signal),
             }
         }
-        Some(ObsEpoch { time, satellites })
+        Some(ObsEpoch {
+            time,
+            satellites,
+            code_selection: None,
+        })
     }
 }
 

@@ -2,7 +2,7 @@
 
 //! RINEX readers and the helpers that they share.
 //!
-//! Column positions are the ones of the RINEX 2.11 document and of the C reader
+//! Column positions are the ones of the RINEX 2.11 and RINEX 3 documents and of the C reader
 //! (`src/rinex.c` of RTKLIB-EX). All helpers work on bytes, because a RINEX line can
 //! hold bytes that are not UTF-8 (for example in a `COMMENT` line), and a column
 //! position can cut a multi-byte character.
@@ -20,10 +20,11 @@ use std::io::BufRead;
 /// First RINEX version that the readers accept (RINEX 2).
 pub(crate) const FIRST_VERSION: f64 = 2.0;
 
-/// Last RINEX version that the readers accept. C: `ver<=2.99` selects the RINEX 2
-/// layout of the observation reader (`src/rinex.c:460`, `:743`) and `ver>=3.0` the
+/// Last RINEX 2 version. [`parse_version_line`] accepts up to it (the navigation reader);
+/// the observation reader accepts up to its own, larger limit. C: `ver<=2.99` selects the
+/// RINEX 2 layout of the observation reader (`src/rinex.c:460`, `:743`) and `ver>=3.0` the
 /// RINEX 3 layout of the navigation reader (`src/rinex.c:1421`).
-const LAST_VERSION: f64 = 2.99;
+pub(crate) const LAST_VERSION: f64 = 2.99;
 
 /// Column and width of the version. C: `str2num(buff,0,9)`, `src/rinex.c:673`.
 const VERSION_COLUMN: usize = 0;
@@ -167,6 +168,17 @@ pub(crate) fn label_has(label: &[u8], text: &str) -> bool {
 /// [`Error::UnsupportedVersion`]. C has no such limits in `readrnxh`: it reads any
 /// number and keeps going with the layout that the version selects.
 pub(crate) fn parse_version_line(line: &Line, file_type: u8) -> Result<f64, Error> {
+    parse_version_line_up_to(line, file_type, LAST_VERSION)
+}
+
+/// Like [`parse_version_line`], with the last accepted version `last` instead of 2.99.
+/// The observation reader accepts the RINEX 3 versions too; the check of the gap
+/// between 2.99 and 3.00 is up to the caller.
+pub(crate) fn parse_version_line_up_to(
+    line: &Line,
+    file_type: u8,
+    last: f64,
+) -> Result<f64, Error> {
     let found = line.bytes.get(FILE_TYPE_COLUMN).copied().unwrap_or(b' ');
     if found != file_type {
         return Err(Error::WrongFileType {
@@ -180,7 +192,7 @@ pub(crate) fn parse_version_line(line: &Line, file_type: u8) -> Result<f64, Erro
             line: line.number,
             reason: "the RINEX version does not parse",
         })?;
-    if !(FIRST_VERSION..=LAST_VERSION).contains(&version) {
+    if !(FIRST_VERSION..=last).contains(&version) {
         return Err(Error::UnsupportedVersion { version });
     }
     Ok(version)

@@ -34,6 +34,7 @@
 //! let epoch = ObsEpoch {
 //!     time: Time::from_calendar([2005.0, 4.0, 2.0, 0.0, 0.0, 0.0])?,
 //!     satellites: Vec::new(),
+//!     code_selection: None,
 //! };
 //! assert_eq!(spp.solve(&epoch, &nav), Err(Error::NoObservations));
 //! # Ok::<(), Error>(())
@@ -872,6 +873,7 @@ mod tests {
         let mut epoch = ObsEpoch {
             time: epoch_time(),
             satellites: Vec::new(),
+            code_selection: None,
         };
         assert_eq!(spp.solve(&epoch, &nav), Err(Error::NoObservations));
         epoch.satellites.push(SatObs {
@@ -910,6 +912,7 @@ mod tests {
                     signals: vec![signal.clone()],
                 })
                 .collect(),
+            code_selection: None,
         };
         assert_eq!(
             spp.solve(&epoch, &nav),

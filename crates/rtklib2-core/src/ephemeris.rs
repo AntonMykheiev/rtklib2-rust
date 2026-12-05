@@ -806,7 +806,8 @@ impl Navigation {
     /// state for a satellite that has none (`src/ephemeris.c:797-801`). This function
     /// computes a state for any value: with 0.0 it gives the state at `time`. The
     /// caller chooses the pseudorange (for example with
-    /// [`SatObs::first_pseudorange`](crate::obs::SatObs::first_pseudorange), the rule of C)
+    /// [`SatObs::transmission_pseudorange`](crate::obs::SatObs::transmission_pseudorange), the
+    /// rule of C)
     /// and skips a satellite that has none.
     ///
     /// Known difference K2 from C: C recomputes the clock with the broadcast clock
