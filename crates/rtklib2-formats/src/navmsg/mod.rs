@@ -17,9 +17,10 @@ pub mod gps_lnav;
 
 /// A result of a navigation message decoder.
 #[derive(Clone, Debug, PartialEq)]
-// The records are rare (a few per satellite and hour), so the size of the enum does
-// not matter; a box would change the public type for no gain.
-#[allow(clippy::large_enum_variant)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "an event is moved once to the caller and not stored; a Box would add one allocation per ephemeris"
+)]
 pub enum NavEvent {
     /// A new broadcast ephemeris of one satellite.
     Ephemeris(Ephemeris),

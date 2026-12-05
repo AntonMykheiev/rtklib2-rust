@@ -17,15 +17,16 @@
 //!   (C without the receiver option `-EPHALL`);
 //! - `decode_ionutc` (`src/rcv/ublox.c:874-890`): the slot of the subframe 4 or 5
 //!   is cleared after each try, as in `src/rcv/ublox.c:920`;
-//! - `decode_frame_eph` (`src/rcvraw.c:1015-1092`) and `decode_frame_ion`
-//!   (`src/rcvraw.c:1215-1236`); both are called by `decode_frame`
+//! - `decode_frame_eph` (`src/rcvraw.c:1015-1093`) and `decode_frame_ion`
+//!   (`src/rcvraw.c:1215-1237`); both are called by `decode_frame`
 //!   (`src/rcvraw.c:1282`).
 //!
-//! The bit positions and scale factors of the C code are the ones of IS-GPS-200
-//! (the task record cites section 20.3.3, tables 20-I to 20-III, and table 20-X for
-//! the ionosphere page; the document was not available when this module was
-//! written, so the section numbers are those of the task record and are not
-//! checked here).
+//! The checked source of every bit position and scale factor is the C code at the
+//! reference commit: `decode_frame_eph` (`src/rcvraw.c:1015-1093`), `decode_frame_ion`
+//! (`src/rcvraw.c:1215-1237`) and the `2^-n` comments of `src/rtklib.h:534-557`. The
+//! interface document IS-GPS-200 (section 20.3.3, tables 20-I to 20-III, table 20-X
+//! for the ionosphere page, as the task record cites them) was not available:
+//! these section numbers are `unknown`, they are only pointers.
 //!
 //! # Differences from C
 //!
@@ -34,9 +35,13 @@
 //!   (`src/rtkcmn.c:2029`) does: a result of the library must not depend on the day
 //!   of the run. The formula of `adjgpsweek` is the same, with `time` in the place
 //!   of the clock.
-//! - The scale factors are exact powers of two. C has `P2_33`, `P2_43` and `P2_55`
-//!   (`src/rtklib.h:549`, `554`, `557`) with a decimal literal of 16 digits that is
-//!   one unit of the last place away from the power of two.
+//! - The scale factors are exact powers of two, as the `2^-n` comments of C and the
+//!   standard say (improvement X1 of the epic). C has `P2_33`, `P2_43` and `P2_55`
+//!   (`src/rtklib.h:549`, `554`, `557`) as decimal literals of 16 digits. Their `f64`
+//!   values are below the power of two by 1 ulp (`P2_33`), 2 ulp (`P2_43`) and 1 ulp
+//!   (`P2_55`; measured with a script on the bit patterns). So `e`, `f1`, `f2`,
+//!   `deln`, `omgd` and `idot` can differ from C by up to 2 ulp (relative 4.4e-16).
+//!   RINEX output has 13 significant digits and does not show it.
 //! - The UTC parameters of the ionosphere page are not read: no type of the library
 //!   holds them.
 //! - Only GPS is decoded. C also decodes QZSS with this path.
@@ -55,8 +60,6 @@
 //! assert!(decoder.push(sat, &[0; 10], time).is_none());
 //! # Ok::<(), rtklib2_core::Error>(())
 //! ```
-
-extern crate alloc;
 
 use alloc::collections::BTreeMap;
 
@@ -195,7 +198,8 @@ const SC2RAD: f64 = 3.1415926535898;
 
 /// Power of two, `2^-n`. The C code has a decimal literal of each factor
 /// (`P2_5` and so on, `src/rtklib.h:534-557`; `P2P11` and so on, `src/rcvraw.c:64-68`);
-/// the factor of the interface document is the exact power.
+/// the factor here is the exact power, see the module documentation (differences
+/// from C) for the three literals of C that are not.
 const fn p2_neg(n: u32) -> f64 {
     1.0 / (1_u64 << n) as f64
 }
@@ -285,13 +289,13 @@ fn read_how(cursor: &mut Cursor<'_>) -> Option<(f64, u32)> {
 
 /// Decodes the ephemeris of `satellite` from the subframes 1 to 3.
 ///
-/// C: `decode_frame_eph`, `src/rcvraw.c:1015-1092`, for GPS. Gives `None` when the
+/// C: `decode_frame_eph`, `src/rcvraw.c:1015-1093`, for GPS. Gives `None` when the
 /// subframe ids of the slots are not 1, 2 and 3, or when the IODE of subframe 2, the
 /// IODE of subframe 3 and the low eight bits of the IODC are not equal (C: `return
 /// 0`, `src/rcvraw.c:1074-1083`). `time` resolves the 10-bit week number, see the
 /// module documentation.
 fn decode_ephemeris(subframes: &Subframes, satellite: Satellite, time: Time) -> Option<Ephemeris> {
-    // Subframe 1. Widths and scale factors: IS-GPS-200 as cited above, C lines
+    // Subframe 1. Widths and scale factors: C code as cited above, C lines
     // `src/rcvraw.c:1023-1037`.
     let mut c = Cursor::at(subframes, HOW_AT);
     let (tow1, id1) = read_how(&mut c)?;
@@ -400,7 +404,7 @@ fn decode_ephemeris(subframes: &Subframes, satellite: Satellite, time: Time) -> 
 
 /// Decodes the ionosphere parameters from the subframes 4 and 5.
 ///
-/// C: `decode_frame_ion`, `src/rcvraw.c:1215-1236`. The function looks at the slot
+/// C: `decode_frame_ion`, `src/rcvraw.c:1215-1237`. The function looks at the slot
 /// of subframe 4 and then at the slot of subframe 5 and uses the first one that
 /// holds the page with SV id 56. C skips the slot of subframe 5 when its data id is
 /// 1 (`src/rcvraw.c:1222`). The values are `alpha` (`ion[0..4]`) and `beta`
@@ -524,13 +528,15 @@ pub(crate) mod tests {
     use super::*;
 
     // The test vectors are made by an encoder that is written here from the bit
-    // positions of the subframes in IS-GPS-200 (word number and bit number inside
-    // the word, both counted from 1; the six parity bits of each word are not part of
-    // the 24 bits). It does not use the constants of the decoder. The expected values
-    // are the chosen integers times the scale factor 2^-n of the interface document
-    // (semi-circle fields times pi = 3.1415926535898).
+    // positions of C `decode_frame_eph` and `decode_frame_ion` (`src/rcvraw.c:1015-1093`,
+    // `1215-1237`), as word number and bit number inside the word, both counted from 1
+    // (the six parity bits of each word are not part of the 24 bits). It does not use
+    // the constants of the decoder. The expected values are the chosen integers times
+    // the exact power of two 2^-n (the `2^-n` comments of `src/rtklib.h:534-557`);
+    // semi-circle fields are also times pi = 3.1415926535898 (`SC2RAD`,
+    // `src/rtklib.h:90`).
 
-    /// The value of pi of the GPS interface document.
+    /// The value of `SC2RAD` (`src/rtklib.h:90`), the pi of the GPS interface document.
     #[allow(clippy::approx_constant)]
     const PI_GPS: f64 = 3.1415926535898;
 
@@ -658,7 +664,7 @@ pub(crate) mod tests {
     }
 
     impl Params {
-        /// Subframe 1 (IS-GPS-200 words 3 to 10).
+        /// Subframe 1 (words 3 to 10).
         fn sf1(&self) -> [u32; 10] {
             let mut s = Subframe::new(self.tow1_count, 1);
             s.put(3, 1, 10, self.week_bits);
@@ -709,7 +715,7 @@ pub(crate) mod tests {
     }
 
     /// The ionosphere page (subframe `id` 4 or 5, SV id and data id as given) with
-    /// the chosen integers alpha 0 to 3 and beta 0 to 3 (IS-GPS-200 words 3 to 5).
+    /// the chosen integers alpha 0 to 3 and beta 0 to 3 (words 3 to 5).
     fn ion_page(id: i64, data_id: i64, sv_id: i64, alpha: [i64; 4], beta: [i64; 4]) -> [u32; 10] {
         let mut s = Subframe::new(1000, id);
         s.put(3, 1, 2, data_id);
@@ -772,8 +778,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Outcome rule 1: every field equals the chosen integer times the scale of
-    /// IS-GPS-200 (and the C scale where C has one: `src/rcvraw.c:1023-1067`).
+    /// Outcome rule 1: every field equals the chosen integer times the exact power of
+    /// two of the C comments (`src/rcvraw.c:1023-1067`, `src/rtklib.h:534-557`).
     #[test]
     fn ephemeris_fields_are_integers_times_scale() {
         let p = params();
@@ -1075,8 +1081,7 @@ pub(crate) mod tests {
     /// - bits 399: 399 + (2447 - 399 + 1) / 1024 * 1024 = 399 + 2 * 1024 = 2447;
     /// - bits 400: 400 + (2447 - 400 + 1) / 1024 * 1024 = 400 + 2 * 1024 = 2448, one
     ///   week after the time;
-    /// - bits 398: 398 + 2049 / 1024 * 1024... (2447 - 398 + 1) = 2050, 2050 / 1024 = 2:
-    ///   398 + 2048 = 2446;
+    /// - bits 398: (2447 - 398 + 1) = 2050, 2050 / 1024 = 2: 398 + 2048 = 2446;
     /// - bits 401: (2447 - 401 + 1) = 2047, 2047 / 1024 = 1: 401 + 1024 = 1425, a week
     ///   in 2007 (the rule picks the window w - 1022 .. w + 1);
     /// - bits 0: (2447 - 0 + 1) = 2448, 2448 / 1024 = 2: 0 + 2048 = 2048, which is the
@@ -1100,14 +1105,17 @@ pub(crate) mod tests {
     }
 
     /// Source: `adjgpsweek`, `src/rtkcmn.c:2033`: a time before week 1560 (2009/12/1)
-    /// is replaced by that week. For the time 2005/04/02 (week 1316): bits 1000 gives
-    /// 1000 + (1560 - 1000 + 1) / 1024 * 1024 = 1000 + 0 = 1000, and bits 100 gives
-    /// 100 + (1560 - 100 + 1) / 1024 * 1024 = 100 + 1024 = 1124.
+    /// is replaced by that week. The time 2005/04/02 is in week 1316, so w = 1560:
+    ///
+    /// - bits 536: 536 + (1560 - 536 + 1) / 1024 * 1024 = 536 + 1 * 1024 = 1560;
+    /// - bits 537: 537 + (1560 - 537 + 1) / 1024 * 1024 = 537 + 1 * 1024 = 1561;
+    /// - bits 538: 538 + (1560 - 538 + 1) / 1024 * 1024 = 538 + 0 = 538 (1023 / 1024
+    ///   is 0).
     #[test]
     fn week_resolution_uses_week_1560_for_an_early_time() {
         let early = Time::from_calendar([2005.0, 4.0, 2.0, 0.0, 0.0, 0.0]).unwrap();
         assert_eq!(early.to_gps_week().0, 1316);
-        for (bits, week) in [(1000, 1000), (100, 1124)] {
+        for (bits, week) in [(536, 1560), (537, 1561), (538, 538)] {
             let p = Params {
                 week_bits: bits,
                 ..params()

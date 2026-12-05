@@ -8,6 +8,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+// For the modules that use only core and alloc (ubx, navmsg).
+extern crate alloc;
+
 mod error;
 
 pub mod pos;
