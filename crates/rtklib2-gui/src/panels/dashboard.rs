@@ -4,13 +4,13 @@
 use std::time::Instant;
 
 use eframe::egui;
-use egui_plot::{Line, Plot, Points};
+use egui_plot::{Legend, Line, Points};
 use rtklib2_formats::ubx::Message;
 use rtklib2_formats::ubx::nav::NavPvt;
 use rtklib2_formats::ubx::nav_sat::NavSig;
 
 use super::fix::{HP_METRE_DECIMALS, PVT_METRE_DECIMALS};
-use super::{STALE_COLOR, value_label};
+use super::{STALE_COLOR, fixed_plot, value_label};
 use crate::history::{EpochSample, HISTORY_WINDOW, History, Reference, local_points, statistics};
 use crate::message::{STALE_LIMIT, is_stale};
 
@@ -28,6 +28,10 @@ const POINT_COLOR: egui::Color32 = egui::Color32::from_rgb(15, 157, 88);
 const POINT_RADIUS: f32 = 2.5;
 /// Decimals of the mean C/N0 in dB-Hz (start value of RR-24, `untested`).
 const CNO_DECIMALS: usize = 1;
+/// Decimals of the number of satellites: it is a count.
+const SATELLITE_DECIMALS: usize = 0;
+/// The scale of the scatter: one metre east is as long as one metre north.
+const SCATTER_DATA_ASPECT: f32 = 1.0;
 /// Decimals of the PDOP: the scale of `pDOP` is 0.01 (UBX-22008968 R01, 3.15.13).
 const PDOP_DECIMALS: usize = 2;
 /// The label of the time axis.
@@ -110,6 +114,46 @@ struct PlotSpec<'a> {
     empty_text: &'a str,
 }
 
+/// The text of the newest value of one line: the value, with the name of the line before
+/// it when the line has a name.
+pub(crate) fn line_value_text(name: &str, value: &str) -> String {
+    if name.is_empty() {
+        value.to_owned()
+    } else {
+        format!("{name} {value}")
+    }
+}
+
+/// The lines of the time plots at one view time.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct PlotLines {
+    /// Satellites used.
+    pub(crate) satellites: LineData,
+    /// Horizontal accuracy.
+    pub(crate) horizontal: LineData,
+    /// Vertical accuracy.
+    pub(crate) vertical: LineData,
+    /// Position DOP.
+    pub(crate) pdop: LineData,
+    /// Mean C/N0 of the used signals.
+    pub(crate) strength: LineData,
+}
+
+/// The lines of all time plots as seen at `view_time`. It does not look at `now`: after
+/// a disconnect the view time stays at the disconnect, so the lines stop moving.
+pub(crate) fn plot_lines(history: &History, view_time: Instant) -> PlotLines {
+    PlotLines {
+        satellites: epoch_line(history, view_time, |s| Some(f64::from(s.num_sv))),
+        horizontal: epoch_line(history, view_time, |s| s.h_acc_m),
+        vertical: epoch_line(history, view_time, |s| s.v_acc_m),
+        pdop: epoch_line(history, view_time, |s| s.pdop),
+        strength: line_data(
+            history.strengths(view_time).map(|(at, v)| (*at, Some(*v))),
+            view_time,
+        ),
+    }
+}
+
 /// Draws one time plot with a title that shows the newest value of each line. `lines`
 /// holds the name, the data and the colour of each line.
 fn time_plot(
@@ -134,7 +178,7 @@ fn time_plot(
     let values: Vec<String> = lines
         .iter()
         .filter_map(|(name, data, _)| {
-            newest_text(data, decimals, unit).map(|text| format!("{name} {text}"))
+            newest_text(data, decimals, unit).map(|text| line_value_text(name, &text))
         })
         .collect();
     let heading = if values.is_empty() {
@@ -150,13 +194,12 @@ fn time_plot(
             ((*name).to_owned(), data.points.clone(), color)
         })
         .collect();
-    Plot::new(id.to_owned())
-        .height(PLOT_HEIGHT)
-        .allow_zoom(false)
-        .allow_drag(false)
-        .allow_scroll(false)
-        .allow_boxed_zoom(false)
-        .include_x(-HISTORY_WINDOW.as_secs_f64())
+    let mut plot = fixed_plot(id.to_owned()).height(PLOT_HEIGHT);
+    // A plot with several named lines needs a legend to tell them apart.
+    if lines.len() > 1 {
+        plot = plot.legend(Legend::default());
+    }
+    plot.include_x(-HISTORY_WINDOW.as_secs_f64())
         .include_x(0.0)
         .include_y(0.0)
         .x_axis_label(TIME_AXIS_LABEL)
@@ -200,13 +243,9 @@ fn scatter(
     }
     let color = if grey { STALE_COLOR } else { POINT_COLOR };
     let points: Vec<[f64; 2]> = local.iter().map(|p| [p[0], p[1]]).collect();
-    Plot::new("dashboard_scatter")
+    fixed_plot("dashboard_scatter")
         .height(SCATTER_HEIGHT)
-        .data_aspect(1.0)
-        .allow_zoom(false)
-        .allow_drag(false)
-        .allow_scroll(false)
-        .allow_boxed_zoom(false)
+        .data_aspect(SCATTER_DATA_ASPECT)
         .x_axis_label("east (m)")
         .y_axis_label("north (m)")
         .show(ui, move |plot_ui| {
@@ -257,14 +296,7 @@ pub(crate) fn show(
     view_time: Instant,
     now: Instant,
 ) {
-    let satellites = epoch_line(history, view_time, |s| Some(f64::from(s.num_sv)));
-    let horizontal = epoch_line(history, view_time, |s| s.h_acc_m);
-    let vertical = epoch_line(history, view_time, |s| s.v_acc_m);
-    let pdop = epoch_line(history, view_time, |s| s.pdop);
-    let strength = line_data(
-        history.strengths(view_time).map(|(at, v)| (*at, Some(*v))),
-        view_time,
-    );
+    let lines = plot_lines(history, view_time);
     let no_pvt = format!("No {} yet", NavPvt::NAME);
     let no_signal = format!("{NO_USED_SIGNAL_TEXT} ({})", NavSig::NAME);
     egui::ScrollArea::vertical()
@@ -277,11 +309,11 @@ pub(crate) fn show(
                     &PlotSpec {
                         id: "dashboard_satellites",
                         title: "Satellites used",
-                        decimals: 0,
+                        decimals: SATELLITE_DECIMALS,
                         unit: "",
                         empty_text: &no_pvt,
                     },
-                    &[("", &satellites, LINE_COLOR)],
+                    &[("", &lines.satellites, LINE_COLOR)],
                     now,
                 );
                 time_plot(
@@ -293,7 +325,7 @@ pub(crate) fn show(
                         unit: "dB-Hz",
                         empty_text: &no_signal,
                     },
-                    &[("", &strength, LINE_COLOR)],
+                    &[("", &lines.strength, LINE_COLOR)],
                     now,
                 );
                 time_plot(
@@ -306,8 +338,8 @@ pub(crate) fn show(
                         empty_text: NO_FIX_TEXT,
                     },
                     &[
-                        ("horizontal", &horizontal, LINE_COLOR),
-                        ("vertical", &vertical, SECOND_LINE_COLOR),
+                        ("horizontal", &lines.horizontal, LINE_COLOR),
+                        ("vertical", &lines.vertical, SECOND_LINE_COLOR),
                     ],
                     now,
                 );
@@ -320,7 +352,7 @@ pub(crate) fn show(
                         unit: "",
                         empty_text: NO_FIX_TEXT,
                     },
-                    &[("", &pdop, LINE_COLOR)],
+                    &[("", &lines.pdop, LINE_COLOR)],
                     now,
                 );
                 scatter(&mut columns[1], history, reference, view_time, now);
@@ -331,6 +363,10 @@ pub(crate) fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::Model;
+    use crate::message::Decoded;
+    use crate::session::Event;
+    use rtklib2_formats::ubx::Frame;
     use std::time::Duration;
 
     #[test]
@@ -341,18 +377,44 @@ mod tests {
         assert_eq!(x_seconds(view, view), 0.0);
     }
 
-    // After a disconnect the view time is the time of the disconnect: the x values come
-    // from the samples and the view time only, so they do not depend on `now`.
+    /// A NAV-PVT event that arrived at `at` (3.15.13: 92 bytes; all zero gives
+    /// `numSV` 0).
+    fn pvt_event(at: Instant) -> Event {
+        let frame = Frame::new(0x01, 0x07, vec![0u8; 92]).unwrap();
+        Event::Message(Decoded::from_frame(&frame), at)
+    }
+
+    // One NAV-PVT arrived 2 s before the disconnect at t0. The view time is the time of
+    // the disconnect, so the lines are the same 1 s and 10 s later, with x = -2. They use
+    // `Model::view_time`, so a line that took `now` instead would show x = -3 at t0 + 1 s
+    // and x = -12 at t0 + 10 s, and the equality and the value would fail. A model that
+    // has not ended follows `now`: x = -12 at t0 + 10 s.
     #[test]
-    fn the_x_values_stay_when_now_moves_after_a_disconnect() {
-        let base = Instant::now();
-        let ended = base + Duration::from_secs(10);
-        let samples = [(base + Duration::from_secs(8), Some(5.0))];
-        let first = line_data(samples.into_iter(), ended);
-        assert_eq!(first.points, [[-2.0, 5.0]]);
-        // Another call, as in a later frame: the same points.
-        let second = line_data(samples.into_iter(), ended);
-        assert_eq!(first, second);
+    fn the_lines_stop_at_the_disconnect_and_follow_now_before_it() {
+        let t0 = Instant::now() + Duration::from_secs(100);
+        let mut model = Model::new();
+        model.apply(pvt_event(t0 - Duration::from_secs(2)));
+        let live = plot_lines(&model.history, model.view_time(t0));
+        assert_eq!(live.satellites.points, [[-2.0, 0.0]]);
+        let running = plot_lines(
+            &model.history,
+            model.view_time(t0 + Duration::from_secs(10)),
+        );
+        assert_eq!(running.satellites.points, [[-12.0, 0.0]]);
+        model.mark_ended(t0);
+        let soon = plot_lines(&model.history, model.view_time(t0 + Duration::from_secs(1)));
+        let later = plot_lines(
+            &model.history,
+            model.view_time(t0 + Duration::from_secs(10)),
+        );
+        assert_eq!(soon, later);
+        assert_eq!(later.satellites.points, [[-2.0, 0.0]]);
+    }
+
+    #[test]
+    fn the_value_text_has_no_extra_space_without_a_name() {
+        assert_eq!(line_value_text("", "1.0 m"), "1.0 m");
+        assert_eq!(line_value_text("horizontal", "1.0 m"), "horizontal 1.0 m");
     }
 
     #[test]

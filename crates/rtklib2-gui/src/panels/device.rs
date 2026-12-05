@@ -262,70 +262,107 @@ mod tests {
         assert_eq!(post_status_text(0xdead_beef), "0xdeadbeef");
     }
 
-    // The MON-VER of the operator's receiver (record of RR-24, comment 19111 of RR-13):
-    // software `EXT CORE 1.00 (0fa0ae)`, hardware `00190000`, extensions in the order of
-    // the message (3.14.15: 30 bytes each).
+    // The MON-VER reply of the operator's receiver: epic comment 19111 of RR-13 (220
+    // bytes = 40 + 6 * 30, 3.14.15). `swVersion` at offset 0, `hwVersion` at 30 and the
+    // six extension strings at 40, 70, 100, 130, 160 and 190, each ended by a zero byte.
     #[test]
     fn the_version_rows_follow_the_message() {
-        let mut payload = vec![0u8; 40 + 3 * 30];
-        payload[..21].copy_from_slice(b"EXT CORE 1.00 (0fa0ae");
-        payload[21] = b')';
-        payload[30..38].copy_from_slice(b"00190000");
-        payload[40..54].copy_from_slice(b"FWVER=HPG 1.32");
-        payload[70..83].copy_from_slice(b"PROTVER=27.31");
-        payload[100..111].copy_from_slice(b"MOD=ZED-F9P");
+        let mut payload = vec![0u8; 220];
+        let fields: [(usize, &[u8]); 8] = [
+            (0, b"EXT CORE 1.00 (0fa0ae)"),
+            (30, b"00190000"),
+            (40, b"ROM BASE 0x118B2060"),
+            (70, b"FWVER=HPG 1.32"),
+            (100, b"PROTVER=27.31"),
+            (130, b"MOD=ZED-F9P"),
+            (160, b"GPS;GLO;GAL;BDS"),
+            (190, b"SBAS;QZSS"),
+        ];
+        for (offset, text) in fields {
+            payload[offset..offset + text.len()].copy_from_slice(text);
+        }
         let ver = MonVer::from_payload(&payload).unwrap();
+        let row = |name: &str, text: &str| (name.to_owned(), text.to_owned());
         assert_eq!(
             version_rows(&ver),
             [
-                ("Software".to_owned(), "EXT CORE 1.00 (0fa0ae)".to_owned()),
-                ("Hardware".to_owned(), "00190000".to_owned()),
-                ("Extension 1".to_owned(), "FWVER=HPG 1.32".to_owned()),
-                ("Extension 2".to_owned(), "PROTVER=27.31".to_owned()),
-                ("Extension 3".to_owned(), "MOD=ZED-F9P".to_owned()),
+                row("Software", "EXT CORE 1.00 (0fa0ae)"),
+                row("Hardware", "00190000"),
+                row("Extension 1", "ROM BASE 0x118B2060"),
+                row("Extension 2", "FWVER=HPG 1.32"),
+                row("Extension 3", "PROTVER=27.31"),
+                row("Extension 4", "MOD=ZED-F9P"),
+                row("Extension 5", "GPS;GLO;GAL;BDS"),
+                row("Extension 6", "SBAS;QZSS"),
             ]
         );
         let bare = MonVer::from_payload(&[0u8; 40]).unwrap();
-        assert_eq!(
-            version_rows(&bare)[2],
-            ("Extensions".to_owned(), "none".to_owned())
-        );
+        assert_eq!(version_rows(&bare)[2], row("Extensions", "none"));
     }
 
-    // The rows have one cell for each block, in the order of the message.
+    // The rows have one cell for each block, in the order of the message. Every number
+    // field of each block has its own value, so a swap of two fields fails. Layout of a
+    // block (3.14.9.1, offsets inside the 24 bytes): blockId 0, flags 1 (jammingState in
+    // bits 1..0), antStatus 2, antPower 3, postStatus 4 (U4, little endian), noisePerMS
+    // 12 (U2), agcCnt 14 (U2), cwSuppression 16, ofsI 17 (I1), magI 18, ofsQ 19 (I1),
+    // magQ 20. A negative I1 is the two's complement byte.
     #[test]
     fn the_rf_rows_have_one_column_for_each_block() {
-        // 3.14.9.1: 24 bytes for each block; blockId at 0, jammingState at 1, antStatus
-        // at 2, antPower at 3.
         let mut payload = vec![0u8; 4 + 2 * 24];
-        payload[5] = 0;
-        payload[4 + 24] = 1;
-        payload[4 + 24 + 1] = 0x02;
-        payload[4 + 24 + 2] = 0x04;
-        payload[4 + 24 + 3] = 0x01;
-        payload[1] = 2;
+        payload[1] = 2; // nBlocks
+        let first: [(usize, &[u8]); 9] = [
+            (0, &[0]),
+            (1, &[1]),
+            (2, &[2]),
+            (3, &[1]),
+            (4, &[0x04, 0x03, 0x02, 0x01]),
+            (12, &1001u16.to_le_bytes()),
+            (14, &2002u16.to_le_bytes()),
+            (16, &[33]),
+            (17, &[0xfb, 61, 7, 71]),
+        ];
+        let second: [(usize, &[u8]); 9] = [
+            (0, &[1]),
+            (1, &[3]),
+            (2, &[3]),
+            (3, &[0]),
+            (4, &[0x0d, 0x0c, 0x0b, 0x0a]),
+            (12, &3003u16.to_le_bytes()),
+            (14, &4004u16.to_le_bytes()),
+            (16, &[44]),
+            (17, &[0xf7, 81, 11, 91]),
+        ];
+        for (block, fields) in [(0, &first[..]), (1, &second[..])] {
+            for (offset, bytes) in fields {
+                let at = 4 + block * 24 + offset;
+                payload[at..at + bytes.len()].copy_from_slice(bytes);
+            }
+        }
         let rf = MonRf::from_payload(&payload).unwrap();
         let rows = rf_rows(&rf);
-        assert_eq!(rows.len(), 12);
+        let row =
+            |name: &str, a: &str, b: &str| (name.to_owned(), vec![a.to_owned(), b.to_owned()]);
         assert_eq!(
-            rows[0],
-            (
-                "Band".to_owned(),
-                vec!["L1 band".to_owned(), "L2 or L5 band".to_owned()]
-            )
-        );
-        assert_eq!(
-            rows[1].1,
+            rows,
             [
-                "unknown or monitor off",
-                "warning, interference visible, fix ok"
+                row("Band", "L1 band", "L2 or L5 band"),
+                row(
+                    "Jamming state",
+                    "ok, no significant jamming",
+                    "critical, interference visible, no fix"
+                ),
+                row("Antenna status", "ok", "short circuit"),
+                row("Antenna power", "on", "off"),
+                row("Noise per ms", "1001", "3003"),
+                row("AGC count (0 to 8191)", "2002", "4004"),
+                row("CW suppression (0 none, 255 strong)", "33", "44"),
+                row("I offset", "-5", "-9"),
+                row("I magnitude", "61", "81"),
+                row("Q offset", "7", "11"),
+                row("Q magnitude", "71", "91"),
+                row("POST status", "0x01020304", "0x0a0b0c0d"),
             ]
         );
-        assert_eq!(rows[2].1, ["init", "open circuit"]);
-        assert_eq!(rows[3].1, ["off", "on"]);
-        assert_eq!(rows[5].0, "AGC count (0 to 8191)");
-        assert_eq!(rows[6].0, "CW suppression (0 none, 255 strong)");
-        assert_eq!(rows[11].1, ["0x00000000", "0x00000000"]);
         let empty = MonRf::from_payload(&[0, 0, 0, 0]).unwrap();
         assert!(rf_rows(&empty).is_empty());
     }

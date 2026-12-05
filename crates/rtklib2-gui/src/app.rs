@@ -58,7 +58,8 @@ pub(crate) struct Model {
     pub(crate) recording: Option<PathBuf>,
     /// Bytes written to the recording file.
     pub(crate) recorded_bytes: u64,
-    /// The newest messages that the fix, sky and signal panels show.
+    /// The newest messages that the fix, sky, signal and device panels show; the
+    /// dashboard reads the history, which `apply` fills from them.
     pub(crate) live: LiveData,
     /// The samples that the dashboard plots; one history for each connection.
     pub(crate) history: History,

@@ -17,8 +17,10 @@ pub(crate) const HISTORY_WINDOW: Duration = Duration::from_secs(600);
 /// most 40 navigation solutions come in each second.
 const SHORTEST_MEASUREMENT_PERIOD: Duration = Duration::from_millis(25);
 
-/// The most samples of one series. This is a memory bound, not a start value: at every
-/// rate that the document allows, a sample leaves by age before this bound drops it.
+/// The most samples of one series. This is a memory bound, not a start value: the
+/// window divided by the shortest measurement period. The window is inclusive (a sample
+/// that is exactly the window old stays), so at the fastest rate it can hold one sample
+/// more than this bound; then the bound drops the oldest one.
 pub(crate) const MAX_SAMPLES: usize =
     (HISTORY_WINDOW.as_millis() / SHORTEST_MEASUREMENT_PERIOD.as_millis()) as usize;
 
@@ -220,38 +222,39 @@ pub(crate) fn local_points(
     first: Option<GeoPoint>,
     reference: Reference,
 ) -> Vec<[f64; 3]> {
+    let ecef: Vec<[f64; 3]> = points.iter().map(GeoPoint::ecef).collect();
     let (ref_ecef, ref_geodetic) = match reference {
         Reference::FirstFix => match first {
             Some(first) => (first.ecef(), first.geodetic()),
             None => return Vec::new(),
         },
-        Reference::WindowMean => {
-            if points.is_empty() {
-                return Vec::new();
-            }
-            let mut sum = [0.0; 3];
-            for point in points {
-                let ecef = point.ecef();
-                for (total, value) in sum.iter_mut().zip(ecef) {
-                    *total += value;
-                }
-            }
-            let mean = sum.map(|total| total / points.len() as f64);
-            (mean, ecef_to_geodetic(&mean))
-        }
+        Reference::WindowMean => match mean(&ecef) {
+            Some(mean) => (mean, ecef_to_geodetic(&mean)),
+            None => return Vec::new(),
+        },
     };
-    points
-        .iter()
+    ecef.iter()
         .map(|point| {
-            let ecef = point.ecef();
             let delta = [
-                ecef[0] - ref_ecef[0],
-                ecef[1] - ref_ecef[1],
-                ecef[2] - ref_ecef[2],
+                point[0] - ref_ecef[0],
+                point[1] - ref_ecef[1],
+                point[2] - ref_ecef[2],
             ];
             ecef_to_enu(&ref_geodetic, &delta)
         })
         .collect()
+}
+
+/// The mean of each axis; `None` for no point.
+fn mean(points: &[[f64; 3]]) -> Option<[f64; 3]> {
+    if points.is_empty() {
+        return None;
+    }
+    let n = points.len() as f64;
+    let sum = points.iter().fold([0.0; 3], |sum, point| {
+        [sum[0] + point[0], sum[1] + point[1], sum[2] + point[2]]
+    });
+    Some(sum.map(|total| total / n))
 }
 
 /// Number, mean and standard deviation of local points.
@@ -267,27 +270,19 @@ pub(crate) struct Statistics {
 
 /// The statistics of `points`; `None` for no point.
 pub(crate) fn statistics(points: &[[f64; 3]]) -> Option<Statistics> {
-    if points.is_empty() {
-        return None;
-    }
+    let mean = mean(points)?;
     let n = points.len() as f64;
-    let mut mean = [0.0; 3];
-    for point in points {
-        for (total, value) in mean.iter_mut().zip(point) {
-            *total += value;
+    let squares = points.iter().fold([0.0; 3], |sum, point| {
+        let mut next = sum;
+        for ((total, value), center) in next.iter_mut().zip(point).zip(mean) {
+            *total += (value - center).powi(2);
         }
-    }
-    let mean = mean.map(|total| total / n);
-    let mut variance = [0.0; 3];
-    for point in points {
-        for axis in 0..3 {
-            variance[axis] += (point[axis] - mean[axis]).powi(2);
-        }
-    }
+        next
+    });
     Some(Statistics {
         n: points.len(),
         mean,
-        std_dev: variance.map(|sum| (sum / n).sqrt()),
+        std_dev: squares.map(|sum| (sum / n).sqrt()),
     })
 }
 
