@@ -2,7 +2,11 @@
 //!
 //! Every key has its name, Key ID, type, scale and unit as in the configuration item
 //! tables of 6.9: RATE (6.9.18), SIGNAL (6.9.23), NAVSPG (6.9.14), NAVHPG (6.9.13),
-//! USBINPROT (6.9.38), USBOUTPROT (6.9.39) and MSGOUT (6.9.11). [`ALL`] lists them.
+//! USBINPROT (6.9.38), USBOUTPROT (6.9.39), MSGOUT (6.9.11), TMODE (6.9.28) and ITFM
+//! (6.9.8). [`ALL`] lists them.
+//!
+//! [`value_names`] and [`value_name`] give the constant names of the coded values of
+//! four keys, and [`constellation_enable`] gives the constellation key of a signal key.
 
 use super::{KeyId, KeyInfo, ValueKind};
 
@@ -65,4 +69,88 @@ keys! {
     MSGOUT_UBX_MON_RF_USB, "CFG-MSGOUT-UBX_MON_RF_USB", 0x2091035c, U1, None, None;
     MSGOUT_UBX_RXM_RAWX_USB, "CFG-MSGOUT-UBX_RXM_RAWX_USB", 0x209102a7, U1, None, None;
     MSGOUT_UBX_RXM_SFRBX_USB, "CFG-MSGOUT-UBX_RXM_SFRBX_USB", 0x20910234, U1, None, None;
+    // 6.9.28, Table 51 (CFG-TMODE-MODE, E1) and 6.9.8, Table 16 (CFG-ITFM-ENABLE, L).
+    TMODE_MODE, "CFG-TMODE-MODE", 0x20030001, E1, None, None;
+    ITFM_ENABLE, "CFG-ITFM-ENABLE", 0x1041000d, L, None, None;
+}
+
+/// CFG-NAVHPG-DGNSSMODE, Table 23 (6.9.13). The names are the Constant column.
+const DGNSSMODE_NAMES: &[(u64, &str)] = &[(2, "RTK_FLOAT"), (3, "RTK_FIXED")];
+
+/// CFG-NAVSPG-FIXMODE, Table 25 (6.9.14).
+const FIXMODE_NAMES: &[(u64, &str)] = &[(1, "2DONLY"), (2, "3DONLY"), (3, "AUTO")];
+
+/// CFG-NAVSPG-DYNMODEL, Table 27 (6.9.14). Table 27 marks 9 to 12 as "not available in
+/// all products".
+const DYNMODEL_NAMES: &[(u64, &str)] = &[
+    (0, "PORT"),
+    (2, "STAT"),
+    (3, "PED"),
+    (4, "AUTOMOT"),
+    (5, "SEA"),
+    (6, "AIR1"),
+    (7, "AIR2"),
+    (8, "AIR4"),
+    (9, "WRIST"),
+    (10, "BIKE"),
+    (11, "MOWER"),
+    (12, "ESCOOTER"),
+];
+
+/// CFG-TMODE-MODE, Table 52 (6.9.28).
+const TMODE_MODE_NAMES: &[(u64, &str)] = &[(0, "DISABLED"), (1, "SURVEY_IN"), (2, "FIXED")];
+
+/// The listed values of an E1 key and their constant names, in the order of the table.
+///
+/// Sources: Table 23 (CFG-NAVHPG-DGNSSMODE), Table 25 (CFG-NAVSPG-FIXMODE), Table 27
+/// (CFG-NAVSPG-DYNMODEL; 9 to 12 are "not available in all products") and Table 52
+/// (CFG-TMODE-MODE), all of UBX-22008968 R01. Every other key gives an empty slice.
+pub fn value_names(id: KeyId) -> &'static [(u64, &'static str)] {
+    if id == NAVHPG_DGNSSMODE.id {
+        DGNSSMODE_NAMES
+    } else if id == NAVSPG_FIXMODE.id {
+        FIXMODE_NAMES
+    } else if id == NAVSPG_DYNMODEL.id {
+        DYNMODEL_NAMES
+    } else if id == TMODE_MODE.id {
+        TMODE_MODE_NAMES
+    } else {
+        &[]
+    }
+}
+
+/// The constant name of the value `bits` of the key `id`, or `None` when the key has no
+/// list in [`value_names`] or the value is not in it (the caller shows the number).
+pub fn value_name(id: KeyId, bits: u64) -> Option<&'static str> {
+    value_names(id)
+        .iter()
+        .find(|(value, _)| *value == bits)
+        .map(|(_, name)| *name)
+}
+
+/// Each signal key and the constellation key that governs it. 6.9.23 (page 265) says:
+/// "The enable items for individual signals are governed by their corresponding
+/// constellation enable item". The Key IDs are those of Table 45 (page 265).
+const CONSTELLATION_OF_SIGNAL: &[(KeyInfo, KeyInfo)] = &[
+    (SIGNAL_GPS_L1CA_ENA, SIGNAL_GPS_ENA),
+    (SIGNAL_GPS_L2C_ENA, SIGNAL_GPS_ENA),
+    (SIGNAL_SBAS_L1CA_ENA, SIGNAL_SBAS_ENA),
+    (SIGNAL_GAL_E1_ENA, SIGNAL_GAL_ENA),
+    (SIGNAL_GAL_E5B_ENA, SIGNAL_GAL_ENA),
+    (SIGNAL_BDS_B1_ENA, SIGNAL_BDS_ENA),
+    (SIGNAL_BDS_B2_ENA, SIGNAL_BDS_ENA),
+    (SIGNAL_QZSS_L1CA_ENA, SIGNAL_QZSS_ENA),
+    (SIGNAL_QZSS_L1S_ENA, SIGNAL_QZSS_ENA),
+    (SIGNAL_QZSS_L2C_ENA, SIGNAL_QZSS_ENA),
+    (SIGNAL_GLO_L1_ENA, SIGNAL_GLO_ENA),
+    (SIGNAL_GLO_L2_ENA, SIGNAL_GLO_ENA),
+];
+
+/// The constellation enable key that governs the signal enable key `id` (6.9.23,
+/// Table 45), or `None` for every other key, also for the constellation keys.
+pub fn constellation_enable(id: KeyId) -> Option<KeyId> {
+    CONSTELLATION_OF_SIGNAL
+        .iter()
+        .find(|(signal, _)| signal.id == id)
+        .map(|(_, constellation)| constellation.id)
 }
