@@ -6,7 +6,7 @@ use std::fmt;
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum Error {
-    /// The file could not be read.
+    /// A file or a stream could not be read or written.
     Io(std::io::Error),
     /// A header line is not valid, or the header is not complete.
     Header {
