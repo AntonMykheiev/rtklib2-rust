@@ -1,8 +1,8 @@
 //! Test data of the unit tests of `ephemeris.rs`: records of the navigation file
 //! `testdata/rinex/STR100AUS_R_20263000000_01D_MN.rnx`, copied line by line, and the
 //! lines `4 satposs` of the stored C trace `testdata/reference/spp_multi_str1_trace.txt`
-//! that belong to them. Each record has 8 lines of the file; the doc comment of a
-//! record names the first line and the last line.
+//! that belong to them. Each record has 8 lines of the file (a GLONASS record has 4);
+//! the doc comment of a record names the first line and the last line.
 //!
 //! Navigation records: IGS station STR1, © Commonwealth of Australia (Geoscience
 //! Australia) 2026, licensed under Creative Commons Attribution 4.0 International
@@ -564,5 +564,160 @@ pub(super) const CASES: [TraceCase; 11] = [
         dts: -472765.673,
         var: 11.560,
         records: &[&L101, &L949],
+    },
+];
+
+/// One GLONASS navigation record: the 4 lines of the RINEX 3 file.
+pub(super) struct GlonassRecord {
+    /// The lines of the record, as in the file (80 characters each).
+    pub lines: [&'static str; 4],
+}
+
+/// A line `4 satposs` of the C trace for a GLONASS satellite, with the epoch of its
+/// `3 satposs` line (`teph`, GPS time) and the records that the satellite needs: the
+/// record that C chose and the one of the next toe, so that a wrong choice gives another
+/// result. The fields are as in [`TraceCase`].
+pub(super) struct GlonassCase {
+    /// Line of the line `4 satposs` in the trace file.
+    pub trace_line: u32,
+    /// Satellite id.
+    pub satellite: &'static str,
+    /// Epoch `teph` of the `3 satposs` line: year, month, day, hour, minute, second.
+    pub epoch: [f64; 6],
+    /// `pr=` in m.
+    pub pr: f64,
+    /// `time=`: fraction of the second of the transmission time (s).
+    pub time: f64,
+    /// `dt=`: the satellite clock correction (s).
+    pub dt: f64,
+    /// `rs=`: the position in m.
+    pub rs: [f64; 3],
+    /// `dts=`: the clock bias in ns.
+    pub dts: f64,
+    /// `var=`: the variance in m^2.
+    pub var: f64,
+    /// The records of the satellite.
+    pub records: &'static [&'static GlonassRecord],
+}
+/// R15, file lines 133 to 136.
+pub(super) const L133: GlonassRecord = GlonassRecord {
+    lines: [
+        "R15 2026 10 27 00 15 00 5.088094621897E-05-0.000000000000E+00 1.728000000000E+05",
+        "    -1.739834082031E+04-1.076172828674E+00-4.656612873077E-09 0.000000000000E+00",
+        "     1.591049316406E+04 8.017272949219E-01-1.862645149231E-09 0.000000000000E+00",
+        "    -9.738991210938E+03 3.225961685181E+00-9.313225746155E-10 0.000000000000E+00",
+    ],
+};
+/// R17, file lines 137 to 140.
+pub(super) const L137: GlonassRecord = GlonassRecord {
+    lines: [
+        "R17 2026 10 27 00 15 00 3.426391631365E-04 2.728484105319E-12 1.728000000000E+05",
+        "    -1.036846826172E+04 1.033401489258E-02-4.656612873077E-09 0.000000000000E+00",
+        "     6.666230957031E+03-3.061038017273E+00-0.000000000000E+00 4.000000000000E+00",
+        "    -2.230885888672E+04-9.236583709717E-01 0.000000000000E+00 0.000000000000E+00",
+    ],
+};
+/// R14, file lines 149 to 152.
+pub(super) const L149: GlonassRecord = GlonassRecord {
+    lines: [
+        "R14 2026 10 27 00 15 00 3.453344106674E-05 0.000000000000E+00 1.728000000000E+05",
+        "    -2.241755957031E+04 9.628667831421E-01-3.725290298462E-09 0.000000000000E+00",
+        "     9.457597656250E+03-4.455556869507E-01-9.313225746155E-10-7.000000000000E+00",
+        "     7.709999023438E+03 3.347608566284E+00-2.793967723846E-09 0.000000000000E+00",
+    ],
+};
+/// R15, file lines 569 to 572.
+pub(super) const L569: GlonassRecord = GlonassRecord {
+    lines: [
+        "R15 2026 10 27 00 45 00 5.088001489639E-05-0.000000000000E+00 1.746000000000E+05",
+        "    -1.862807812500E+04-2.998981475830E-01-4.656612873077E-09 0.000000000000E+00",
+        "     1.705062402344E+04 4.246578216553E-01-9.313225746155E-10 0.000000000000E+00",
+        "    -3.630808105469E+03 3.516823768616E+00-1.862645149231E-09 0.000000000000E+00",
+    ],
+};
+/// R17, file lines 573 to 576.
+pub(super) const L573: GlonassRecord = GlonassRecord {
+    lines: [
+        "R17 2026 10 27 00 45 00 3.426447510719E-04 2.728484105319E-12 1.746000000000E+05",
+        "    -1.076819921875E+04-4.554605484009E-01-4.656612873077E-09 0.000000000000E+00",
+        "     1.044520996094E+03-3.133164405823E+00 9.313225746155E-10 4.000000000000E+00",
+        "    -2.308585791016E+04 6.579589843750E-02 0.000000000000E+00 0.000000000000E+00",
+    ],
+};
+/// R14, file lines 585 to 588.
+pub(super) const L585: GlonassRecord = GlonassRecord {
+    lines: [
+        "R14 2026 10 27 00 45 00 3.453344106674E-05 0.000000000000E+00 1.746000000000E+05",
+        "    -2.017960205078E+04 1.483775138855E+00-2.793967723846E-09 0.000000000000E+00",
+        "     8.107337402344E+03-1.070015907288E+00-0.000000000000E+00-7.000000000000E+00",
+        "     1.336040820312E+04 2.889934539795E+00-3.725290298462E-09 0.000000000000E+00",
+    ],
+};
+/// GLONASS cases of the C trace.
+pub(super) const GLONASS_CASES: [GlonassCase; 5] = [
+    // Trace line 17, `3 satposs` line 4.
+    GlonassCase {
+        trace_line: 17,
+        satellite: "R14",
+        epoch: [2026.0, 10.0, 27.0, 0.0, 0.0, 0.0],
+        pr: 21587755.455,
+        time: 0.927956465,
+        dt: 0.000034533,
+        rs: [-23144780.995, 9739114.367, 4569208.981],
+        dts: 34533.441,
+        var: 25.000,
+        records: &[&L149, &L585],
+    },
+    // Trace line 1706, `3 satposs` line 1692.
+    GlonassCase {
+        trace_line: 1706,
+        satellite: "R15",
+        epoch: [2026.0, 10.0, 27.0, 0.0, 18.0, 0.0],
+        pr: 19497157.576,
+        time: 0.934913602,
+        dt: 0.000050881,
+        rs: [-17566813.417, 16038422.029, -9213583.266],
+        dts: 50880.946,
+        var: 25.000,
+        records: &[&L133, &L569],
+    },
+    // Trace line 1429, `3 satposs` line 1412.
+    GlonassCase {
+        trace_line: 1429,
+        satellite: "R17",
+        epoch: [2026.0, 10.0, 27.0, 0.0, 15.0, 0.0],
+        pr: 19848063.811,
+        time: 0.933451346,
+        dt: 0.000342639,
+        rs: [-10368696.075, 6721512.613, -22292083.950],
+        dts: 342639.114,
+        var: 25.000,
+        records: &[&L137, &L573],
+    },
+    // Trace line 1474, `3 satposs` line 1459.
+    GlonassCase {
+        trace_line: 1474,
+        satellite: "R15",
+        epoch: [2026.0, 10.0, 27.0, 0.0, 15.0, 30.0],
+        pr: 19457052.764,
+        time: 0.935047377,
+        dt: 0.000050881,
+        rs: [-17411153.497, 15920051.785, -9700472.566],
+        dts: 50880.946,
+        var: 25.000,
+        records: &[&L133, &L569],
+    },
+    // Trace line 2929, `3 satposs` line 2915.
+    GlonassCase {
+        trace_line: 2929,
+        satellite: "R15",
+        epoch: [2026.0, 10.0, 27.0, 0.0, 30.0, 30.0],
+        pr: 19750704.643,
+        time: 0.934067861,
+        dt: 0.000050880,
+        rs: [-18196485.287, 16573243.641, -6709808.522],
+        dts: 50880.015,
+        var: 25.000,
+        records: &[&L133, &L569],
     },
 ];
