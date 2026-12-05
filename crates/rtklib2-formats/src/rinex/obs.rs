@@ -7,12 +7,14 @@
 //! commit. Column positions are the ones of the RINEX 2.11 and 3.04 documents.
 
 use super::{
-    EPOCH_TIME_WIDTH, FIRST_VERSION, LAST_VERSION, Line, Lines, field, header_label, label_has,
-    parse_number, parse_time, parse_version_line_up_to,
+    EPOCH_TIME_WIDTH, FIRST_VERSION, FIRST_VERSION_3, Line, Lines, field, header_label, label_has,
+    parse_number, parse_satellite, parse_time, parse_version_line_up_to, system_letter,
 };
 use crate::Error;
 use rtklib2_core::obs::{CodeSelection, ObsEpoch, SatObs, SignalObs};
-use rtklib2_core::sat::{Satellite, System};
+#[cfg(doc)]
+use rtklib2_core::sat::Satellite;
+use rtklib2_core::sat::System;
 use rtklib2_core::signal::Code;
 use std::cmp::Ordering;
 use std::io::BufRead;
@@ -27,11 +29,6 @@ const VERSION_2_12: f64 = 2.12;
 /// version 3 rules, `ver>2.99`, `src/rinex.c:771`).
 const LAST_OBS_VERSION: f64 = 3.05;
 
-/// First RINEX 3 version. C: `ver<=2.99` selects the RINEX 2 layout and any larger
-/// number the RINEX 3 layout (`src/rinex.c:743`, `:771`); a version between 2.99 and
-/// 3.00 is not a version of the standard and gives [`Error::UnsupportedVersion`].
-const FIRST_VERSION_3: f64 = 3.0;
-
 /// The version whose BeiDou band `1` is band `2`. C: `fabs(ver-3.02)<1e-3`,
 /// `src/rinex.c:427`.
 const BEIDOU_B1_VERSION: f64 = 3.02;
@@ -41,9 +38,6 @@ const BEIDOU_B1_TOLERANCE: f64 = 1e-3;
 
 /// File type letter of an observation file. C: `case 'O'`, `src/rinex.c:721`.
 const OBSERVATION_FILE_TYPE: u8 = b'O';
-
-/// Column of the satellite system letter. C: `buff[40]`, `src/rinex.c:694`.
-const SYSTEM_COLUMN: usize = 40;
 
 /// Column and width of the time system of `TIME OF FIRST OBS`. C:
 /// `strncmp(buff+48,"GPS",3)`, `src/rinex.c:477`.
@@ -482,12 +476,6 @@ fn parse_digit(column: &[u8]) -> Result<u8, ()> {
     }
 }
 
-/// Reads a satellite id of 3 columns. An id that is not valid gives `None`, and C
-/// drops the record (`satid2no`, `src/rtkcmn.c:475`).
-fn parse_satellite(id: &[u8]) -> Option<Satellite> {
-    std::str::from_utf8(id).ok()?.parse().ok()
-}
-
 /// The RINEX 3 code of a RINEX 2 observation type for one system, or `None`. C:
 /// `convcode`, `src/rinex.c:266-349`. Returns the kind letter and the code text
 /// (band digit and attribute letter).
@@ -888,14 +876,11 @@ impl<R: BufRead> Decoder<R> {
     /// The line `RINEX VERSION / TYPE`. C: `readrnxh`, `src/rinex.c:672-712`.
     fn apply_version(&mut self, line: &Line) -> Result<(), Fail> {
         let version = parse_version_line_up_to(line, OBSERVATION_FILE_TYPE, LAST_OBS_VERSION)?;
-        if version > LAST_VERSION && version < FIRST_VERSION_3 {
-            return Err(Fail::Error(Error::UnsupportedVersion { version }));
-        }
         self.version = version;
         self.version_seen = true;
         // The system letter sets the default time system (`src/rinex.c:698-710`). C
         // keeps Galileo and QZSS times as they are, so they are read as GPS time.
-        match line.bytes.get(SYSTEM_COLUMN).copied().unwrap_or(b' ') {
+        match system_letter(&line.bytes) {
             b' ' | b'G' | b'S' | b'M' | b'E' | b'J' => self.time_system = TimeSystem::Gps,
             b'R' => self.time_system = TimeSystem::Utc,
             b'C' => self.time_system = TimeSystem::BeiDou,
