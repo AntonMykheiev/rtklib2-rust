@@ -71,6 +71,10 @@ const SIG_CORR_SOURCE_AT: usize = 8;
 const SIG_IONO_MODEL_AT: usize = 9;
 const SIG_FLAGS_AT: usize = 10;
 
+/// Largest absolute elevation in degrees; `elev` outside -90..=90 is "unknown"
+/// (3.15.16: `elev`, "range: +/-90, unknown if out of range").
+const ELEV_MAX_DEG: i8 = 90;
+
 /// Scale of `prRes`: 0.1 m per count (3.15.16, 3.15.18).
 const PR_RES_SCALE: f64 = 0.1;
 
@@ -97,14 +101,14 @@ const SAT_DO_CORR_BIT: u32 = 1 << 22;
 const SAT_CLAS_CORR_BIT: u32 = 1 << 23;
 
 // Bits of the `sigFlags` field of a signal (X2, 3.15.18).
-const SIG_HEALTH_MASK: u16 = 0b11;
-const SIG_PR_SMOOTHED_BIT: u16 = 1 << 2;
-const SIG_PR_USED_BIT: u16 = 1 << 3;
-const SIG_CR_USED_BIT: u16 = 1 << 4;
-const SIG_DO_USED_BIT: u16 = 1 << 5;
-const SIG_PR_CORR_BIT: u16 = 1 << 6;
-const SIG_CR_CORR_BIT: u16 = 1 << 7;
-const SIG_DO_CORR_BIT: u16 = 1 << 8;
+const SIG_HEALTH_MASK: u32 = 0b11;
+const SIG_PR_SMOOTHED_BIT: u32 = 1 << 2;
+const SIG_PR_USED_BIT: u32 = 1 << 3;
+const SIG_CR_USED_BIT: u32 = 1 << 4;
+const SIG_DO_USED_BIT: u32 = 1 << 5;
+const SIG_PR_CORR_BIT: u32 = 1 << 6;
+const SIG_CR_CORR_BIT: u32 = 1 << 7;
+const SIG_DO_CORR_BIT: u32 = 1 << 8;
 
 /// Signal quality indicator, `qualityInd` (3.15.16 bits 2..0, 3.15.18 offset 15).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,7 +125,9 @@ pub enum SignalQuality {
     CodeLocked,
     /// 5, 6 or 7: code and carrier locked and time synchronized.
     CodeAndCarrierLocked,
-    /// A value that the document does not list.
+    /// A value that the document does not list. Only NAV-SIG can give it
+    /// (`qualityInd` is a U1 there); in NAV-SAT the field has 3 bits and every value
+    /// is listed.
     Other(u8),
 }
 
@@ -177,18 +183,20 @@ pub enum OrbitSource {
     /// 4: AssistNow Autonomous orbit is used.
     AssistNowAutonomous,
     /// 5, 6 or 7: other orbit information is used. The value is the raw one.
-    Other(u8),
+    OtherOrbitInfo(u8),
 }
 
 impl OrbitSource {
     fn from_raw(raw: u8) -> OrbitSource {
-        match raw {
+        match raw & SAT_ORBIT_MASK as u8 {
             0 => OrbitSource::None,
             1 => OrbitSource::Ephemeris,
             2 => OrbitSource::Almanac,
             3 => OrbitSource::AssistNowOffline,
             4 => OrbitSource::AssistNowAutonomous,
-            other => OrbitSource::Other(other),
+            // The masked value has 3 bits, so this arm is 5, 6 and 7 (3.15.16: "other
+            // orbit information is used"); every value of the field is listed.
+            other => OrbitSource::OtherOrbitInfo(other),
         }
     }
 }
@@ -277,11 +285,13 @@ pub struct SatInfo {
     pub satellite: Option<Satellite>,
     /// Carrier to noise ratio in dB-Hz (`cno`).
     pub cno_dbhz: u8,
-    /// Elevation in degrees (`elev`, range +/-90; unknown if out of range).
-    pub elevation_deg: f64,
-    /// Azimuth in degrees (`azim`, range 0 to 360; unknown if elevation is out of
-    /// range).
-    pub azimuth_deg: f64,
+    /// Elevation in degrees (`elev`). `None` when `elev` is outside -90..=90: the
+    /// document calls it unknown then (3.15.16).
+    pub elevation_deg: Option<i8>,
+    /// Azimuth in degrees (`azim`, range 0 to 360). `None` when `elevation_deg` is
+    /// `None`: the document calls it unknown if the elevation is out of range
+    /// (3.15.16).
+    pub azimuth_deg: Option<i16>,
     /// Pseudorange residual in metres (`prRes`, 0.1 m per count).
     pub pr_res_m: f64,
     /// Signal quality indicator (`qualityInd`).
@@ -384,7 +394,7 @@ pub struct NavSig {
     pub signals: Vec<SignalInfo>,
 }
 
-/// Checks the version and the size, and gives `iTOW` and the entries part.
+/// Checks the version and the size, and gives `iTOW` and the number of entries.
 fn split<'a>(fields: &Fields<'a>, version: u8, entry_len: usize) -> Result<(u32, usize), Error> {
     fields.expect_min_len(HEADER_LEN)?;
     if fields.u1(VERSION_AT)? != version {
@@ -406,20 +416,23 @@ fn sat_entry(fields: &Fields<'_>, n: usize) -> Result<SatInfo, Error> {
     let gnss_id = fields.u1(base + SAT_GNSS_ID_AT)?;
     let sv_id = fields.u1(base + SAT_SV_ID_AT)?;
     let flags = fields.x4(base + SAT_FLAGS_AT)?;
+    let elev = fields.i1(base + SAT_ELEV_AT)?;
+    let known = (-ELEV_MAX_DEG..=ELEV_MAX_DEG).contains(&elev);
+    let azim = fields.i2(base + SAT_AZIM_AT)?;
     Ok(SatInfo {
         gnss_id,
         sv_id,
         satellite: ids::satellite(gnss_id, sv_id),
         cno_dbhz: fields.u1(base + SAT_CNO_AT)?,
-        elevation_deg: f64::from(fields.i1(base + SAT_ELEV_AT)?),
-        azimuth_deg: f64::from(fields.i2(base + SAT_AZIM_AT)?),
+        elevation_deg: known.then_some(elev),
+        azimuth_deg: known.then_some(azim),
         pr_res_m: f64::from(fields.i2(base + SAT_PR_RES_AT)?) * PR_RES_SCALE,
         quality: SignalQuality::from_raw((flags & SAT_QUALITY_MASK) as u8),
         used: bit(flags, SAT_USED_BIT),
         health: Health::from_raw(((flags >> SAT_HEALTH_SHIFT) & SAT_HEALTH_MASK) as u8),
         diff_corr: bit(flags, SAT_DIFF_CORR_BIT),
         smoothed: bit(flags, SAT_SMOOTHED_BIT),
-        orbit_source: OrbitSource::from_raw(((flags >> SAT_ORBIT_SHIFT) & SAT_ORBIT_MASK) as u8),
+        orbit_source: OrbitSource::from_raw((flags >> SAT_ORBIT_SHIFT) as u8),
         eph_avail: bit(flags, SAT_EPH_AVAIL_BIT),
         alm_avail: bit(flags, SAT_ALM_AVAIL_BIT),
         ano_avail: bit(flags, SAT_ANO_AVAIL_BIT),
@@ -440,8 +453,7 @@ fn sig_entry(fields: &Fields<'_>, n: usize) -> Result<SignalInfo, Error> {
     let gnss_id = fields.u1(base + SIG_GNSS_ID_AT)?;
     let sv_id = fields.u1(base + SIG_SV_ID_AT)?;
     let sig_id = fields.u1(base + SIG_SIG_ID_AT)?;
-    let flags = fields.x2(base + SIG_FLAGS_AT)?;
-    let flag = |mask: u16| flags & mask != 0;
+    let flags = u32::from(fields.x2(base + SIG_FLAGS_AT)?);
     Ok(SignalInfo {
         gnss_id,
         sv_id,
@@ -455,13 +467,13 @@ fn sig_entry(fields: &Fields<'_>, n: usize) -> Result<SignalInfo, Error> {
         correction_source: CorrectionSource::from_raw(fields.u1(base + SIG_CORR_SOURCE_AT)?),
         iono_model: IonoModel::from_raw(fields.u1(base + SIG_IONO_MODEL_AT)?),
         health: Health::from_raw((flags & SIG_HEALTH_MASK) as u8),
-        pr_smoothed: flag(SIG_PR_SMOOTHED_BIT),
-        pr_used: flag(SIG_PR_USED_BIT),
-        cr_used: flag(SIG_CR_USED_BIT),
-        do_used: flag(SIG_DO_USED_BIT),
-        pr_corr_used: flag(SIG_PR_CORR_BIT),
-        cr_corr_used: flag(SIG_CR_CORR_BIT),
-        do_corr_used: flag(SIG_DO_CORR_BIT),
+        pr_smoothed: bit(flags, SIG_PR_SMOOTHED_BIT),
+        pr_used: bit(flags, SIG_PR_USED_BIT),
+        cr_used: bit(flags, SIG_CR_USED_BIT),
+        do_used: bit(flags, SIG_DO_USED_BIT),
+        pr_corr_used: bit(flags, SIG_PR_CORR_BIT),
+        cr_corr_used: bit(flags, SIG_CR_CORR_BIT),
+        do_corr_used: bit(flags, SIG_DO_CORR_BIT),
     })
 }
 
@@ -587,8 +599,8 @@ mod tests {
         assert_eq!((a.gnss_id, a.sv_id), (0, 5));
         assert_eq!(a.satellite, Some(sat(System::Gps, 5)));
         assert_eq!(a.cno_dbhz, 42);
-        assert_eq!(a.elevation_deg, -10.0);
-        assert_eq!(a.azimuth_deg, 300.0);
+        assert_eq!(a.elevation_deg, Some(-10));
+        assert_eq!(a.azimuth_deg, Some(300));
         assert!((a.pr_res_m - -2.5).abs() < 1e-12);
         assert_eq!(a.quality, SignalQuality::CodeLocked);
         assert_eq!(a.health, Health::Healthy);
@@ -619,8 +631,8 @@ mod tests {
         assert_eq!((b.gnss_id, b.sv_id), (2, 11));
         assert_eq!(b.satellite, Some(sat(System::Galileo, 11)));
         assert_eq!(b.cno_dbhz, 37);
-        assert_eq!(b.elevation_deg, 90.0);
-        assert_eq!(b.azimuth_deg, 45.0);
+        assert_eq!(b.elevation_deg, Some(90));
+        assert_eq!(b.azimuth_deg, Some(45));
         assert!((b.pr_res_m - 123.4).abs() < 1e-12);
         assert_eq!(b.quality, SignalQuality::CodeAndCarrierLocked);
         assert_eq!(b.health, Health::Unhealthy);
@@ -653,12 +665,115 @@ mod tests {
         assert_eq!((c.gnss_id, c.sv_id), (3, 60));
         assert_eq!(c.satellite, None);
         assert_eq!(c.cno_dbhz, 20);
-        assert_eq!(c.elevation_deg, -1.0);
-        assert_eq!(c.azimuth_deg, 359.0);
+        assert_eq!(c.elevation_deg, Some(-1));
+        assert_eq!(c.azimuth_deg, Some(359));
         assert!((c.pr_res_m - -30.0).abs() < 1e-12);
         assert_eq!(c.quality, SignalQuality::NoSignal);
         assert_eq!(c.health, Health::Other(3));
         assert_eq!(c.orbit_source, OrbitSource::AssistNowOffline);
+        // flags 0x00000330 has no flag bit set.
+        assert_eq!(sat_flag_bools(c), [false; 15]);
+    }
+
+    /// The 15 single-bit flags of a satellite, in the order of the table of 3.15.16.
+    fn sat_flag_bools(e: &SatInfo) -> [bool; 15] {
+        [
+            e.used,
+            e.diff_corr,
+            e.smoothed,
+            e.eph_avail,
+            e.alm_avail,
+            e.ano_avail,
+            e.aop_avail,
+            e.sbas_corr_used,
+            e.rtcm_corr_used,
+            e.slas_corr_used,
+            e.spartn_corr_used,
+            e.pr_corr_used,
+            e.cr_corr_used,
+            e.do_corr_used,
+            e.clas_corr_used,
+        ]
+    }
+
+    #[test]
+    fn nav_sat_each_flag_bit_sets_exactly_its_field() {
+        // (bit number in `flags`, index in `sat_flag_bools`), by hand from the table of
+        // 3.15.16: svUsed 3, diffCorr 6, smoothed 7, ephAvail 11, almAvail 12, anoAvail
+        // 13, aopAvail 14, sbasCorrUsed 16, rtcmCorrUsed 17, slasCorrUsed 18,
+        // spartnCorrUsed 19, prCorrUsed 20, crCorrUsed 21, doCorrUsed 22, clasCorrUsed 23.
+        let bits = [
+            (3, 0),
+            (6, 1),
+            (7, 2),
+            (11, 3),
+            (12, 4),
+            (13, 5),
+            (14, 6),
+            (16, 7),
+            (17, 8),
+            (18, 9),
+            (19, 10),
+            (20, 11),
+            (21, 12),
+            (22, 13),
+            (23, 14),
+        ];
+        for (bit, index) in bits {
+            let mut p = sat_header(0, 1);
+            p.extend(sat_bytes(0, 1, 0, 0, 0, 0, 1u32 << bit));
+            let e = decode_sat(p).unwrap().satellites.remove(0);
+            let mut want = [false; 15];
+            want[index] = true;
+            assert_eq!(sat_flag_bools(&e), want, "bit {bit}");
+        }
+    }
+
+    #[test]
+    fn nav_sig_each_flag_bit_sets_exactly_its_field() {
+        // (bit number in `sigFlags`, index in the array below), by hand from the table of
+        // 3.15.18: prSmoothed 2, prUsed 3, crUsed 4, doUsed 5, prCorrUsed 6, crCorrUsed
+        // 7, doCorrUsed 8.
+        let bits = [(2, 0), (3, 1), (4, 2), (5, 3), (6, 4), (7, 5), (8, 6)];
+        for (bit, index) in bits {
+            let mut p = sig_header(0, 1);
+            p.extend(sig_bytes(0, 1, 0, 0, 0, 0, 0, 0, 0, 1u16 << bit));
+            let e = decode_sig(p).unwrap().signals.remove(0);
+            let got = [
+                e.pr_smoothed,
+                e.pr_used,
+                e.cr_used,
+                e.do_used,
+                e.pr_corr_used,
+                e.cr_corr_used,
+                e.do_corr_used,
+            ];
+            let mut want = [false; 7];
+            want[index] = true;
+            assert_eq!(got, want, "bit {bit}");
+            assert_eq!(e.health, Health::Unknown, "bit {bit}");
+        }
+    }
+
+    #[test]
+    fn nav_sat_unknown_elevation_gives_no_elevation_and_no_azimuth() {
+        // 3.15.16: elev range +/-90, unknown if out of range; azim unknown if the
+        // elevation is out of range. The azimuth bytes hold 123 in every case.
+        let one = |elev: i8| {
+            let mut p = sat_header(0, 1);
+            p.extend(sat_bytes(0, 1, 0, elev, 123, 0, 0));
+            decode_sat(p).unwrap().satellites.remove(0)
+        };
+        for elev in [-91, 91, -128, 127] {
+            let e = one(elev);
+            assert_eq!(e.elevation_deg, None, "elev {elev}");
+            assert_eq!(e.azimuth_deg, None, "elev {elev}");
+        }
+        for elev in [-90, 90] {
+            let e = one(elev);
+            assert_eq!(e.elevation_deg, Some(elev), "elev {elev}");
+            assert_eq!(e.azimuth_deg, Some(123), "elev {elev}");
+        }
     }
 
     #[test]
@@ -704,9 +819,9 @@ mod tests {
             OrbitSource::Almanac,
             OrbitSource::AssistNowOffline,
             OrbitSource::AssistNowAutonomous,
-            OrbitSource::Other(5),
-            OrbitSource::Other(6),
-            OrbitSource::Other(7),
+            OrbitSource::OtherOrbitInfo(5),
+            OrbitSource::OtherOrbitInfo(6),
+            OrbitSource::OtherOrbitInfo(7),
         ];
         for (raw, want) in orbit.into_iter().enumerate() {
             assert_eq!(one((raw as u32) << 8).orbit_source, want, "orbit {raw}");
@@ -789,24 +904,25 @@ mod tests {
         out
     }
 
+    /// Payload of NAV-SIG with the three entries of the field test (3.15.18).
     fn sig_payload() -> Vec<u8> {
-        // iTOW 0x0a0b0c0d = 168496141 ms, numSigs 3.
+        // Header (3.15.18, offsets 0 to 7): iTOW 0x0a0b0c0d = 168496141 ms, numSigs 3.
         let mut p = sig_header(0x0a0b_0c0d, 3);
-        // Entry 0: GPS svId 13, sigId 3 (L2 CL), freqId 0, prRes -45 = -4.5 m (0xffd3),
+        // Entry 0 (offsets 8 to 23): GPS svId 13, sigId 3 (L2 CL), freqId 0, prRes -45 = -4.5 m (0xffd3),
         // cno 44, qualityInd 5, corrSource 4 (RTCM3 OSR), ionoModel 8, sigFlags 0x003d:
         // health 1, prSmoothed, prUsed, crUsed, doUsed.
         p.extend([
             0x00, 0x0d, 0x03, 0x00, 0xd3, 0xff, 0x2c, 0x05, 0x04, 0x08, 0x3d, 0x00, 0x00, 0x00,
             0x00, 0x00,
         ]);
-        // Entry 1: GLONASS (gnssId 6) svId 255, sigId 2, freqId 13, prRes 777 = 77.7 m
+        // Entry 1 (offsets 24 to 39): GLONASS (gnssId 6) svId 255, sigId 2, freqId 13, prRes 777 = 77.7 m
         // (0x0309), cno 31, qualityInd 4, corrSource 1, ionoModel 2, sigFlags 0x01c2:
         // health 2, prCorrUsed, crCorrUsed, doCorrUsed.
         p.extend([
             0x06, 0xff, 0x02, 0x0d, 0x09, 0x03, 0x1f, 0x04, 0x01, 0x02, 0xc2, 0x01, 0x00, 0x00,
             0x00, 0x00,
         ]);
-        // Entry 2: Galileo (gnssId 2) svId 30, sigId 4, freqId 0, prRes 0, cno 27,
+        // Entry 2 (offsets 40 to 55): Galileo (gnssId 2) svId 30, sigId 4, freqId 0, prRes 0, cno 27,
         // qualityInd 9, corrSource 9, ionoModel 5 (the last three are not listed),
         // sigFlags 0x0007: health 3 (not listed), prSmoothed.
         p.extend([
