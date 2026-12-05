@@ -20,10 +20,10 @@ use std::io::BufRead;
 /// First RINEX version that the readers accept (RINEX 2).
 pub(crate) const FIRST_VERSION: f64 = 2.0;
 
-/// Last RINEX 2 version. [`parse_version_line`] accepts up to it (the navigation reader);
-/// the observation reader accepts up to its own, larger limit. C: `ver<=2.99` selects the
-/// RINEX 2 layout of the observation reader (`src/rinex.c:460`, `:743`) and `ver>=3.0` the
-/// RINEX 3 layout of the navigation reader (`src/rinex.c:1421`).
+/// Last RINEX 2 version. The readers accept a larger limit of their own (RINEX 3). C:
+/// `ver<=2.99` selects the RINEX 2 layout of the observation reader (`src/rinex.c:460`,
+/// `:743`) and the time of the day of a GLONASS record (`src/rinex.c:1331`), and
+/// `ver>=3.0` the RINEX 3 layout of the navigation reader (`src/rinex.c:1421`).
 pub(crate) const LAST_VERSION: f64 = 2.99;
 
 /// Column and width of the version. C: `str2num(buff,0,9)`, `src/rinex.c:673`.
@@ -31,7 +31,7 @@ const VERSION_COLUMN: usize = 0;
 const VERSION_WIDTH: usize = 9;
 
 /// Column of the file type letter. C: `*type=buff[20]`, `src/rinex.c:693`.
-const FILE_TYPE_COLUMN: usize = 20;
+pub(crate) const FILE_TYPE_COLUMN: usize = 20;
 
 /// Column of the header label. C: `label=buff+60`, `src/rinex.c:660` and `:358`.
 const LABEL_COLUMN: usize = 60;
@@ -164,16 +164,10 @@ pub(crate) fn label_has(label: &[u8], text: &str) -> bool {
 ///
 /// A file type other than `file_type` is [`Error::WrongFileType`]. This is checked
 /// first, as the reader needs the type before it reads the version. A version that
-/// does not parse is [`Error::Header`]; a version outside 2.00 to 2.99 is
+/// does not parse is [`Error::Header`]; a version outside 2.00 to `last` is
 /// [`Error::UnsupportedVersion`]. C has no such limits in `readrnxh`: it reads any
-/// number and keeps going with the layout that the version selects.
-pub(crate) fn parse_version_line(line: &Line, file_type: u8) -> Result<f64, Error> {
-    parse_version_line_up_to(line, file_type, LAST_VERSION)
-}
-
-/// Like [`parse_version_line`], with the last accepted version `last` instead of 2.99.
-/// The observation reader accepts the RINEX 3 versions too; the check of the gap
-/// between 2.99 and 3.00 is up to the caller.
+/// number and keeps going with the layout that the version selects. A reader that
+/// accepts RINEX 2 and 3 checks the gap between 2.99 and 3.00 itself.
 pub(crate) fn parse_version_line_up_to(
     line: &Line,
     file_type: u8,
@@ -435,6 +429,10 @@ mod tests {
         );
         assert_eq!(lines.number(), 5);
         assert!(lines.next_line().unwrap().is_none());
+    }
+
+    fn parse_version_line(line: &Line, file_type: u8) -> Result<f64, Error> {
+        parse_version_line_up_to(line, file_type, LAST_VERSION)
     }
 
     fn version_line(text: &str) -> Line {
