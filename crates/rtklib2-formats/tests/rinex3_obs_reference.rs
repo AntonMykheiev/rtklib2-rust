@@ -176,7 +176,7 @@ fn parse_teph(text: &str) -> Time {
 // The value is `transmission_pseudorange` with the code selection of the epoch, which is
 // the first non-zero slot value of C `satposs`.
 #[test]
-fn str1_first_pseudorange_matches_the_satposs_lines() {
+fn str1_transmission_pseudorange_matches_the_satposs_lines() {
     let obs = stored_obs();
     let trace = stored_trace();
     let mut checked = 0;
@@ -294,7 +294,7 @@ fn str1_every_epoch_has_the_selection_of_the_c_rule() {
 // records where `best_pseudorange` gives a code without a priority (0 at index 0, by the
 // amendment of the comment "Start").
 #[test]
-fn str1_d1_and_no_priority_counts() {
+fn str1_slot_value_counts_per_frequency_index() {
     let obs = stored_obs();
     let trace = stored_trace();
     println!("system index: selected code, records, selection has no value but another code has,");
@@ -1172,10 +1172,11 @@ fn the_selection_of_a_rinex_2_file_depends_on_the_version() {
     // The other systems have the list of `convcode` too: P1 is 1P for GLONASS (270-273).
     assert_eq!(selection.code(System::Glonass, 0), Some(Code::L1C));
     assert_eq!(selection.code(System::Navic, 0), None);
-    // Versions 2.10 and 2.99 are on the two sides of 2.12.
+    // 2.11 and 2.12 are on two sides of the C test `ver<=2.11` (`src/rinex.c:850`, `:858`);
+    // 2.115 is later than 2.11, so it has the selection.
     for (version, has) in [
         ("2.10", false),
-        ("2.115", false),
+        ("2.115", true),
         ("2.12", true),
         ("2.99", true),
     ] {
@@ -1577,4 +1578,115 @@ fn k8_a_type_list_label_of_the_other_version_is_read_over() {
     let obs = parse(&with_extra).unwrap();
     assert_eq!(obs, parse(&v2).unwrap());
     assert_eq!(obs.epochs[0].satellites[0].signals[0].code, Code::L1C);
+}
+
+// F1. Source: `src/rinex.c:850` (`p[i]=(ver<=2.11)?ind->idx[i]:ind->pos[i];`) and `:858`
+// (`if (ver<=2.11) {`): a version later than 2.11, such as 2.115, uses `pos` of
+// `set_index`. G02 has only the 1W type value, the selected code of index 0 is 1C, so it
+// has no pseudorange at index 0.
+#[test]
+fn a_version_between_2_11_and_2_12_has_the_selection() {
+    let obs = parse(&rinex_2_file("2.115", "C1")).unwrap();
+    let selection = obs.epochs[0].code_selection.expect("selection");
+    assert_eq!(selection.code(System::Gps, 0), Some(Code::L1C));
+    let g01 = &obs.epochs[0].satellites[0];
+    let g02 = &obs.epochs[0].satellites[1];
+    assert_eq!(
+        g01.pseudorange(0, Some(&selection)),
+        Some((Code::L1C, 21000000.25))
+    );
+    assert_eq!(g02.pseudorange(0, Some(&selection)), None);
+    assert_eq!(g02.transmission_pseudorange(Some(&selection)), None);
+    // The old rule has no selection at 2.11.
+    let old = parse(&rinex_2_file("2.11", "C1")).unwrap();
+    assert_eq!(old.epochs[0].code_selection, None);
+}
+
+// F2. Source: `set_index` reads the code of every type of the list, whatever its kind
+// (`src/rinex.c:999-1003`), and the priority test at `:1028` has no kind test. A list
+// `C1W L1C` has the codes 1W and 1C; 1C has the higher priority, so it is selected
+// although only a phase type lists it. The pseudorange of 1W is then no slot value.
+#[test]
+fn the_selection_counts_the_codes_of_phase_types_rinex_3() {
+    let types = [('G', &["C1W", "L1C"][..])];
+    let body = [
+        epoch3(T0, '0', 1),
+        record("G01", &plain(&["20000000.500", "1.000"])),
+    ]
+    .concat();
+    let obs = parse(&file("3.04", 'M', "GPS", &types, &body)).unwrap();
+    let selection = obs.epochs[0].code_selection.expect("selection");
+    assert_eq!(selection.code(System::Gps, 0), Some(Code::L1C));
+    let g01 = &obs.epochs[0].satellites[0];
+    assert_eq!(g01.pseudorange(0, Some(&selection)), None);
+    assert_eq!(g01.pseudorange(0, None), Some((Code::L1W, 20000000.5)));
+}
+
+// F2, RINEX 2.12. Source: `convcode` gives 1W for `P1` of GPS (`src/rinex.c:270-271`) and
+// 1C for `LA` (`:295-296`); the rule is the one of the test above.
+#[test]
+fn the_selection_counts_the_codes_of_phase_types_rinex_2() {
+    let text = [
+        header(
+            &format!("{:>9}           OBSERVATION DATA    G (GPS)", "2.12"),
+            "RINEX VERSION / TYPE",
+        ),
+        header("     2    P1    LA", "# / TYPES OF OBSERV"),
+        header("", "END OF HEADER"),
+        " 05  4  2  0  0  0.0000000  0  1G 1\n".to_string(),
+        format!("{}\n", plain(&["20000000.500", "1.000"]).concat()),
+    ]
+    .concat();
+    let obs = parse(&text).unwrap();
+    let selection = obs.epochs[0].code_selection.expect("selection");
+    assert_eq!(selection.code(System::Gps, 0), Some(Code::L1C));
+    let g01 = &obs.epochs[0].satellites[0];
+    assert_eq!(g01.pseudorange(0, Some(&selection)), None);
+    assert_eq!(g01.pseudorange(0, None), Some((Code::L1W, 20000000.5)));
+}
+
+// F7 (a), new point 12 of K8. Port result: a blank type name does not end the list, the
+// later type `L1C` is read. C result: `setstr` trims the name to "" (`src/rtkcmn.c:1568`)
+// and `set_index` stops at the first empty name (`src/rinex.c:999`), so C has only `C1C`.
+#[test]
+fn k8_a_blank_type_name_does_not_end_the_list() {
+    let types = [('G', &["C1C", "   ", "L1C"][..])];
+    let body = [
+        epoch3(T0, '0', 1),
+        record("G01", &plain(&["20000000.250", "9.000", "3.000"])),
+    ]
+    .concat();
+    let obs = parse(&file("3.04", 'M', "GPS", &types, &body)).unwrap();
+    let g01 = &obs.epochs[0].satellites[0];
+    assert_eq!(g01.signals.len(), 1);
+    assert_eq!(g01.signals[0].code, Code::L1C);
+    assert_eq!(g01.signals[0].pseudorange, Some(20000000.25));
+    assert_eq!(g01.signals[0].phase, Some(3.0));
+}
+
+// F7 (b), new point 13 of K8. Port result: the blank pseudorange field with an LLI digit
+// of `P2` does not erase the value of `C2` (both are 2W in a 2.12 file). C result: the
+// field passes `src/rinex.c:914` (the LLI is not 0) and `:916` writes 0.0.
+#[test]
+fn k8_a_blank_second_type_of_one_code_keeps_the_first_value() {
+    let text = [
+        header(
+            &format!("{:>9}           OBSERVATION DATA    G (GPS)", "2.12"),
+            "RINEX VERSION / TYPE",
+        ),
+        header("     2    C2    P2", "# / TYPES OF OBSERV"),
+        header("", "END OF HEADER"),
+        " 05  4  2  0  0  0.0000000  0  1G 1\n".to_string(),
+        format!(
+            "{}{}\n",
+            field16("21000000.250", ' ', ' '),
+            field16("", '1', ' ')
+        ),
+    ]
+    .concat();
+    let obs = parse(&text).unwrap();
+    let g01 = &obs.epochs[0].satellites[0];
+    assert_eq!(g01.signals.len(), 1);
+    assert_eq!(g01.signals[0].code, Code::L2W);
+    assert_eq!(g01.signals[0].pseudorange, Some(21000000.25));
 }

@@ -2,7 +2,7 @@
 
 //! RINEX readers and the helpers that they share.
 //!
-//! Column positions are the ones of the RINEX 2.11 document and of the C reader
+//! Column positions are the ones of the RINEX 2.11 and RINEX 3 documents and of the C reader
 //! (`src/rinex.c` of RTKLIB-EX). All helpers work on bytes, because a RINEX line can
 //! hold bytes that are not UTF-8 (for example in a `COMMENT` line), and a column
 //! position can cut a multi-byte character.
@@ -23,7 +23,7 @@ pub(crate) const FIRST_VERSION: f64 = 2.0;
 /// Last RINEX version that the readers accept. C: `ver<=2.99` selects the RINEX 2
 /// layout of the observation reader (`src/rinex.c:460`, `:743`) and `ver>=3.0` the
 /// RINEX 3 layout of the navigation reader (`src/rinex.c:1421`).
-const LAST_VERSION: f64 = 2.99;
+pub(crate) const LAST_VERSION: f64 = 2.99;
 
 /// Column and width of the version. C: `str2num(buff,0,9)`, `src/rinex.c:673`.
 const VERSION_COLUMN: usize = 0;

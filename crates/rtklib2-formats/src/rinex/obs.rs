@@ -7,8 +7,8 @@
 //! commit. Column positions are the ones of the RINEX 2.11 and 3.04 documents.
 
 use super::{
-    EPOCH_TIME_WIDTH, FIRST_VERSION, Line, Lines, field, header_label, label_has, parse_number,
-    parse_time, parse_version_line_up_to,
+    EPOCH_TIME_WIDTH, FIRST_VERSION, LAST_VERSION, Line, Lines, field, header_label, label_has,
+    parse_number, parse_time, parse_version_line_up_to,
 };
 use crate::Error;
 use rtklib2_core::obs::{CodeSelection, ObsEpoch, SatObs, SignalObs};
@@ -25,7 +25,7 @@ const VERSION_2_12: f64 = 2.12;
 /// Last RINEX version that the reader accepts. Versions above it (RINEX 4 and later)
 /// give [`Error::UnsupportedVersion`] (known difference D9: C reads them with the
 /// version 3 rules, `ver>2.99`, `src/rinex.c:771`).
-const LAST_VERSION: f64 = 3.05;
+const LAST_OBS_VERSION: f64 = 3.05;
 
 /// First RINEX 3 version. C: `ver<=2.99` selects the RINEX 2 layout and any larger
 /// number the RINEX 3 layout (`src/rinex.c:743`, `:771`); a version between 2.99 and
@@ -38,9 +38,6 @@ const BEIDOU_B1_VERSION: f64 = 3.02;
 
 /// Tolerance of the compare with [`BEIDOU_B1_VERSION`]. C: `src/rinex.c:427`.
 const BEIDOU_B1_TOLERANCE: f64 = 1e-3;
-
-/// Last version of RINEX 2. C: `ver<=2.99`, `src/rinex.c:743`.
-const LAST_RINEX_2_VERSION: f64 = 2.99;
 
 /// File type letter of an observation file. C: `case 'O'`, `src/rinex.c:721`.
 const OBSERVATION_FILE_TYPE: u8 = b'O';
@@ -167,10 +164,12 @@ const LLI_OFFSET: usize = 14;
 /// Observation fields on one data line: 80 columns of 16. C: `j>=80`, `src/rinex.c:828`.
 const FIELDS_PER_LINE: usize = 5;
 
-/// Up to this version C keeps the first of two pseudoranges of one code in the primary
-/// slot (`ver<=2.11`, `src/rinex.c:858`); for a later version the last value wins (the
-/// save loop, `src/rinex.c:912-926`).
-const FIRST_PSEUDORANGE_WINS_UP_TO: f64 = 2.11;
+/// Up to this version C uses the old rule: the slot of a type is its index `idx` and the
+/// first of two pseudoranges of one code wins (`ver<=2.11`, `src/rinex.c:850`, `:858`).
+/// A later version (also one between 2.11 and 2.12, such as 2.115) uses the code
+/// selection `pos` of `set_index` and the last value wins (the save loop,
+/// `src/rinex.c:912-926`).
+const OLD_RULE_UP_TO: f64 = 2.11;
 
 /// The smallest count of types or of satellites that is read. C: `n<=0` skips,
 /// `src/rinex.c:752`.
@@ -276,7 +275,7 @@ pub struct RinexObs {
 ///
 /// # Code selection
 ///
-/// For a file of version 2.12 or later, each epoch has `code_selection` `Some`: for
+/// For a file of a version later than 2.11, each epoch has `code_selection` `Some`: for
 /// each system and frequency index, the one code that C `set_index` puts into the slot
 /// (`src/rinex.c:1026-1037`), made by [`CodeSelection::select`] from the codes of all
 /// types (pseudorange, phase, Doppler and strength, in list order) of the type list of
@@ -356,6 +355,15 @@ pub struct RinexObs {
 ///      in a RINEX 3 file (C reads it and ends the GPS list, `src/rinex.c:452-472`) and
 ///      `SYS / # / OBS TYPES` in a RINEX 2 file (C reads it, `src/rinex.c:409-424`). The
 ///      RINEX 2.11 and 3.04 documents name each label for one version only.
+///  12. A blank type name inside a `SYS / # / OBS TYPES` list does not end the list. C
+///      `setstr` trims the name to an empty string (`src/rtkcmn.c:1568`), `decode_obsh`
+///      counts it (`src/rinex.c:417-424`) and `set_index` stops the list at the first
+///      empty name (`for (i=n=0;*tobs[i];i++,n++)`, `src/rinex.c:999`), so C loses the
+///      later types of a malformed header. This reader reads them.
+///  13. Two types of one code (for example `C2` and `P2` of RINEX 2.12, both `2W`) where
+///      the second has a blank value and an LLI digit: C writes 0.0 over the first value
+///      (`src/rinex.c:914` lets the field pass, `:916` stores it). This reader keeps the
+///      first value.
 ///
 /// A pseudorange or Doppler field with a blank value and LLI bits gives no value; C
 /// stores 0.0 (`src/rinex.c:916-917` and `:924`), which every C user reads as no value.
@@ -386,7 +394,7 @@ pub fn read_obs<R: BufRead>(reader: R) -> Result<RinexObs, Error> {
     Ok(decoder.finish())
 }
 
-/// Reads a RINEX 2 observation file from a path. See [`read_obs`] for the rules.
+/// Reads a RINEX 2 or RINEX 3 observation file from a path. See [`read_obs`] for the rules.
 ///
 /// ```no_run
 /// use rtklib2_formats::rinex::read_obs_file;
@@ -859,7 +867,7 @@ impl<R: BufRead> Decoder<R> {
     /// each `readrnxobsb` call (`src/rinex.c:1077-1098`). Up to version 2.11 C uses the
     /// rule of each satellite and there is no selection (`src/rinex.c:850`, `:858-910`).
     fn update_selection(&mut self) {
-        self.selection = (self.version >= VERSION_2_12).then(|| {
+        self.selection = (self.version > OLD_RULE_UP_TO).then(|| {
             let mut selection = CodeSelection::default();
             for (system, codes) in &self.listed {
                 selection.select(*system, codes);
@@ -879,8 +887,8 @@ impl<R: BufRead> Decoder<R> {
 
     /// The line `RINEX VERSION / TYPE`. C: `readrnxh`, `src/rinex.c:672-712`.
     fn apply_version(&mut self, line: &Line) -> Result<(), Fail> {
-        let version = parse_version_line_up_to(line, OBSERVATION_FILE_TYPE, LAST_VERSION)?;
-        if version > LAST_RINEX_2_VERSION && version < FIRST_VERSION_3 {
+        let version = parse_version_line_up_to(line, OBSERVATION_FILE_TYPE, LAST_OBS_VERSION)?;
+        if version > LAST_VERSION && version < FIRST_VERSION_3 {
             return Err(Fail::Error(Error::UnsupportedVersion { version }));
         }
         self.version = version;
@@ -1159,7 +1167,7 @@ impl<R: BufRead> Decoder<R> {
                 columns,
                 first,
                 decode,
-                self.version <= FIRST_PSEUDORANGE_WINS_UP_TO,
+                self.version <= OLD_RULE_UP_TO,
             )?;
             if let (true, Some(satellite)) = (decode, satellite) {
                 records.push(SatObs { satellite, signals });
