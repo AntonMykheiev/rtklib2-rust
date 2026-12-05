@@ -211,10 +211,11 @@ Attribution and license:
   The two pages of Geoscience Australia that were read again on 2026-12-05 say:
   - https://www.ga.gov.au/copyright: "All material on this website is licensed under
     the Creative Commons Attribution 4.0 International Licence, with the exception
-    of: the Commonwealth Coat of Arms this entity's logo products or content with
-    specific copyright or other statements content the copyright in which belongs to
-    third parties." and "If copying the licensed material, you must give attribution
-    to: © Commonwealth of Australia (Geoscience Australia) 2026 observing and
+    of: the Commonwealth Coat of Arms [;] this entity's logo [;] products or content
+    with specific copyright or other statements [;] content the copyright in which
+    belongs to third parties." (the marks [;] are added here: the page text has no
+    separator between the items of the list) and "If copying the licensed
+    material, you must give attribution to: © Commonwealth of Australia (Geoscience Australia) 2026 observing and
     retaining any copyright or related notices that may accompany this material as
     part of the attribution."
   - https://www.ga.gov.au/scientific-topics/positioning-navigation/positioning-australia/geodesy/gnss-networks/data-and-site-logs:
@@ -302,7 +303,9 @@ testdata/rinex/STR100AUS_R_20263000000_01D_MN.rnx
            The first record is G13 with the time of clock 2026-10-27 02:00:00 and
            the last is R03 with 23:45:00. The time system of the clock time (toc)
            is not the same for all systems: the C reader (src/rinex.c) takes the
-           toc of GPS, Galileo and QZSS as GPS time without a conversion, it
+           toc of GPS, Galileo, QZSS and NavIC as GPS time without a conversion (lines
+           1230 and 1231 for GPS and QZSS, 1250 and 1251 for Galileo, 1292 and 1293
+           for NavIC: adjweek(gpst2time(week,...),toc)), it
            converts the toc and toe of BeiDou with bdt2gpst (lines 1272 and 1277:
            BDT to GPST) and the GLONASS toc and tof with utc2gpst (lines 1335 and
            1336: UTC to GPST). The text of the RINEX 3.04 standard was not read for
@@ -368,8 +371,11 @@ Run spp_multi_str1
   Command:    <bin>/rnx2rtkp -p 0 -sys G,R,E,J,C -o <out>/spp_multi_str1.pos OBS NAV
   Stored:     testdata/reference/spp_multi_str1.pos, 120 solution lines (one per
               epoch), all with Q=5, ns from 33 to 37. ns counts only the satellites
-              that were used in the solution (vsat is set; src/pntpos.c lines 387 to
-              391 count them and line 455 stores the count in sol->ns). The extract
+              that were used in the solution: rescode in src/pntpos.c sets *ns=0
+              (line 293) and counts a satellite with vsat[i]=1; (*ns)++ (line 353);
+              estpos calls rescode at lines 418 and 419, and line 455 stores the
+              count in sol->ns. (Lines 387 to 391 are in valsol and count the
+              satellites for the GDOP test only.) The extract
               has no line that shows which satellites were used, so ns cannot be
               derived from the "4 satposs" lines: in the first epoch n is 50, the
               extract has 46 "4 satposs" lines and ns is 34.
@@ -407,11 +413,12 @@ Run spp_multi_str1_trace
   A satellite without a pseudorange, a clock or an ephemeris has no "4 satposs" line.
 
   Satellite numbers of the program in the "4 satposs" lines (src/rtkcmn.c, function
-  satno, with the defines of the build): GPS 1 to 32 is the PRN. GLONASS is 32 plus the
-  slot number (33 to 59). Galileo is 59 plus the PRN (60 to 95). QZSS Jnn is the PRN 192+nn
-  and its number is 95+nn (rtkcmn.c line 493: prn+=MINPRNQZS-1, with MINPRNQZS 193;
-  line 413: NSATGPS+NSATGLO+NSATGAL+prn-MINPRNQZS+1; so J01 is 96 and J10 is 105). BeiDou is 105 plus the PRN (106 to 155). NavIC is 155
-  plus the PRN. The data of this set has no SBAS satellite.
+  satno, with the defines of the build): GPS 1 to 32 is the PRN. GLONASS is 32 plus
+  the slot number (33 to 59). Galileo is 59 plus the PRN (60 to 95). QZSS Jnn is the
+  PRN 192+nn and its number is 95+nn (rtkcmn.c line 493: prn+=MINPRNQZS-1, with
+  MINPRNQZS 193; line 413: NSATGPS+NSATGLO+NSATGAL+prn-MINPRNQZS+1; so J01 is 96 and
+  J10 is 105). BeiDou is 105 plus the PRN (106 to 155). NavIC is 155 plus the PRN.
+  The data of this set has no SBAS satellite.
 
   Kept line kinds. The kinds (b) to (e) are as in section 6; the changes are named.
   (a) 4 readrnxobs: nobs=<int> stat=<int>
@@ -521,9 +528,24 @@ Run spp_multi_str1_trace
                 FIRST record of the satellite in the sorted list (lines 89 to 92:
                 the loop stops at the first record with the satellite number, and
                 nav->eph[i].tgd[type] is used); for GLONASS it takes the first
-                geph and dtaun. It does not use seleph. In the file, 68 of the 105
-                satellites of G, E, J, C and I have more than one distinct pair of
-                group delays in their records, among them all 30 Galileo satellites.
+                geph and dtaun (dtaun is read only for RINEX 3.05 or later, rinex.c lines
+                1352 to 1354, so for this file of version 3.04 it stays 0). It does
+                not use seleph. The group delay fields that decode_eph stores
+                (src/rinex.c): GPS and QZSS tgd[0]=data[25] "TGD" (line 1238; data[26]
+                is the IODC, line 1227); Galileo tgd[0]=data[25] "BGD E5a/E1" and
+                tgd[1]=data[26] "BGD E5b/E1" (lines 1268 and 1269); BeiDou
+                tgd[0]=data[25] "TGD1 B1/B3" and tgd[1]=data[26] "TGD2 B2/B3" (lines
+                1285 and 1286); NavIC tgd[0]=data[25] "TGD" (line 1296). Number of
+                satellites with more than one distinct value of the stored group delay
+                during the day, counted on the raw records of the file:
+                    G (32 satellites): tgd[0] 0
+                    J ( 6 satellites): tgd[0] 0
+                    I ( 1 satellite):  tgd[0] 0
+                    C (36 satellites): tgd[0] 0, tgd[1] 0
+                    E (30 satellites): tgd[0] 15, tgd[1] 30
+                So only the 30 Galileo satellites have group delays that change, and
+                for them the record that sorts first gives the value (all 30 have
+                more than one value of tgd[1], 15 of them also of tgd[0]).
               - Health. The reader stores svh = data[24] (decode_eph; for GPS, QZSS,
                 Galileo, BeiDou, NavIC) and for GLONASS svh = data[6] (decode_geph,
                 src/rinex.c line 1348; the RINEX version is 3.04, so line 1356 is
