@@ -8,11 +8,16 @@
 //! or a count into an error text: an error names a rule id (P1 to P11) and a line
 //! number, so a failing local test cannot leak a value of the record. The types of
 //! this module derive no `Debug` for the same reason.
+//!
+//! It also owns the order of the systems in the counts of the record
+//! (`RECORD_SYSTEM_ORDER`).
 
 // Each test crate uses a part of this module.
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
+
+use rtklib2_core::sat::System;
 
 /// Path of the record file inside the local test data folder.
 pub const LOCAL_RECORD: &str = "reference/local-record.txt";
@@ -40,6 +45,21 @@ pub const ZEDF9P_20261205_COUNTS: [(&str, usize); 16] = [
     ("N14", 7),
     ("N15", 7),
     ("N16", 3),
+];
+
+/// The number of systems in a count of the record that is given per system.
+pub const RECORD_SYSTEMS: usize = 7;
+
+/// The order of the systems in the counts of the record file: G R E S J C I (section 10
+/// of `testdata/reference/commands.txt`, "Counts of this data set").
+pub const RECORD_SYSTEM_ORDER: [System; RECORD_SYSTEMS] = [
+    System::Gps,
+    System::Glonass,
+    System::Galileo,
+    System::Sbas,
+    System::Qzss,
+    System::BeiDou,
+    System::Navic,
 ];
 
 /// The folder name that every path of the record starts with.
@@ -345,9 +365,9 @@ fn rule_panic(path: &Path, set: &str, error: &str) -> ! {
 }
 
 /// Reads and parses the record file. Panics with a text that names the path, the set
-/// and the error text. Each rule id (P1 to P11 except P3, which is no error) panics on a line of its own below, and
-/// a read error and a byte error have lines of their own, so the location of the panic
-/// names the cause.
+/// and the error text. Each rule id (P1 to P11 except P3, which is no error) panics on
+/// a line of its own below, and a read error and a byte error have lines of their own,
+/// so the location of the panic names the cause.
 pub fn read_local_record(path: &Path, set: &str, counts: &[(&str, usize)]) -> LocalRecord {
     let bytes = std::fs::read(path)
         .unwrap_or_else(|error| panic!("cannot read the record {}: {error}", path.display()));

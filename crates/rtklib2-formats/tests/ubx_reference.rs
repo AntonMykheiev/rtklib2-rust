@@ -12,22 +12,11 @@ mod convbin;
 mod local_record;
 
 use local_record::{
-    LOCAL_FOLDER_PREFIX, LOCAL_RECORD, ZEDF9P_20261205, ZEDF9P_20261205_COUNTS, data_set_files,
-    local_file, read_local_record, rinex2_obs_relative, ubx_log_relative,
+    LOCAL_FOLDER_PREFIX, LOCAL_RECORD, RECORD_SYSTEM_ORDER, RECORD_SYSTEMS, ZEDF9P_20261205,
+    ZEDF9P_20261205_COUNTS, data_set_files, local_file, read_local_record, rinex2_obs_relative,
+    ubx_log_relative,
 };
 use rtklib2_core::time::Time;
-
-/// The factor of the number rule for a printed value: `|x - p| <= 0.51 u`, where `u` is
-/// the size of the last printed digit (D12 of the record of RR-29, comment 19248; the
-/// rule of RR-13 comment 19146 for formats). 0.5 is the rounding of the print; 0.01 is
-/// the margin for the few ulp between the Rust and the C value.
-const PRINT_BOUND_FACTOR: f64 = 0.51;
-
-/// Size of the last digit of an observation value: `%14.3f` (`src/rinex.c:2363`).
-const OBS_UNIT: f64 = 0.001;
-
-/// Size of the last digit of the epoch second: `%010.7f` (`src/rinex.c:2513`).
-const EPOCH_SECOND_UNIT: f64 = 1e-7;
 
 /// The modulus of the printed value: `fmod(obs,1e9)` (`src/rinex.c:2363`).
 const OBS_MODULUS: f64 = 1e9;
@@ -39,10 +28,12 @@ fn as_record_count(number: usize) -> u64 {
 
 /// The number of satellites of each system, in the order of the record counts (G R E S J
 /// C I).
-fn counts_per_system(satellites: impl Iterator<Item = rtklib2_core::sat::Satellite>) -> [u64; 7] {
-    let mut counts = [0; 7];
+fn counts_per_system(
+    satellites: impl Iterator<Item = rtklib2_core::sat::Satellite>,
+) -> [u64; RECORD_SYSTEMS] {
+    let mut counts = [0; RECORD_SYSTEMS];
     for satellite in satellites {
-        let position = convbin::RECORD_SYSTEM_ORDER
+        let position = RECORD_SYSTEM_ORDER
             .iter()
             .position(|system| *system == satellite.system());
         if let Some(position) = position {
@@ -118,16 +109,20 @@ fn local_observations() {
     let obs = convbin::read_obs_211(&obs_file);
     let (written, shared) = convbin::written_epochs(&log.epochs, &obs.types);
 
-    // O0 premises.
+    // O0 premises. K2: C reads measurements only while `n<MAXOBS` (`src/rcv/ublox.c:443`)
+    // and `n` grows at `src/rcv/ublox.c:532`, so an epoch with exactly MAXOBS satellites
+    // already loses the later signals. The premise is fewer than MAXOBS satellites.
     assert!(
         log.epochs
             .iter()
-            .all(|epoch| epoch.satellites.len() <= convbin::MAXOBS),
-        "O0 an epoch has more than MAXOBS satellites (K2)"
+            .all(|epoch| epoch.satellites.len() < convbin::MAXOBS),
+        "O0 an epoch has MAXOBS satellites or more (K2)"
     );
     assert!(shared == 0, "O0 a slot has two signals (K1)");
 
-    // O1 the number of types and of epochs.
+    // O1 the number of types and of epochs. The set must have epochs, so the comparison
+    // below cannot pass on an empty set.
+    assert!(record.count("N01")[0] > 0, "O1 the file has epochs");
     assert!(
         as_record_count(obs.types.len()) == record.count("N04")[0],
         "O1 the number of types"
@@ -141,7 +136,7 @@ fn local_observations() {
         "O1 the number of written epochs"
     );
 
-    // O2 the satellites per system, G R E S, and none of J C I.
+    // O2 the satellites per system against the record; the record has none of J C I.
     let in_file = counts_per_system(
         obs.epochs
             .iter()
@@ -153,15 +148,14 @@ fn local_observations() {
             .flat_map(|epoch| epoch.satellites.iter().map(|sat| sat.satellite)),
     );
     let by_system = record.count("N02");
-    assert!(in_file[..4] == by_system[..4], "O2 G R E S in the file");
-    assert!(in_file[4..] == [0, 0, 0], "O2 J C I in the file");
     assert!(
-        in_written[..4] == by_system[..4],
-        "O2 G R E S in the written epochs"
+        by_system[convbin::SYSTEMS_IN_211..].iter().all(|n| *n == 0),
+        "O2 the record has no system that a 2.11 file cannot hold"
     );
+    assert!(in_file[..] == by_system[..], "O2 the systems in the file");
     assert!(
-        in_written[4..] == [0, 0, 0],
-        "O2 J C I in the written epochs"
+        in_written[..] == by_system[..],
+        "O2 the systems in the written epochs"
     );
 
     for (written_epoch, epoch_text) in written.iter().zip(&obs.epochs) {
@@ -176,7 +170,7 @@ fn local_observations() {
         assert!(text_time.is_ok(), "O3 the time of the file is a time");
         let time_difference = written_epoch.time - text_time.unwrap_or(written_epoch.time);
         assert!(
-            time_difference.abs() <= PRINT_BOUND_FACTOR * EPOCH_SECOND_UNIT,
+            time_difference.abs() <= convbin::print_bound(convbin::SECOND_DECIMALS),
             "O3 the epoch time"
         );
 
@@ -210,7 +204,8 @@ fn local_observations() {
                 );
                 if let (Some(value), Some(printed)) = (value, field.value) {
                     assert!(
-                        (value % OBS_MODULUS - printed).abs() <= PRINT_BOUND_FACTOR * OBS_UNIT,
+                        (value % OBS_MODULUS - printed).abs()
+                            <= convbin::print_bound(convbin::VALUE_DECIMALS),
                         "O4 the value of the field"
                     );
                 }

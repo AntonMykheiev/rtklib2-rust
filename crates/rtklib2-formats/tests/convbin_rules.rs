@@ -407,10 +407,12 @@ fn written_epochs_step_2_time_order_with_ttol() {
 /// Source: `save_slips` and `rest_slips`, `src/convrnx.c:1000-1020`. Satellite G01 has L1 C
 /// in slot 0 and L2 L in slot 1.
 ///
-/// * Epoch 1: slot 0 has the slip bit and no phase. `save_slips` sets the flag (1006);
-///   `rest_slips` does not touch it, because `L[0]` is 0.0 (1015).
+/// * Epoch 1: slot 0 has the slip bit and no phase. `save_slips` sets the flag
+///   (`src/convrnx.c:1006`); `rest_slips` does not touch it, because `L[0]` is 0.0
+///   (`src/convrnx.c:1015`).
 /// * Epoch 2: slot 0 has a phase and no slip bit. The flag is set, so the bit is added
-///   and the flag is cleared (1016-1017). Slot 1 has no flag and stays 0.
+///   and the flag is cleared (`src/convrnx.c:1016-1017`). Slot 1 has no flag and stays
+///   0.
 /// * Epoch 3: the flag is cleared, so the bit is 0.
 #[test]
 fn written_epochs_step_3_slip_of_a_slot_without_a_phase_is_carried_once() {
@@ -470,8 +472,8 @@ fn written_epochs_step_3_a_zero_phase_does_not_restore_the_slip() {
 }
 
 /// Source: `src/convrnx.c:1005-1020`: a slot with a slip bit and a phase in the same
-/// epoch sets the flag and clears it at once (1006, then 1015-1017), so the next epoch
-/// has no carried slip.
+/// epoch sets the flag (`src/convrnx.c:1006`) and clears it at once
+/// (`src/convrnx.c:1015-1017`), so the next epoch has no carried slip.
 #[test]
 fn written_epochs_step_3_a_slip_with_a_phase_is_not_carried() {
     let one = |tow: f64, lli: u8| {
@@ -494,8 +496,8 @@ fn written_epochs_step_3_a_slip_with_a_phase_is_not_carried() {
     assert_eq!(lli(1), Some(0));
 }
 
-/// Source: `src/convrnx.c:1051` returns before `save_slips` (1055), so the slip of an
-/// epoch that is dropped by the time order is not kept. Epoch 2 (99 s, 1 s before
+/// Source: `src/convrnx.c:1051` returns before `save_slips` (`src/convrnx.c:1055`), so
+/// the slip of an epoch that is dropped by the time order is not kept. Epoch 2 (99 s, 1 s before
 /// epoch 1) is dropped; epoch 3 has a phase and must have no slip bit. If the slips were
 /// saved before the time order, epoch 3 would get the bit.
 #[test]
@@ -743,7 +745,7 @@ fn made_up_header() -> String {
 /// 1 satellite. Each satellite has 2 data lines for the 10 types (template (b)).
 fn made_up_file() -> String {
     let mut text = made_up_header();
-    text += " 26 12 05 10 30 15.5000000  0 13G01G02G03G05R01R02E03E04S20G07G08G09\n";
+    text += " 21 03 04 05 06 07.5000000  0 13G01G02G03G05R01R02E03E04S20G07G08G09\n";
     text += &format!("{}G10\n", " ".repeat(32));
     // G01: C1, L1 with LLI 1, D1, S1, C2 on line 1; a blank L2 with LLI 2 and D2, S2, P2,
     // L5 on line 2.
@@ -789,7 +791,7 @@ fn parse_obs_211_reads_types_epochs_satellites_and_fields() {
     assert_eq!(parsed.epochs.len(), 2);
 
     let first = &parsed.epochs[0];
-    assert_eq!(first.calendar, [2026.0, 12.0, 5.0, 10.0, 30.0, 15.5]);
+    assert_eq!(first.calendar, [2021.0, 3.0, 4.0, 5.0, 6.0, 7.5]);
     let expected: Vec<Satellite> = [
         (G, 1),
         (G, 2),
@@ -890,14 +892,15 @@ fn assert_rule(text: &str, rule: &str) {
 /// and a text that does not end with LF.
 #[test]
 fn parse_obs_211_v1_bytes_and_line_ends() {
-    assert_rule(&changed("26 12", "26\t12"), "V1");
+    assert_rule(&changed("21 03", "21\t03"), "V1");
     assert_rule(&changed("G10\n", "G10\r"), "V1");
     let file = made_up_file();
     assert_rule(file.trim_end_matches('\n'), "V1");
 }
 
 /// Rule V2: the type list. No list, a count that is not a number, a count that is not
-/// the listed number, and a continuation line that has a count.
+/// the listed number, a continuation line that has a count, and a type with a blank
+/// inside.
 #[test]
 fn parse_obs_211_v2_type_list() {
     let no_list = header("", "END OF HEADER");
@@ -906,6 +909,8 @@ fn parse_obs_211_v2_type_list() {
     assert_rule(&changed("    10    C1", "    11    C1"), "V2");
     assert_rule(&changed("    10    C1", "     9    C1"), "V2");
     assert_rule(&changed("          L5", "     3    L5"), "V2");
+    // The type `L 1`: a blank inside a type.
+    assert_rule(&changed("    C1    L1", "    C1   L 1"), "V2");
 }
 
 /// Rule V3: no line `END OF HEADER`.
@@ -915,26 +920,35 @@ fn parse_obs_211_v3_end_of_header() {
 }
 
 /// Rule V4: the epoch line. A separator that is not blank, a time field that is not 2
-/// digits, a second that is not `dd.ddddddd`, a time that is no calendar time, a short
-/// line, and a count that is not a number.
+/// digits, a second that is not `dd.ddddddd`, a time that is no calendar time, a line
+/// with fewer than 32 columns (the length check before the fields), and a count that is
+/// not a number.
 #[test]
 fn parse_obs_211_v4_epoch_line() {
     assert_rule(
-        &changed(" 26 12 05 10 30 15.5", " 26-12 05 10 30 15.5"),
+        &changed(" 21 03 04 05 06 07.5", " 21-03 04 05 06 07.5"),
         "V4",
     );
     assert_rule(
-        &changed(" 26 12 05 10 30 15.5", " 2x 12 05 10 30 15.5"),
+        &changed(" 21 03 04 05 06 07.5", " 2x 03 04 05 06 07.5"),
         "V4",
     );
-    assert_rule(&changed("15.5000000", "15.500000x"), "V4");
-    assert_rule(&changed("15.5000000", "1.55000000"), "V4");
-    assert_rule(&changed(" 26 12 05", " 26 13 05"), "V4");
+    assert_rule(&changed("07.5000000", "07.500000x"), "V4");
+    assert_rule(&changed("07.5000000", "7.50000000"), "V4");
+    assert_rule(&changed(" 21 03 04", " 21 13 04"), "V4");
     assert_rule(
-        &changed("10 30 15.5000000  0 13", "10 30 15.5000000  0"),
+        &changed("05 06 07.5000000  0 13", "05 06 07.5000000  0"),
         "V4",
     );
     assert_rule(&changed("  0 13G01", "  0 xxG01"), "V4");
+    // A line of 26 columns: the length check, not the count check.
+    assert_rule(
+        &changed(
+            " 99 01 02 03 04 05.0000000  0  1G05\n",
+            " 99 01 02 03 04 05.0000000\n",
+        ),
+        "V4",
+    );
 }
 
 /// Rule V5: the event flag must be 0 (`src/rinex.c:2514`).
@@ -945,7 +959,8 @@ fn parse_obs_211_v5_event_flag() {
 
 /// Rule V6: the satellite codes. A count of 0, a count that is not the number of codes,
 /// a code that is not a satellite, a continuation line that does not start with blanks,
-/// and a file that ends inside the codes.
+/// a continuation line with fewer than 32 columns, and a file that ends inside the
+/// codes.
 #[test]
 fn parse_obs_211_v6_satellite_codes() {
     assert_rule(&changed("  0 13G01", "  0  0G01"), "V6");
@@ -961,18 +976,25 @@ fn parse_obs_211_v6_satellite_codes() {
         ),
         "V6",
     );
+    // A continuation line of 3 columns: the length check before the blank check.
+    assert_rule(&changed(&format!("{}G10", " ".repeat(32)), "G10"), "V6");
     // The text ends after the first code line of an epoch with 13 codes.
     let mut short = made_up_header();
-    short += " 26 12 05 10 30 15.5000000  0 13G01G02G03G05R01R02E03E04S20G07G08G09\n";
+    short += " 21 03 04 05 06 07.5000000  0 13G01G02G03G05R01R02E03E04S20G07G08G09\n";
     assert_rule(&short, "V6");
 }
 
-/// Rule V7: the data lines. A value that does not parse, a value with 2 decimals, an LLI
+/// Rule V7: the data lines. A value that does not parse, a value with 2 or 4 decimals
+/// (the 3-decimal check; the blank case is rejected earlier as no digits), an LLI
 /// character that is no digit from 1 to 7, a deviation character that is no digit from 1
 /// to 9 or a blank, a line that is too long, and a file that ends inside the data lines.
 #[test]
 fn parse_obs_211_v7_data_lines() {
     assert_rule(&changed("21000123.456", "2100012x.456"), "V7");
+    // 2 and 4 decimals: the digits are fine, the number of decimals is not 3.
+    assert_rule(&changed("21000123.456", " 21000123.45"), "V7");
+    assert_rule(&changed("21000123.456", "2100012.3456"), "V7");
+    // A blank inside the fraction: not digits.
     assert_rule(&changed("21000123.456", "21000123.45 "), "V7");
     assert_rule(&changed("110000000.250", "110000000.25 "), "V7");
     assert_rule(&changed("110000000.2501", "110000000.2509"), "V7");

@@ -11,6 +11,24 @@
 //! This module never prints anything. The types of this module derive no `Debug`, and
 //! an error text names a rule id (V1 to V7), a line number and a fixed reason, never
 //! the text of a line, so a failing local test cannot leak a value of a local file.
+//!
+//! # What the writer does that is not ported, and why it has no effect on run 1
+//!
+//! Run 1 of section 10 of `testdata/reference/commands.txt` uses none of these, so the
+//! file has no such record or change:
+//!
+//! * the phase shift `dL` (`src/rinex.c:2550`): convbin never sets `phshift`
+//!   (`src/convrnx.c:851-852`), so every shift is 0;
+//! * `-sortsats` (`src/convrnx.c:1083-1085`) and `-halfc` (`src/convrnx.c:1079-1081`):
+//!   both are off, and run 1 does not give them;
+//! * the station event and its slips (`src/convrnx.c:1062-1077`): the station number of
+//!   receiver data stays 0 (`src/convrnx.c:287`), so it never changes;
+//! * the time mark records (`src/rinex.c:2509-2511` and `src/rinex.c:2588-2590`): they
+//!   need an event flag of 5, which only a UBX-TIM-TM2 frame gives, and the log has none
+//!   (section 10, "Not stored").
+//!
+//! A time mark record in the file would fail the rules V4 or V5 of the parser, so it
+//! cannot pass unseen.
 
 // Each test crate uses a part of this module.
 #![allow(dead_code)]
@@ -35,8 +53,8 @@ pub const NFREQ: usize = 4;
 /// Number of extra slots in the C build: `-DNEXOBS=3` (the same place).
 pub const NEXOBS: usize = 3;
 
-/// Number of slots of a satellite in `obsd_t` (`src/rtklib.h:597` and the arrays near it
-/// have `NFREQ+NEXOBS` entries).
+/// Number of slots of a satellite in `obsd_t`: the arrays `LLI`, `code`, `L`, `P`, `D`,
+/// `SNR`, `Lstd` and `Pstd` have `NFREQ+NEXOBS` entries (`src/rtklib.h:592-599`).
 pub const SLOTS: usize = NFREQ + NEXOBS;
 
 /// `sig_idx` (`src/rcv/ublox.c:284-300`) uses slots `NFREQ` and `NFREQ+1` for the extra
@@ -57,7 +75,8 @@ pub const LLI_SLIP: u8 = 0x01;
 /// to `src/rtklib.h:530`: 1, 2 and 4).
 pub const LLI_MASK: u8 = 0x07;
 
-/// The RINEX version of run 1 (`-v 2.11`): C `rnxver` is `211`.
+/// The RINEX version of run 1 (`-v 2.11`): C `rnxver` is `(int)(atof("2.11")*100.0)`,
+/// which is 211 (`app/consapp/convbin/convbin.c:525`).
 pub const RINEX_VERSION: u32 = 211;
 
 /// The highest `rnxver` that `obsindex` treats as version 2: `rnxver<=299`
@@ -68,17 +87,21 @@ const VERSION_2_LAST: u32 = 299;
 /// (`src/rinex.c:2407`).
 const VERSION_2_12: u32 = 212;
 
-/// The order of the systems in the counts of the record file: G R E S J C I (section 10
-/// of `testdata/reference/commands.txt`, "Counts of this data set").
-pub const RECORD_SYSTEM_ORDER: [System; 7] = [
-    System::Gps,
-    System::Glonass,
-    System::Galileo,
-    System::Sbas,
-    System::Qzss,
-    System::BeiDou,
-    System::Navic,
-];
+/// How many systems of the order of the record (G R E S J C I) a 2.11 file can hold:
+/// G R E S. Version 2.11 keeps GPS, GLONASS, SBAS and Galileo (`src/convrnx.c:1480`).
+pub const SYSTEMS_IN_211: usize = 4;
+
+/// The factor of the number rule for a printed value: `|x - p| <= 0.51 u`, where `u` is
+/// the size of the last printed digit (D12 of the record of RR-29, comment 19248; the
+/// rule of RR-13 comment 19146 for formats). 0.5 is the rounding of the print; 0.01 is
+/// the margin for the few ulp between the Rust and the C value.
+pub const PRINT_BOUND_FACTOR: f64 = 0.51;
+
+/// The bound of a value that is printed with `decimals` decimals: `0.51 * 10^-decimals`.
+/// The decimals of the formats are `VALUE_DECIMALS` and `SECOND_DECIMALS`.
+pub fn print_bound(decimals: usize) -> f64 {
+    PRINT_BOUND_FACTOR * 10f64.powf(-(decimals as f64))
+}
 
 // ---------------------------------------------------------------------------------
 // The decoded log
@@ -416,9 +439,9 @@ const SECOND_AT: usize = 16;
 const SECOND_END: usize = 26;
 const FLAG_AT: usize = 28;
 /// Decimals of the value of a field: `%14.3f` (`src/rinex.c:2363`).
-const VALUE_DECIMALS: usize = 3;
+pub const VALUE_DECIMALS: usize = 3;
 /// Decimals of the second of the epoch: `%010.7f` (`src/rinex.c:2513`).
-const SECOND_DECIMALS: usize = 7;
+pub const SECOND_DECIMALS: usize = 7;
 /// The first year that is 19yy, as in `str2time`: a year below 80 is 20yy
 /// (`src/rtkcmn.c:1610`).
 const YEAR_FIRST_1900S: f64 = 80.0;
