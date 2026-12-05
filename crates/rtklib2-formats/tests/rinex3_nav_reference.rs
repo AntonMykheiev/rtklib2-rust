@@ -762,9 +762,10 @@ fn health_values_come_from_the_file() {
 // `readrnxnavb`: `nglo = ver >= 3.05 ? 19 : 15` (`src/rinex.c:1414`) and `decode_geph`
 // (`src/rinex.c:1352-1357`): `flags = (int)data[15]`, `dtaun = data[16]`, `sva = data[17]`
 // and `svh |= ((int)data[18]) << 1`. The versions 3.04 and 3.05 are the two sides of the
-// test. Health 4 and the extension 1 give 4 | (1 << 1) = 6. Every value of the record
-// differs (health 4, channel 5, age 2, flags 3, accuracy 7, extension 1), so a swap of two
-// columns changes an assert.
+// test. Health 4 and the extension 1 give 4 | (1 << 1) = 6. Every integer
+// value of the record differs (health 4, channel 5, age 2, flags 3, accuracy 7, extension
+// 1), so a swap of two of them changes an assert. The other columns (positions, velocities,
+// accelerations, `taun`, `gamn`) are pinned by `glonass_columns_have_their_own_value`.
 #[test]
 fn glonass_record_of_3_05_has_5_lines_and_of_3_04_has_4() {
     let toc = "2026 10 27 00 15 00";
@@ -1132,18 +1133,18 @@ fn qzss_and_navic_records_map_their_values() {
     assert_eq!(g13.group_delay, GroupDelay::Tgd(-8.381903171539e-9));
 }
 
-// Rule 7: every column of a Kepler record that a system maps has its own value, so that a
-// swap of two columns cannot pass. Text records, one per system, expected values by hand
-// from `decode_eph` (`src/rinex.c:1222-1297`, printed before). The stored records have
-// equal values in some pairs (J02: flag, URA index and health are 1; C31 and C09: URA
-// index and health are 0; G13: flag, URA index and health are 0), so this test checks the
-// pairs that they leave open. The URA index is `uraindex(13.0)` = 5: `ura_eph[4]` = 9.65 is
-// below 13.0 and `ura_eph[5]` = 13.65 is not (`src/rinex.c:209-214`), `sisa_index(3.12)` =
-// 107 (as in the Galileo test). The input is: data[3] 11, data[20] 2, data[22] 1, data[23]
-// 13.0, data[24] 4 (QZSS 7, Galileo 99), data[25] 2.5e-9, data[26] 777 (BeiDou and Galileo
-// 3.5e-9), data[28] 6 (QZSS 1 -> fit 4, BeiDou AODC 22, NavIC 6). NavIC has data[20],
-// data[22], data[26] and data[28] non-zero in the text; C reads none of them
-// (`src/rinex.c:1288-1297`), so code, flag, IODC and fit stay 0.
+// Rule 7: every column of a Kepler record that a system maps has its own value, so that a swap of
+// two columns cannot pass. Text records, one per system, expected values by hand from `decode_eph`
+// (`src/rinex.c:1222-1297`, printed before). The stored records have equal values in some pairs
+// (J02: flag, URA index and health are 1; C31 and C09: URA index and health are 0; G13: flag, URA
+// index and health are 0), so this test checks the pairs that they leave open. The URA index is
+// `uraindex(13.0)` = 5: `ura_eph[4]` = 9.65 is below 13.0 and `ura_eph[5]` = 13.65 is not (the
+// table `ura_eph` is at `src/rinex.c:141-143`, `uraindex` at `:209-214`). `sisa_index(3.12)` = 107
+// (as in the Galileo test). The input is: data[3] 11, data[20] 2, data[22] 1, data[23] 13.0,
+// data[24] 4 (QZSS 7, Galileo 99), data[25] 2.5e-9, data[26] 777 (BeiDou and Galileo 3.5e-9),
+// data[28] 6 (QZSS 1 -> fit 4, BeiDou AODC 22, NavIC 6). NavIC has data[20], data[22], data[26] and
+// data[28] non-zero in the text; C reads none of them (`src/rinex.c:1288-1297`), so code, flag,
+// IODC and fit stay 0.
 #[test]
 fn kepler_columns_have_their_own_value_in_every_system() {
     let toc = "2026 10 27 00 00 00";
@@ -1464,10 +1465,15 @@ fn file_types_and_the_system_letter() {
         assert_eq!(nav.ephemerides()[0].satellite, expected, "letter {letter}");
     }
     // A RINEX 2 `N` file with the system letter S (SBAS) has the PRN and records of 15
-    // values: C reads them into `seph`, this reader reads them over (D10). The record is a
-    // 4 line record with the PRN 1 and no error follows.
+    // values. The PRN is 20: C `satno(SYS_SBS,prn+100)` (`src/rinex.c:1435`) gives SBAS 120,
+    // which is valid (`MINPRNSBS` is 120, `src/rtklib.h:244`), so C keeps the record in
+    // `seph` (`src/rinex.c:1467-1471`) and this reader keeps none (D10). With the PRN 1 C
+    // would drop it too (`satno` gives 0 and `decode_seph` returns 0, `src/rinex.c:1375`),
+    // and the case would not show D10. The same holds for `S20` and the PRNs 20 and 21 of
+    // the `H` file in `sbas_records_are_read_over`: all three are valid SBAS satellites
+    // in C, so those cases show D10. No error follows.
     let sbas = record_text(
-        " 1 05  4  2  0  0  0.0",
+        "20 05  4  2  0  0  0.0",
         3,
         &glonass_values(900.0, 0.0, 1.0),
     );
