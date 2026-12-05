@@ -344,7 +344,12 @@ pub(crate) enum RequestOutcome {
 pub(crate) struct RequestReport {
     /// The tag of the request.
     pub(crate) tag: Tag,
-    /// Class and id of the frame; `None` when no frame could be made.
+    /// Class and id of the frame; `None` only for [`RequestOutcome::NotSent`] of a
+    /// request whose frame could not be made. The library does not export the ids of
+    /// VALSET, VALDEL and CFG-RST and the program may not spell them (rule X3 of
+    /// RR-13), so there is nothing to name. Nothing is lost: such a request writes no
+    /// frame, so it can have no answer and never enters the uncertainty rule, which
+    /// the core keeps by the class and id of the frame that it made and sent.
     pub(crate) class_id: Option<(u8, u8)>,
     /// How the request ended.
     pub(crate) outcome: RequestOutcome,
@@ -1691,6 +1696,119 @@ mod tests {
         0x0f, 0x66, // checksum
     ];
 
+    // Layers of VALSET version 0 (3.10.26.1, page 97 of UBX-22008968 R01): byte 1 is the
+    // X1 field `layers`, bit 0 RAM, bit 1 BBR, bit 2 Flash; bytes 2 and 3 are reserved0.
+    // Version 0 has no transaction byte: that byte exists only in version 1 (3.10.26.2,
+    // pages 97 and 98, "U1 transaction" at byte offset 2), which the program never
+    // sends. So RAM + Flash is 0x05 and RAM + BBR + Flash is 0x07. The sums below were
+    // worked out with a separate python script, not with the program.
+    const WRITE_RAM_FLASH_DYNMODEL_BYTES: [u8; 17] = [
+        0xb5, 0x62, 0x06, 0x8a, 0x09, 0x00, // header
+        0x00, 0x05, 0x00, 0x00, // version 0, layers RAM and Flash (0x05), reserved
+        0x21, 0x00, 0x11, 0x20, 0x02, // CFG-NAVSPG-DYNMODEL = 2
+        0xf2, 0x6b, // checksum
+    ];
+    const WRITE_RAM_BBR_FLASH_DYNMODEL_BYTES: [u8; 17] = [
+        0xb5, 0x62, 0x06, 0x8a, 0x09, 0x00, // header
+        0x00, 0x07, 0x00, 0x00, // version 0, layers RAM, BBR and Flash (0x07), reserved
+        0x21, 0x00, 0x11, 0x20, 0x02, // CFG-NAVSPG-DYNMODEL = 2
+        0xf4, 0x7b, // checksum
+    ];
+    /// Two items of different sizes in the order of the list: CFG-RATE-MEAS (U2, Key ID
+    /// 0x30210001, 6.9.18) = 200, then CFG-NAVSPG-DYNMODEL (E1) = 2. Payload 4 + (4 + 2)
+    /// + (4 + 1) = 15 bytes.
+    const WRITE_RAM_TWO_ITEMS_BYTES: [u8; 23] = [
+        0xb5, 0x62, 0x06, 0x8a, 0x0f, 0x00, // header, length 15
+        0x00, 0x01, 0x00, 0x00, // version 0, RAM, reserved
+        0x01, 0x00, 0x21, 0x30, 0xc8, 0x00, // CFG-RATE-MEAS = 200 (U2, little endian)
+        0x21, 0x00, 0x11, 0x20, 0x02, // CFG-NAVSPG-DYNMODEL = 2 (E1)
+        0x0e, 0x79, // checksum
+    ];
+    // Layers of VALDEL version 0 (3.10.24.1, page 93): byte 1 is the X1 field `layers`,
+    // bit 1 BBR, bit 2 Flash (no RAM bit); bytes 2 and 3 are reserved0; then the keys U4.
+    const DELETE_FLASH_DYNMODEL_BYTES: [u8; 16] = [
+        0xb5, 0x62, 0x06, 0x8c, 0x08, 0x00, // header
+        0x00, 0x04, 0x00, 0x00, // version 0, layers Flash (0x04), reserved
+        0x21, 0x00, 0x11, 0x20, // CFG-NAVSPG-DYNMODEL
+        0xf0, 0x7e, // checksum
+    ];
+    /// Two keys in the order of the list: CFG-RATE-MEAS, then CFG-NAVSPG-DYNMODEL.
+    const DELETE_BBR_TWO_KEYS_BYTES: [u8; 20] = [
+        0xb5, 0x62, 0x06, 0x8c, 0x0c, 0x00, // header, length 12
+        0x00, 0x02, 0x00, 0x00, // version 0, layers BBR (0x02), reserved
+        0x01, 0x00, 0x21, 0x30, // CFG-RATE-MEAS
+        0x21, 0x00, 0x11, 0x20, // CFG-NAVSPG-DYNMODEL
+        0x44, 0xd6, // checksum
+    ];
+    /// The 41 Key IDs that the screen reads and deletes, in the order of the screen
+    /// (6.9.18, 6.9.23, 6.9.14, 6.9.13, 6.9.38, 6.9.39, 6.9.11, 6.9.28, 6.9.8), typed by
+    /// hand.
+    const SCREEN_KEY_IDS: [u32; 41] = [
+        0x3021_0001,
+        0x3021_0002,
+        0x1031_001f,
+        0x1031_0001,
+        0x1031_0003,
+        0x1031_0020,
+        0x1031_0005,
+        0x1031_0021,
+        0x1031_0007,
+        0x1031_000a,
+        0x1031_0022,
+        0x1031_000d,
+        0x1031_000e,
+        0x1031_0024,
+        0x1031_0012,
+        0x1031_0014,
+        0x1031_0015,
+        0x1031_0025,
+        0x1031_0018,
+        0x1031_001a,
+        0x2011_0021,
+        0x2011_0011,
+        0x2011_00a4,
+        0x2011_00a3,
+        0x2014_0011,
+        0x1077_0001,
+        0x1077_0002,
+        0x1077_0004,
+        0x1078_0001,
+        0x1078_0002,
+        0x1078_0004,
+        0x2091_0009,
+        0x2091_0036,
+        0x2091_003b,
+        0x2091_0018,
+        0x2091_0348,
+        0x2091_035c,
+        0x2091_02a7,
+        0x2091_0234,
+        0x2003_0001,
+        0x1041_000d,
+    ];
+    /// The VALDEL of the screen: all 41 keys in one layer (`layers_byte` 0x02 BBR or 0x04
+    /// Flash). Payload 4 + 41 * 4 = 168 (0xa8) bytes. `checksum` was worked out with a
+    /// separate python script.
+    fn screen_delete_bytes(layers_byte: u8, checksum: [u8; 2]) -> Vec<u8> {
+        let mut bytes = vec![
+            0xb5,
+            0x62,
+            0x06,
+            0x8c,
+            0xa8,
+            0x00,
+            0x00,
+            layers_byte,
+            0x00,
+            0x00,
+        ];
+        for id in SCREEN_KEY_IDS {
+            bytes.extend_from_slice(&id.to_le_bytes());
+        }
+        bytes.extend_from_slice(&checksum);
+        bytes
+    }
+
     /// The hand-written bytes of a request of the test cases. Every `match` over a kind
     /// has no catch-all arm, so a new kind does not compile until this test knows it. A
     /// value that no test case uses panics: the test then has no bytes for it.
@@ -1709,14 +1827,28 @@ mod tests {
                 }
             },
             Request::User(user) => match user {
-                UserRequest::Write { items, .. } => {
-                    if items[0].0 == keys::TMODE_MODE.id {
+                UserRequest::Write {
+                    also_bbr,
+                    also_flash,
+                    items,
+                } => match (*also_bbr, *also_flash, items.len(), items[0].0) {
+                    (false, false, 1, id) if id == keys::TMODE_MODE.id => {
                         WRITE_RAM_TMODE_BYTES.to_vec()
-                    } else {
-                        WRITE_RAM_BBR_DYNMODEL_BYTES.to_vec()
                     }
-                }
-                UserRequest::Delete { .. } => DELETE_BBR_DYNMODEL_BYTES.to_vec(),
+                    (true, false, 1, _) => WRITE_RAM_BBR_DYNMODEL_BYTES.to_vec(),
+                    (false, true, 1, _) => WRITE_RAM_FLASH_DYNMODEL_BYTES.to_vec(),
+                    (true, true, 1, _) => WRITE_RAM_BBR_FLASH_DYNMODEL_BYTES.to_vec(),
+                    (false, false, 2, _) => WRITE_RAM_TWO_ITEMS_BYTES.to_vec(),
+                    other => panic!("no hand-written bytes for the write {other:?}"),
+                },
+                UserRequest::Delete { bbr, flash, keys } => match (*bbr, *flash, keys.len()) {
+                    (true, false, 1) => DELETE_BBR_DYNMODEL_BYTES.to_vec(),
+                    (false, true, 1) => DELETE_FLASH_DYNMODEL_BYTES.to_vec(),
+                    (true, false, 2) => DELETE_BBR_TWO_KEYS_BYTES.to_vec(),
+                    (true, false, 41) => screen_delete_bytes(0x02, [0xc2, 0x12]),
+                    (false, true, 41) => screen_delete_bytes(0x04, [0xc4, 0x60]),
+                    other => panic!("no hand-written bytes for the delete {other:?}"),
+                },
                 UserRequest::Reset(kind) => match kind {
                     ResetKind::Hot => RESET_HOT_BYTES.to_vec(),
                     ResetKind::Warm => RESET_WARM_BYTES.to_vec(),
@@ -1764,10 +1896,51 @@ mod tests {
                 also_flash: false,
                 items: vec![(keys::TMODE_MODE.id, disabled)],
             }),
+            Request::User(UserRequest::Write {
+                also_bbr: false,
+                also_flash: true,
+                items: vec![(dynmodel, two)],
+            }),
+            Request::User(UserRequest::Write {
+                also_bbr: true,
+                also_flash: true,
+                items: vec![(dynmodel, two)],
+            }),
+            Request::User(UserRequest::Write {
+                also_bbr: false,
+                also_flash: false,
+                items: vec![
+                    (
+                        keys::RATE_MEAS.id,
+                        cfg::RawValue::new(cfg::ValueSize::Two, 200).unwrap(),
+                    ),
+                    (dynmodel, two),
+                ],
+            }),
             Request::User(UserRequest::Delete {
                 bbr: true,
                 flash: false,
                 keys: vec![dynmodel],
+            }),
+            Request::User(UserRequest::Delete {
+                bbr: false,
+                flash: true,
+                keys: vec![dynmodel],
+            }),
+            Request::User(UserRequest::Delete {
+                bbr: true,
+                flash: false,
+                keys: vec![keys::RATE_MEAS.id, dynmodel],
+            }),
+            Request::User(UserRequest::Delete {
+                bbr: true,
+                flash: false,
+                keys: keys::ALL.iter().map(|info| info.id).collect(),
+            }),
+            Request::User(UserRequest::Delete {
+                bbr: false,
+                flash: true,
+                keys: keys::ALL.iter().map(|info| info.id).collect(),
             }),
             Request::User(UserRequest::Reset(ResetKind::Hot)),
             Request::User(UserRequest::Reset(ResetKind::Warm)),
@@ -1789,7 +1962,7 @@ mod tests {
     #[test]
     fn s1_every_request_gives_its_hand_written_bytes_and_checksum() {
         let cases = s1_cases();
-        assert_eq!(cases.len(), 12);
+        assert_eq!(cases.len(), 19);
         for request in &cases {
             let expected = hand_written_bytes(request);
             let frame = request_frame(request).unwrap();
@@ -2222,6 +2395,71 @@ mod tests {
                 read_report(1, true, AckOutcome::Acked, false),
             ]
         );
+    }
+
+    // A request that could not make a frame writes nothing, so it never enters the
+    // uncertainty rule: the answer to the next VALSET is certain.
+    #[test]
+    fn a_not_sent_request_does_not_make_a_later_answer_uncertain() {
+        let (mut session, events, commands, _written, now) = started_session(
+            vec![Ok(Vec::new()), Ok(ack_bytes(true, VALSET.0, VALSET.1))],
+            vec![],
+        );
+        let items: Vec<_> = (0..=MAX_ITEMS as u32)
+            .map(|n| {
+                (
+                    KeyId::new(0x2091_0000 + n),
+                    cfg::RawValue::new(cfg::ValueSize::One, 1).unwrap(),
+                )
+            })
+            .collect();
+        let too_long = Request::User(UserRequest::Write {
+            also_bbr: false,
+            also_flash: false,
+            items,
+        });
+        commands.send(Command::Queue(Tag(7), too_long)).unwrap();
+        commands
+            .send(Command::Queue(Tag(8), gui_request()))
+            .unwrap();
+        step_at(&mut session, &now, 100);
+        step_at(&mut session, &now, 200);
+        let reports = reports_of(drain(&events));
+        assert_eq!(reports.len(), 2);
+        assert!(matches!(reports[0].outcome, RequestOutcome::NotSent(_)));
+        assert_eq!(reports[0].class_id, None);
+        assert_eq!(reports[1], ack_report(8, AckOutcome::Acked, false));
+    }
+
+    // The connect request that cannot be made is reported after `Opened` (the new order
+    // of RR-25): the user sees "Connected" first and then the reason.
+    #[test]
+    fn opened_comes_before_the_report_of_a_startup_request_that_cannot_be_made() {
+        let items: Vec<_> = (0..=MAX_ITEMS as u32)
+            .map(|n| {
+                (
+                    KeyId::new(0x2091_0000 + n),
+                    cfg::RawValue::new(cfg::ValueSize::One, 1).unwrap(),
+                )
+            })
+            .collect();
+        let too_long = Request::User(UserRequest::Write {
+            also_bbr: false,
+            also_flash: false,
+            items,
+        });
+        let (_session, events, _commands, written, _now) = started_session(vec![], vec![too_long]);
+        let events = drain(&events);
+        assert_eq!(events[0], Event::Opened);
+        assert!(matches!(
+            &events[1],
+            Event::Report(RequestReport {
+                outcome: RequestOutcome::NotSent(_),
+                ..
+            })
+        ));
+        assert_eq!(events.len(), 2);
+        assert!(written.lock().unwrap().is_empty());
     }
 
     // Rule (g): a request that cannot make a frame gets one NotSent report and nothing

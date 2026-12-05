@@ -70,14 +70,20 @@ pub(crate) fn show(
             pressed = Some(ConfigButton::Write);
         }
     });
+    if model.busy() {
+        // Write and Back to defaults are off until every request has its report.
+        ui.label("Waiting for the receiver. Write and Back to defaults are off until it answers.");
+    }
     ui.horizontal_wrapped(|ui| {
         ui.label("Presets (fill values only):");
         for preset in Preset::ALL {
             let active = model.preset_active(preset);
-            if ui
-                .add_enabled(active, egui::Button::new(preset.name()))
-                .clicked()
-            {
+            let button = ui.add_enabled(active, egui::Button::new(preset.name()));
+            let button = match model.inactive_reason(preset) {
+                Some(reason) => button.on_disabled_hover_text(reason),
+                None => button,
+            };
+            if button.clicked() {
                 model.apply_preset(preset);
             }
         }

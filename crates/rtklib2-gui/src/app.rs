@@ -101,10 +101,9 @@ impl Model {
         }
     }
 
-    /// Gives a new tag to a request of the program itself and notes what it is for.
-    /// A read is the read at connect: its report fills the data of preset P4. A
-    /// request of a user action is never made here: the configuration model makes its
-    /// own tags.
+    /// Notes what a request of the program itself is for. It does not take a read: the
+    /// read at connect is noted only by [`Model::begin_connect`]. A request of a user
+    /// action is never made here: the configuration model makes its own tags.
     pub(crate) fn note_request(&mut self, tag: Tag, request: &Request) {
         match request {
             Request::VersionPoll => {
@@ -116,11 +115,9 @@ impl Model {
             Request::MessagesOn(MessageSet::Raw) => {
                 self.purposes.insert(tag, PURPOSE_RAW_MEASUREMENTS);
             }
-            Request::Read(read) => {
-                self.purposes.insert(tag, PURPOSE_CONNECT_READ);
-                self.config.expect_connect_read(tag, read.keys.clone());
-            }
-            Request::User(_) => (),
+            // A read is the read at connect only through `begin_connect`: a later read
+            // of the program or the screen has its own owner and is never taken for it.
+            Request::Read(_) | Request::User(_) => (),
         }
     }
 
@@ -168,7 +165,15 @@ impl Model {
         *self = Model::new();
         self.tags = tags;
         for (tag, request) in startup {
-            self.note_request(*tag, request);
+            match request {
+                // The read at connect (D4): its report fills the data of preset P4. This
+                // is the only place that gives a read this identity.
+                Request::Read(read) => {
+                    self.purposes.insert(*tag, PURPOSE_CONNECT_READ);
+                    self.config.expect_connect_read(*tag, read.keys.clone());
+                }
+                _ => self.note_request(*tag, request),
+            }
         }
         self.connected = true;
         self.status = format!("Opening {path} ...");
@@ -962,6 +967,142 @@ mod tests {
         assert!(request_after_event(&started, off).is_none());
         let failed = Event::RecordingFailed("Cannot create a.ubx".to_owned());
         assert!(request_after_event(&failed, on).is_none());
+    }
+
+    // The connect read has its own identity: a screen read and a later read that the
+    // program makes are not taken for it, and each report reaches its own owner.
+    #[test]
+    fn the_connect_read_and_a_screen_read_each_reach_their_own_owner() {
+        let (issuer, startup) = tag_requests(startup_requests(DeviceOptions::default()));
+        let connect_tag = startup[0].0;
+        assert!(matches!(startup[0].1, Request::Read(_)));
+        let mut model = Model::new();
+        model.begin_connect("/dev/x", issuer, &startup);
+        // The screen reads all four layers while the connect read is still open.
+        let screen = model.config.press_read(&mut model.tags);
+        let ram_tag = screen[0].0;
+        let eight: Vec<_> = connect_read_keys();
+        let pairs: Vec<_> = eight
+            .iter()
+            .map(|id| {
+                (
+                    *id,
+                    rtklib2_formats::ubx::cfg::RawValue::new(
+                        rtklib2_formats::ubx::cfg::ValueSize::One,
+                        1,
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        let answer = |layer, items| {
+            RequestOutcome::Read(ValGetResult {
+                answer: Some(rtklib2_formats::ubx::cfg::ValGet {
+                    layer,
+                    position: 0,
+                    items,
+                }),
+                outcome: AckOutcome::Acked,
+            })
+        };
+        let report = |tag, outcome| {
+            Event::Report(RequestReport {
+                tag,
+                class_id: None,
+                outcome,
+                uncertain: false,
+            })
+        };
+        // The screen's RAM answer first: it is not the connect read.
+        model.apply(report(ram_tag, answer(Layer::Ram, pairs.clone())));
+        assert_eq!(model.status, "Read of RAM: acknowledged by the receiver");
+        assert!(model.config.has_ram_read());
+        assert!(
+            !model
+                .config
+                .preset_active(crate::config_model::Preset::MessagesBeforeConnect)
+        );
+        // Now the connect read: it fills P4 and has its own status text.
+        model.apply(report(connect_tag, answer(Layer::Ram, pairs)));
+        assert_eq!(
+            model.status,
+            "Read at connect: acknowledged by the receiver"
+        );
+        assert!(
+            model
+                .config
+                .preset_active(crate::config_model::Preset::MessagesBeforeConnect)
+        );
+        // A later read that the program makes is not the connect read: no owner takes
+        // it, and the data of P4 do not change.
+        let later = model.issue_tag();
+        model.note_request(
+            later,
+            &Request::Read(ReadRequest {
+                layer: Layer::Ram,
+                keys: eight,
+            }),
+        );
+        model.apply(report(later, read_failed()));
+        assert_eq!(
+            model.status,
+            "Message: no answer from the receiver within 2 s"
+        );
+        assert!(
+            model
+                .config
+                .preset_active(crate::config_model::Preset::MessagesBeforeConnect)
+        );
+    }
+
+    fn read_failed() -> RequestOutcome {
+        RequestOutcome::Read(ValGetResult {
+            answer: None,
+            outcome: AckOutcome::NoAnswer,
+        })
+    }
+
+    // What the user sees when a startup request gets `NotSent`: "Connected" from
+    // `Opened`, then the text of the report replaces it (the session sends `Opened`
+    // first).
+    #[test]
+    fn a_startup_request_that_was_not_sent_shows_its_reason_after_connected() {
+        let mut model = connected_model(vec![Request::MessagesOn(MessageSet::Gui)]);
+        model.apply(Event::Opened);
+        assert_eq!(model.status, "Connected");
+        model.apply(Event::Report(RequestReport {
+            tag: Tag::test(0),
+            class_id: None,
+            outcome: RequestOutcome::NotSent("more than 64 items".to_owned()),
+            uncertain: false,
+        }));
+        assert_eq!(
+            model.status,
+            "GUI messages in RAM: not sent: more than 64 items"
+        );
+    }
+
+    // The configuration screen waits while a request has no report. A disconnect, and a
+    // thread that ends without the last event, both give every such request its
+    // `NotSent`, so the screen is not blocked for ever.
+    #[test]
+    fn the_busy_state_ends_at_a_disconnect_and_at_the_end_of_the_thread() {
+        for last in [
+            Some(Event::Disconnected("Disconnected: gone".to_owned())),
+            None,
+        ] {
+            let mut model = connected_model(vec![Request::VersionPoll]);
+            let requests = model.config.press_read(&mut model.tags);
+            assert_eq!(requests.len(), 4);
+            assert!(model.config.busy());
+            match last {
+                Some(event) => {
+                    model.apply(event);
+                }
+                None => model.thread_ended(),
+            }
+            assert!(!model.config.busy());
+        }
     }
 
     // The model sends only polls after a report: a read-back is a `Read` by its type, and

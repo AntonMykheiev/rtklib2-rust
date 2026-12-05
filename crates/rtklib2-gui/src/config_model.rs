@@ -42,6 +42,13 @@ pub(crate) const POLL_REJECTED_TEXT: &str = "poll rejected";
 /// Said in a column or an item when no answer came in time.
 pub(crate) const NO_ANSWER_TEXT: &str = "no answer";
 
+/// Said on a preset that is off because no RAM read gave values.
+pub(crate) const PRESET_NEEDS_READ_TEXT: &str =
+    "Press Read all layers first: a preset needs the RAM values.";
+
+/// Said on preset P4 when the read at connect did not give all eight message outputs.
+pub(crate) const PRESET_NO_CONNECT_READ_TEXT: &str = "The read at connect did not give all eight message outputs, so their old values are not known.";
+
 /// The reason of a request that was not sent because the connection ended.
 pub(crate) const DISCONNECTED_REASON: &str = "disconnected";
 
@@ -1232,6 +1239,19 @@ impl ConfigModel {
             }
     }
 
+    /// Why a preset cannot be applied now, as the user reads it, or `None` when it can.
+    pub(crate) fn inactive_reason(&self, preset: Preset) -> Option<&'static str> {
+        if !self.has_ram_read() {
+            Some(PRESET_NEEDS_READ_TEXT)
+        } else if preset == Preset::MessagesBeforeConnect
+            && !matches!(self.connect, ConnectRead::Values(_))
+        {
+            Some(PRESET_NO_CONNECT_READ_TEXT)
+        } else {
+            None
+        }
+    }
+
     /// Sets the edited values of a preset. Returns the number of items set. It sets only
     /// editable items, except `CFG-TMODE-MODE` for P5. It builds no request and writes
     /// nothing: the user still presses Write.
@@ -1540,7 +1560,28 @@ mod tests {
         0xb5, 0x62, 0x06, 0x8a, 0x09, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x03, 0x20, 0x00,
         0xbe, 0x7f,
     ];
-    /// The delete of CFG-NAVSPG-DYNMODEL from BBR (3.10.24.1).
+    /// The write of CFG-NAVSPG-DYNMODEL = 2 to RAM and Flash (layers 0x05), and to RAM,
+    /// BBR and Flash (0x07): bit 0 RAM, bit 1 BBR, bit 2 Flash (3.10.26.1, page 97 of
+    /// UBX-22008968 R01). The sums were worked out with a separate python script.
+    const WRITE_RAM_FLASH_DYNMODEL_BYTES: [u8; 17] = [
+        0xb5, 0x62, 0x06, 0x8a, 0x09, 0x00, 0x00, 0x05, 0x00, 0x00, 0x21, 0x00, 0x11, 0x20, 0x02,
+        0xf2, 0x6b,
+    ];
+    const WRITE_RAM_BBR_FLASH_DYNMODEL_BYTES: [u8; 17] = [
+        0xb5, 0x62, 0x06, 0x8a, 0x09, 0x00, 0x00, 0x07, 0x00, 0x00, 0x21, 0x00, 0x11, 0x20, 0x02,
+        0xf4, 0x7b,
+    ];
+    /// CFG-RATE-MEAS (U2) = 200, then CFG-NAVSPG-DYNMODEL (E1) = 2, in the order of the
+    /// screen's key list.
+    const WRITE_RAM_TWO_ITEMS_BYTES: [u8; 23] = [
+        0xb5, 0x62, 0x06, 0x8a, 0x0f, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x21, 0x30, 0xc8,
+        0x00, 0x21, 0x00, 0x11, 0x20, 0x02, 0x0e, 0x79,
+    ];
+    /// The VALDEL of the screen for Flash (layers 0x04, 3.10.24.1, page 93): header,
+    /// 168-byte payload (version, layers, 2 reserved bytes, 41 keys); the first 10 bytes.
+    const DELETE_FLASH_HEAD: [u8; 10] =
+        [0xb5, 0x62, 0x06, 0x8c, 0xa8, 0x00, 0x00, 0x04, 0x00, 0x00];
+
     const RESET_BYTES: [(ResetKind, [u8; 12]); 4] = [
         (
             ResetKind::Hot,
@@ -2064,6 +2105,96 @@ mod tests {
         assert!(model.confirm().is_none());
     }
 
+    // Every way to reach Flash: the confirm builds exactly the request with the Flash
+    // bit, with the bytes of the document, and the choices are off after the button.
+    #[test]
+    fn the_confirm_of_a_flash_write_builds_exactly_ram_and_flash_or_ram_bbr_and_flash() {
+        for (bbr, expected_bytes) in [
+            (false, WRITE_RAM_FLASH_DYNMODEL_BYTES),
+            (true, WRITE_RAM_BBR_FLASH_DYNMODEL_BYTES),
+        ] {
+            let (mut model, mut tags, requests) = write_dynmodel(bbr, true);
+            assert!(requests.is_empty(), "the button builds nothing with Flash");
+            assert_eq!(
+                model.chosen_layers(),
+                (false, false),
+                "off after the button"
+            );
+            let built = model.confirm_ok(&mut tags);
+            assert_eq!(built.len(), 1);
+            assert_eq!(
+                built[0].1,
+                Request::User(UserRequest::Write {
+                    also_bbr: bbr,
+                    also_flash: true,
+                    items: vec![(keys::NAVSPG_DYNMODEL.id, raw(&keys::NAVSPG_DYNMODEL, 2))],
+                })
+            );
+            assert_eq!(
+                request_frame(&built[0].1).unwrap().to_bytes(),
+                expected_bytes
+            );
+            assert_eq!(
+                model.chosen_layers(),
+                (false, false),
+                "off after the confirm"
+            );
+            assert!(model.confirm().is_none());
+        }
+    }
+
+    #[test]
+    fn two_items_of_different_sizes_go_out_in_one_frame_in_the_order_of_the_keys() {
+        let (mut model, mut tags) = loaded();
+        // Edited in the opposite order: the list still follows the key list.
+        model.set_named(keys::NAVSPG_DYNMODEL.id, 2).unwrap();
+        model.set_number(keys::RATE_MEAS.id, 0.2).unwrap();
+        let requests = model.press_write(&mut tags);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            request_frame(&requests[0].1).unwrap().to_bytes(),
+            WRITE_RAM_TWO_ITEMS_BYTES
+        );
+    }
+
+    #[test]
+    fn back_to_defaults_with_flash_builds_exactly_the_flash_delete_and_its_read() {
+        let (mut model, mut tags) = loaded();
+        let all: Vec<KeyId> = keys::ALL.iter().map(|info| info.id).collect();
+        model.ask_defaults();
+        model.set_defaults_layers(false, true);
+        let requests = model.confirm_ok(&mut tags);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].1,
+            Request::User(UserRequest::Delete {
+                bbr: false,
+                flash: true,
+                keys: all.clone()
+            })
+        );
+        let bytes = request_frame(&requests[0].1).unwrap().to_bytes();
+        assert_eq!(bytes[..10], DELETE_FLASH_HEAD);
+        assert_eq!(bytes.len(), 6 + 168 + 2);
+        let effect = model
+            .on_report(
+                &mut tags,
+                &report(requests[0].0, RequestOutcome::Ack(AckOutcome::Acked), false),
+            )
+            .unwrap();
+        assert_eq!(
+            effect
+                .follow_up
+                .iter()
+                .map(|(_, r)| r.clone())
+                .collect::<Vec<_>>(),
+            [Request::Read(ReadRequest {
+                layer: Layer::Flash,
+                keys: all
+            })]
+        );
+    }
+
     #[test]
     fn the_confirm_text_names_layers_items_and_values() {
         let items = vec![
@@ -2582,6 +2713,10 @@ mod tests {
         let mut model = ConfigModel::new();
         for preset in Preset::ALL {
             assert!(!model.preset_active(preset));
+            assert_eq!(
+                model.inactive_reason(preset),
+                Some("Press Read all layers first: a preset needs the RAM values.")
+            );
             assert_eq!(model.apply_preset(preset), 0);
         }
         assert!(preset_edits(&model).is_empty());
@@ -2676,6 +2811,14 @@ mod tests {
             model.expect_connect_read(tag, eight);
             model.on_report(&mut tags, &report(tag, outcome, false));
             assert!(!model.preset_active(Preset::MessagesBeforeConnect));
+            assert_eq!(
+                model.inactive_reason(Preset::MessagesBeforeConnect),
+                Some(
+                    "The read at connect did not give all eight message outputs, so their old values are not known."
+                )
+            );
+            // The other presets are not touched by it.
+            assert_eq!(model.inactive_reason(Preset::GuiMessages), None);
         }
     }
 
