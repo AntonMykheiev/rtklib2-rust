@@ -456,3 +456,44 @@ pub fn read_multi_trace_extract() -> MultiTraceExtract {
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
     parse_multi_trace_extract(&text)
 }
+
+/// Name of the environment variable with the absolute path of the local test data
+/// folder (rule "Local data (Q3)" of the GUI epic).
+pub const LOCAL_TESTDATA_VARIABLE: &str = "RTKLIB2_LOCAL_TESTDATA";
+
+/// The folder of the local test data, from the value of the variable
+/// `RTKLIB2_LOCAL_TESTDATA`. Panics when the value is missing or is not a folder.
+///
+/// Receiver logs and the C output made from them are local and not in Git (Q3).
+pub fn local_testdata_dir_from(value: Option<std::ffi::OsString>) -> PathBuf {
+    let value = value.unwrap_or_else(|| {
+        panic!(
+            "set the variable {LOCAL_TESTDATA_VARIABLE} to the absolute path of the local \
+             test data folder (Q3: receiver logs stay local, not in Git)"
+        )
+    });
+    let dir = PathBuf::from(value);
+    assert!(
+        dir.is_dir(),
+        "the variable {LOCAL_TESTDATA_VARIABLE} is {} and that is not a folder (Q3)",
+        dir.display()
+    );
+    dir
+}
+
+/// The folder of the local test data, read from the environment (Q3).
+pub fn local_testdata_dir() -> PathBuf {
+    local_testdata_dir_from(std::env::var_os(LOCAL_TESTDATA_VARIABLE))
+}
+
+/// The path of a file in the local test data folder. Panics, and names the path, when
+/// the file does not exist.
+pub fn local_testdata(relative: &str) -> PathBuf {
+    let path = local_testdata_dir().join(relative);
+    assert!(
+        path.is_file(),
+        "the local test data file {} does not exist (Q3)",
+        path.display()
+    );
+    path
+}

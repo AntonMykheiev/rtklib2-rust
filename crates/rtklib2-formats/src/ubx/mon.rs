@@ -144,6 +144,7 @@ impl MonVer {
 impl Message for MonVer {
     const CLASS: u8 = CLASS_MON;
     const ID: u8 = ID_VER;
+    const NAME: &'static str = "MON-VER";
 
     fn from_payload(payload: &[u8]) -> Result<MonVer, Error> {
         let fields = Fields::new(CLASS_MON, ID_VER, payload);
@@ -283,6 +284,7 @@ pub struct MonRf {
 impl Message for MonRf {
     const CLASS: u8 = CLASS_MON;
     const ID: u8 = ID_RF;
+    const NAME: &'static str = "MON-RF";
 
     fn from_payload(payload: &[u8]) -> Result<MonRf, Error> {
         let fields = Fields::new(CLASS_MON, ID_RF, payload);
