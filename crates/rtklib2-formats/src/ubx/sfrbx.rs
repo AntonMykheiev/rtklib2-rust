@@ -94,6 +94,7 @@ pub struct Sfrbx {
 impl Message for Sfrbx {
     const CLASS: u8 = CLASS_RXM;
     const ID: u8 = ID_SFRBX;
+    const NAME: &'static str = "RXM-SFRBX";
 
     /// Reads the payload. Gives [`Error::Ubx`] when the payload is shorter than the 8
     /// bytes before the words or its size is not `8 + numWords * 4` (3.17.9.1). C has
