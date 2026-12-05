@@ -7,10 +7,22 @@ use rtklib2_formats::ubx::ids;
 use rtklib2_formats::ubx::nav_sat::{Health, SignalQuality};
 
 pub(crate) mod connection;
+pub(crate) mod dashboard;
+pub(crate) mod device;
 pub(crate) mod fix;
 pub(crate) mod messages;
 pub(crate) mod signals;
 pub(crate) mod sky;
+
+/// A plot that the user cannot move: zoom, drag, scroll and boxed zoom are off. All
+/// plots of the program start from it.
+pub(crate) fn fixed_plot<'a>(id: impl egui::AsIdSalt) -> egui_plot::Plot<'a> {
+    egui_plot::Plot::new(id)
+        .allow_zoom(false)
+        .allow_drag(false)
+        .allow_scroll(false)
+        .allow_boxed_zoom(false)
+}
 
 /// Colour of a value that is older than the stale limit.
 pub(crate) const STALE_COLOR: egui::Color32 = egui::Color32::GRAY;

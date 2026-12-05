@@ -244,11 +244,32 @@ impl AntennaPower {
     }
 }
 
+/// Id of an RF block (`blockId`, UBX-22008968 R01, section 3.14.9.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RfBlockId {
+    /// 0: L1 band.
+    L1,
+    /// 1: L2 or L5 band, depending on the product configuration.
+    L2OrL5,
+    /// A value that the standard does not list.
+    Other(u8),
+}
+
+impl RfBlockId {
+    fn from_code(code: u8) -> RfBlockId {
+        match code {
+            0 => RfBlockId::L1,
+            1 => RfBlockId::L2OrL5,
+            other => RfBlockId::Other(other),
+        }
+    }
+}
+
 /// One RF block of UBX-MON-RF (3.14.9.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RfBlock {
-    /// RF block id (`blockId`): 0 is the L1 band, 1 is the L2 or L5 band.
-    pub block_id: u8,
+    /// RF block id (`blockId`): the band of the block.
+    pub block_id: RfBlockId,
     /// Output of the jamming and interference monitor.
     pub jamming: JammingState,
     /// State of the antenna supervisor.
@@ -299,7 +320,7 @@ impl Message for MonRf {
             .map(|block| {
                 let b = Fields::new(CLASS_MON, ID_RF, block);
                 Ok(RfBlock {
-                    block_id: b.u1(BLOCK_ID_AT)?,
+                    block_id: RfBlockId::from_code(b.u1(BLOCK_ID_AT)?),
                     jamming: JammingState::from_bits(b.x1(FLAGS_AT)?),
                     antenna_status: AntennaStatus::from_code(b.u1(ANT_STATUS_AT)?),
                     antenna_power: AntennaPower::from_code(b.u1(ANT_POWER_AT)?),
@@ -533,7 +554,7 @@ mod tests {
         assert_eq!(
             rf.blocks[0],
             RfBlock {
-                block_id: 0,
+                block_id: RfBlockId::L1,
                 jamming: JammingState::Ok,
                 antenna_status: AntennaStatus::Ok,
                 antenna_power: AntennaPower::On,
@@ -550,7 +571,7 @@ mod tests {
         assert_eq!(
             rf.blocks[1],
             RfBlock {
-                block_id: 1,
+                block_id: RfBlockId::L2OrL5,
                 jamming: JammingState::Warning,
                 antenna_status: AntennaStatus::Open,
                 antenna_power: AntennaPower::Off,
@@ -563,6 +584,26 @@ mod tests {
                 offset_q: 1,
                 magnitude_q: 255,
             }
+        );
+    }
+
+    #[test]
+    fn mon_rf_block_id_codes() {
+        // Source: UBX-22008968 R01, 3.14.9.1: blockId 0 = L1 band, 1 = L2 or L5 band.
+        let blocks: Vec<Vec<u8>> = [0u8, 1, 2, 0xff]
+            .iter()
+            .map(|&id| block(id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+            .collect();
+        let rf = MonRf::from_payload(&rf_payload(0, &blocks)).unwrap();
+        let ids: Vec<RfBlockId> = rf.blocks.iter().map(|b| b.block_id).collect();
+        assert_eq!(
+            ids,
+            [
+                RfBlockId::L1,
+                RfBlockId::L2OrL5,
+                RfBlockId::Other(2),
+                RfBlockId::Other(0xff)
+            ]
         );
     }
 

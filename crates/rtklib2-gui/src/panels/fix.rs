@@ -19,9 +19,9 @@ const HP_DEGREE_DECIMALS: usize = 9;
 /// Decimals of the degrees of a NAV-PVT position: the unit is 1e-7 deg (3.15.13).
 const PVT_DEGREE_DECIMALS: usize = 7;
 /// Decimals of a high precision length in metres: the unit is 0.1 mm (3.15.7).
-const HP_METRE_DECIMALS: usize = 4;
+pub(crate) const HP_METRE_DECIMALS: usize = 4;
 /// Decimals of a NAV-PVT length in metres: the unit is 1 mm (3.15.13).
-const PVT_METRE_DECIMALS: usize = 3;
+pub(crate) const PVT_METRE_DECIMALS: usize = 3;
 /// Milliseconds in a second.
 const MS_PER_SECOND: f64 = 1000.0;
 /// Milliseconds in a day.
