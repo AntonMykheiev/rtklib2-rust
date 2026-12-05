@@ -307,24 +307,27 @@ fn satellite_states_match_the_c_trace() {
     assert_eq!(checked, 948);
 }
 
-// Source: outcome rule 4 of RR-9 (the version limits are a limit of slice S2: C has no
-// such check). C reads the version from column 0, width 9 (`src/rinex.c:673`).
+// Source: the version range of the navigation reader: 2.00 to 2.99 and 3.00 to 3.05 are
+// read (tests/rinex3_nav_reference.rs); 3.06 is the first version above it (D9: C has no
+// such check and no reader of RINEX 4 navigation records). C reads the version from
+// column 0, width 9 (`src/rinex.c:673`).
 #[test]
 fn version_3_gives_unsupported_version() {
-    let text = standard_header().replacen("     2.10", "     3.04", 1);
+    let text = standard_header().replacen("     2.10", "     3.06", 1);
     match parse(&text) {
-        Err(Error::UnsupportedVersion { version }) => assert_eq!(version, 3.04),
+        Err(Error::UnsupportedVersion { version }) => assert_eq!(version, 3.06),
         other => panic!("{other:?}"),
     }
     let old = standard_header().replacen("     2.10", "     1.00", 1);
     assert!(matches!(parse(&old), Err(Error::UnsupportedVersion { .. })));
 }
 
-// Source: outcome rule 4 of RR-9 (limit of slice S2: C reads the letters G, H, J and L
-// as other layouts, `src/rinex.c:722-726`). The file type is column 20 (`src/rinex.c:693`).
+// Source: C reads the letters N, G, H, J and L as navigation files (`src/rinex.c:720-727`,
+// `:1667-1671`; tests/rinex3_nav_reference.rs); any other letter is not read. The file type
+// is column 20 (`src/rinex.c:693`).
 #[test]
 fn other_file_types_give_wrong_file_type() {
-    for letter in ['G', 'H', 'O', 'M'] {
+    for letter in ['O', 'M'] {
         let text = standard_header().replacen("N: GPS NAV", &format!("{letter}: GPS NAV"), 1);
         match parse(&text) {
             Err(Error::WrongFileType { found }) => assert_eq!(found, letter),
@@ -469,13 +472,15 @@ fn integer_values_keep_their_whole_part_and_sign() {
     assert_eq!(eph.code, -1);
 }
 
-// Source: decision 3 of RR-9. `satno(SYS_GPS,prn)` is 0 for a PRN outside 1 to 32, and
-// `decode_eph` returns 0 for it (`src/rinex.c:1444` and `:1207`); the record is read
-// and dropped. C stores PRN 93 to 97 as QZSS (a limit of slice S2, see the rustdoc of
-// `read_nav`), so the cases 93, 95 and 97 hold the result of this reader only.
+// Source: the PRNs 93 to 97 are QZSS (`src/rinex.c:1441-1442`; tested in
+// tests/rinex3_nav_reference.rs). A PRN outside 1 to 32 and outside 93 to 97 gives `satno` 0
+// (`src/rtkcmn.c:400`, `:403`) and no record (`src/rinex.c:1207-1210`); the record is read
+// and dropped. Source of 161: the file has 162 records (12 + 162 x 8 lines; `4 uniqeph:
+// n=162` of testdata/reference/spp_gps_0759_trace.txt) and no two of them share satellite,
+// toe and IODE, so one dropped record leaves 161 by the C rules and by D11.
 #[test]
-fn prn_outside_gps_skips_the_record() {
-    for prn in ["95", "93", "97", " 0", "33", "  ", "99"] {
+fn prn_outside_gps_and_the_qzss_extension_skips_the_record() {
+    for prn in [" 0", "33", "  ", "99"] {
         let line = G03_RECORD[0].replacen(" 3", prn, 1);
         // The skipped record is followed by a good one: the reader must read the 8
         // lines of the skipped record and no more.
@@ -485,8 +490,8 @@ fn prn_outside_gps_skips_the_record() {
         assert_eq!(nav.ephemerides().len(), 1, "PRN {prn:?}");
         assert_eq!(nav.ephemerides()[0].satellite, gps(3), "PRN {prn:?}");
     }
-    // In the stored file: record 1 (G01) with the PRN 95 gives 161 records.
-    let text = stored_text().replacen(" 1 05  4  2  2  0  0.0", "95 05  4  2  2  0  0.0", 1);
+    // In the stored file: record 1 (G01) with the PRN 99 gives 161 records.
+    let text = stored_text().replacen(" 1 05  4  2  2  0  0.0", "99 05  4  2  2  0  0.0", 1);
     let nav = parse(&text).unwrap();
     assert_eq!(nav.ephemerides().len(), 161);
     assert!(nav.ephemerides().iter().all(|e| e.satellite != gps(1)
