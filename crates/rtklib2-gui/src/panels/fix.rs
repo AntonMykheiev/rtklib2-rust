@@ -7,7 +7,7 @@ use eframe::egui;
 use rtklib2_core::time::Time;
 use rtklib2_formats::ubx::Message;
 use rtklib2_formats::ubx::nav::{
-    CarrierSolution, FixType, NavDop, NavHpPosLlh, NavPvt, UtcDate, UtcTime,
+    CarrierSolution, FixType, HpPosition, NavDop, NavHpPosLlh, NavPvt, UtcDate, UtcTime,
 };
 
 use super::{not_listed_text, value_label, yes_no};
@@ -33,6 +33,10 @@ const MINUTE_MS: i64 = 60_000;
 const LEAP_SECOND: u8 = 60;
 /// The last value that the text shows in the leap second, so that it never reads 61 s.
 const LEAP_SECOND_LAST_S: f64 = 60.999;
+/// Decimals of the second in the time text (milliseconds).
+const SECOND_DECIMALS: usize = 3;
+/// Width of the seconds field: two digits, the point and the decimals.
+const SECOND_WIDTH: usize = SECOND_DECIMALS + 3;
 /// The separator of the date in `Time::format`, and the one that this panel shows.
 const LIBRARY_DATE_SEPARATOR: char = '/';
 const DATE_SEPARATOR: &str = "-";
@@ -92,43 +96,57 @@ pub(crate) struct PositionText {
     pub(crate) stale: bool,
 }
 
-/// The position text: 9 decimals of the degrees from NAV-HPPOSLLH when its position is
-/// valid and the message is not stale, else 7 decimals from NAV-PVT when its position is
-/// valid, else `None`. A stale NAV-HPPOSLLH does not hide a live NAV-PVT.
+/// The text of a valid high precision position.
+fn hp_position_text(hp: &NavHpPosLlh, position: &HpPosition, stale: bool) -> PositionText {
+    let (d, m) = (HP_DEGREE_DECIMALS, HP_METRE_DECIMALS);
+    PositionText {
+        latitude: format!("{:.d$}", position.lat_deg),
+        longitude: format!("{:.d$}", position.lon_deg),
+        height: format!("{:.m$}", position.height_m),
+        height_msl: format!("{:.m$}", position.hmsl_m),
+        h_acc: format!("{:.m$}", hp.h_acc_m),
+        v_acc: format!("{:.m$}", hp.v_acc_m),
+        source: PositionSource::HpPosLlh,
+        stale,
+    }
+}
+
+/// The position text, in this order:
+///
+/// 1. 9 decimals of the degrees from NAV-HPPOSLLH when its position is valid and the
+///    message is not stale;
+/// 2. else 7 decimals from NAV-PVT when its position is valid (stale or not): a stale
+///    NAV-HPPOSLLH does not hide a live NAV-PVT;
+/// 3. else the valid but stale NAV-HPPOSLLH, marked stale, so that the last value
+///    shows in grey;
+/// 4. else `None`.
 pub(crate) fn position_text(
     pvt: Option<&Latest<NavPvt>>,
     hp: Option<&Latest<NavHpPosLlh>>,
     now: Instant,
 ) -> Option<PositionText> {
-    if let Some(hp) = hp
+    let hp_valid = hp.and_then(|h| h.value.position.as_ref().map(|p| (h, p)));
+    if let Some((hp, position)) = hp_valid
         && !hp.is_stale(now)
-        && let Some(position) = &hp.value.position
     {
-        let (d, m) = (HP_DEGREE_DECIMALS, HP_METRE_DECIMALS);
+        return Some(hp_position_text(&hp.value, position, false));
+    }
+    if let Some(pvt) = pvt
+        && let Some(position) = pvt.value.position.as_ref()
+    {
+        let (d, m) = (PVT_DEGREE_DECIMALS, PVT_METRE_DECIMALS);
         return Some(PositionText {
             latitude: format!("{:.d$}", position.lat_deg),
             longitude: format!("{:.d$}", position.lon_deg),
             height: format!("{:.m$}", position.height_m),
             height_msl: format!("{:.m$}", position.hmsl_m),
-            h_acc: format!("{:.m$}", hp.value.h_acc_m),
-            v_acc: format!("{:.m$}", hp.value.v_acc_m),
-            source: PositionSource::HpPosLlh,
-            stale: false,
+            h_acc: format!("{:.m$}", pvt.value.h_acc_m),
+            v_acc: format!("{:.m$}", pvt.value.v_acc_m),
+            source: PositionSource::Pvt,
+            stale: pvt.is_stale(now),
         });
     }
-    let pvt = pvt?;
-    let position = pvt.value.position.as_ref()?;
-    let (d, m) = (PVT_DEGREE_DECIMALS, PVT_METRE_DECIMALS);
-    Some(PositionText {
-        latitude: format!("{:.d$}", position.lat_deg),
-        longitude: format!("{:.d$}", position.lon_deg),
-        height: format!("{:.m$}", position.height_m),
-        height_msl: format!("{:.m$}", position.hmsl_m),
-        h_acc: format!("{:.m$}", pvt.value.h_acc_m),
-        v_acc: format!("{:.m$}", pvt.value.v_acc_m),
-        source: PositionSource::Pvt,
-        stale: pvt.is_stale(now),
-    })
+    hp_valid.map(|(hp, position)| hp_position_text(&hp.value, position, true))
 }
 
 /// The time of day as text, to the millisecond, with no date: `sec` plus `nano`
@@ -139,34 +157,42 @@ fn clock_text(time: &UtcTime) -> String {
     let seconds = f64::from(time.second) + time.fraction_s;
     if time.second == LEAP_SECOND {
         let shown = seconds.min(LEAP_SECOND_LAST_S);
-        return format!("{:02}:{:02}:{:06.3}", time.hour, time.minute, shown);
+        return format!(
+            "{:02}:{:02}:{:0w$.p$}",
+            time.hour,
+            time.minute,
+            shown,
+            w = SECOND_WIDTH,
+            p = SECOND_DECIMALS
+        );
     }
     let base_ms = i64::from(time.hour) * HOUR_MS + i64::from(time.minute) * MINUTE_MS;
     // The sum is below a day plus a minute, so it fits `i64` with no loss.
     let total_ms = (base_ms + (seconds * MS_PER_SECOND).round() as i64).clamp(0, DAY_MS - 1);
     format!(
-        "{:02}:{:02}:{:06.3}",
+        "{:02}:{:02}:{:0w$.p$}",
         total_ms / HOUR_MS,
         total_ms % HOUR_MS / MINUTE_MS,
-        (total_ms % MINUTE_MS) as f64 / MS_PER_SECOND
+        (total_ms % MINUTE_MS) as f64 / MS_PER_SECOND,
+        w = SECOND_WIDTH,
+        p = SECOND_DECIMALS
     )
+}
+
+/// The date as text: `yyyy-mm-dd`.
+fn date_text(date: UtcDate) -> String {
+    format!("{:04}-{:02}-{:02}", date.year, date.month, date.day)
 }
 
 /// The date and the time of day as text, to the millisecond, when both are valid.
 ///
 /// The fraction can carry over a second, a minute or midnight, so the text is made by
-/// `Time` of `rtklib2_core` (`from_calendar`, `format(3)`), which also moves the date.
+/// `Time` of `rtklib2_core` (`from_calendar`, `format(SECOND_DECIMALS)`), which also moves the date.
 /// `Time` counts seconds without leap seconds, so a leap second (`sec` 60) is not given
 /// to it: its text keeps the given date and its own seconds (`clock_text`). A date that
 /// `Time` does not take (outside 1970 to 2099) is shown as the receiver gave it.
 fn date_time_text(date: UtcDate, time: &UtcTime) -> String {
-    let given = format!(
-        "{:04}-{:02}-{:02} {}",
-        date.year,
-        date.month,
-        date.day,
-        clock_text(time)
-    );
+    let given = format!("{} {}", date_text(date), clock_text(time));
     if time.second == LEAP_SECOND {
         return given;
     }
@@ -180,7 +206,7 @@ fn date_time_text(date: UtcDate, time: &UtcTime) -> String {
     ];
     match Time::from_calendar(calendar) {
         Ok(moment) => moment
-            .format(3)
+            .format(SECOND_DECIMALS)
             .replace(LIBRARY_DATE_SEPARATOR, DATE_SEPARATOR),
         Err(_) => given,
     }
@@ -191,10 +217,7 @@ fn date_time_text(date: UtcDate, time: &UtcTime) -> String {
 pub(crate) fn utc_text(date: Option<UtcDate>, time: Option<UtcTime>) -> String {
     match (date, time) {
         (Some(date), Some(time)) => format!("{} UTC", date_time_text(date, &time)),
-        (Some(date), None) => format!(
-            "{:04}-{:02}-{:02}, time not valid",
-            date.year, date.month, date.day
-        ),
+        (Some(date), None) => format!("{}, time not valid", date_text(date)),
         (None, Some(time)) => format!("{} UTC, date not valid", clock_text(&time)),
         (None, None) => "not valid".to_owned(),
     }
@@ -449,6 +472,46 @@ mod tests {
         let text = position_text(Some(&old_pvt), Some(&hp), now).unwrap();
         assert_eq!(text.source, PositionSource::Pvt);
         assert!(text.stale);
+    }
+
+    // The five cases of the review, as (HP, PVT) ages, with the tests that hold them:
+    // HP fresh, PVT fresh -> HP, not stale: position_uses_the_high_precision_message...;
+    // HP fresh, PVT stale -> HP, not stale: this test;
+    // HP stale, PVT fresh -> PVT, not stale: a_stale_high_precision_message_does_not...;
+    // HP stale, PVT stale -> PVT, stale: the same test, second half;
+    // HP not valid -> PVT: position_falls_back_to_pvt_with_seven_decimals.
+    #[test]
+    fn a_fresh_high_precision_message_beats_a_stale_pvt() {
+        let now = Instant::now();
+        let old = now - Duration::from_secs(4);
+        let pvt = latest(pvt_with(Some(sample_position())), old);
+        let hp = latest(hp_with(Some(sample_hp())), now);
+        let text = position_text(Some(&pvt), Some(&hp), now).unwrap();
+        assert_eq!(text.source, PositionSource::HpPosLlh);
+        assert!(!text.stale);
+        assert_eq!(text.latitude, "50.123456789");
+    }
+
+    // The last fallback: a valid but stale high precision position shows, marked stale,
+    // when NAV-PVT is missing or has no valid position.
+    #[test]
+    fn a_stale_high_precision_position_is_the_last_fallback() {
+        let now = Instant::now();
+        let old = now - Duration::from_secs(4);
+        let hp = latest(hp_with(Some(sample_hp())), old);
+        let no_position = latest(pvt_with(None), now);
+        for pvt in [None, Some(&no_position)] {
+            let text = position_text(pvt, Some(&hp), now).unwrap();
+            assert_eq!(text.source, PositionSource::HpPosLlh);
+            assert!(text.stale);
+            assert_eq!(text.latitude, "50.123456789");
+            assert_eq!(text.longitude, "8.987654321");
+            assert_eq!(text.height, "120.5001");
+            assert_eq!(text.h_acc, "0.0123");
+        }
+        // A stale HP with no valid position gives nothing.
+        let invalid = latest(hp_with(None), old);
+        assert_eq!(position_text(None, Some(&invalid), now), None);
     }
 
     #[test]
