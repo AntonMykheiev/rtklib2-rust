@@ -9,6 +9,7 @@ mod error;
 
 pub mod consts;
 
+pub mod sat;
 pub mod time;
 
 pub use error::Error;
