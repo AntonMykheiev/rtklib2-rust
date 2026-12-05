@@ -445,7 +445,7 @@ impl Spp {
     ///
     /// The satellites are taken in the order of `epoch.satellites`. C sorts the
     /// observations by time and satellite and removes duplicates before `pntpos`
-    /// (`sortobs`, `src/rtkcmn.c:3110`, called by `procpos` in `src/postpos.c:782`); the
+    /// (`sortobs`, `src/rtkcmn.c:3110`, called by `readobsnav` in `src/postpos.c:782`); the
     /// RINEX reader of `rtklib2-formats` gives epochs in that order. The duplicate rule
     /// of `rescode` only sees records that stand side by side.
     ///
