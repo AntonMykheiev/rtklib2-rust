@@ -1,10 +1,14 @@
-// Derived from RTKLIB-EX (commit 62d4677), Copyright (c) 2007-2020, T. Takasu. BSD 2-Clause license, see LICENSE.
-
 //! Test data of the unit tests of `ephemeris.rs`: records of the navigation file
 //! `testdata/rinex/STR100AUS_R_20263000000_01D_MN.rnx`, copied line by line, and the
 //! lines `4 satposs` of the stored C trace `testdata/reference/spp_multi_str1_trace.txt`
 //! that belong to them. Each record has 8 lines of the file; the doc comment of a
 //! record names the first line and the last line.
+//!
+//! Navigation records: IGS station STR1, (c) Commonwealth of Australia (Geoscience
+//! Australia) 2026, licensed under Creative Commons Attribution 4.0 International
+//! (and Attribution 3.0 Australia). The source, the licenses and the attribution are
+//! in `testdata/reference/commands.txt`, section 8. Trace lines: output of the C
+//! program, section 9 of the same file.
 
 /// One navigation record: the 8 lines of the RINEX 3 file.
 pub(super) struct Record {

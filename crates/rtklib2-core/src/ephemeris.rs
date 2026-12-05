@@ -433,10 +433,11 @@ pub fn ura_index(ura: f64) -> u8 {
         .unwrap_or(URA_UNKNOWN)
 }
 
-/// Variance (m^2) of the GPS URA index `sva`: the square of the table value for 0 to
-/// 14 and the square of 6144 for a larger index.
+/// Variance (m^2) of the URA index `sva` of GPS, QZSS, BeiDou and NavIC: the square of
+/// the table value for 0 to 14 and the square of 6144 for a larger index.
 ///
-/// C: `var_uraeph`, `src/ephemeris.c:114`, for a GPS satellite.
+/// C: `var_uraeph`, `src/ephemeris.c:114`, for every system but Galileo
+/// (`src/ephemeris.c:127-128`).
 pub fn ura_variance(sva: u8) -> f64 {
     let value = URA_VALUES
         .get(usize::from(sva))
@@ -647,10 +648,12 @@ impl Navigation {
     ///
     /// Known difference D11 from C. C `uniqeph` sorts all records of all satellites in
     /// one list and compares each record only with the last record that it kept
-    /// (`src/rtkcmn.c:2980-2993`). Two duplicates with a record of another satellite
-    /// between them in the sorted list both stay in C. This code removes the later one.
-    /// So the list does not depend on the order in which records are added with
-    /// [`Navigation::insert`] and [`Navigation::merge`]. On the STR1 navigation file
+    /// (`src/rtkcmn.c:2980-2993`). Two duplicates with any record between them in the
+    /// sorted list that C kept (a record of another satellite, or of the same satellite
+    /// with another `toe`, `iode` or set) both stay in C. This code removes the later
+    /// one. So the list does not depend on the order in which records are added with
+    /// [`Navigation::insert`] and [`Navigation::merge`], with the exception named
+    /// below. On the STR1 navigation file
     /// C keeps 3010 records and this code keeps 3002; the 8 more removed records are
     /// the later twins of Galileo I/NAV pairs, they have the same clock, orbit, SISA and
     /// health as the record that stays, and they do not change the satellite state.
@@ -661,6 +664,11 @@ impl Navigation {
     /// sorts with `qsort` (`src/rtkcmn.c:2978`), which is not stable; this sort is,
     /// so records with equal sort keys keep the order of the input. The Galileo set is
     /// part of the key (`src/rtkcmn.c:2964-2968`).
+    ///
+    /// Dependence on the order of the input: only records with equal sort keys. They keep
+    /// the order in which they were given, and when two of them are duplicates the one
+    /// given first stays. [`Navigation::insert`] and [`Navigation::merge`] follow the
+    /// same order (the records of `self` come first).
     pub fn new(mut ephemerides: Vec<Ephemeris>, klobuchar: Option<Klobuchar>) -> Navigation {
         ephemerides.sort_by(compare_ephemeris);
         let mut seen = BTreeSet::new();
@@ -677,9 +685,9 @@ impl Navigation {
     /// first stays and the other one is dropped; for two duplicates with equal sort keys
     /// the one that was added first stays.
     ///
-    /// The list of any chain of `insert` calls is the list that [`Navigation::new`]
-    /// makes from the same records, as long as no two records of the chain have equal
-    /// sort keys and different duplicate keys. The function is meant for a live decoder
+    /// The list of a chain of `insert` calls is the list that [`Navigation::new`]
+    /// makes from the same records in the same order; see there for the dependence on
+    /// the order. The function is meant for a live decoder
     /// that adds a record when a message is complete. It needs time linear in the number
     /// of records.
     pub fn insert(&mut self, ephemeris: Ephemeris) {
@@ -700,7 +708,8 @@ impl Navigation {
         self.ephemerides.insert(place, ephemeris);
     }
 
-    /// Adds all records of `other` with [`Navigation::insert`], in the order of `other`.
+    /// Adds all records of `other` with the rules of [`Navigation::new`]: the result is
+    /// the list that `new` makes from the records of `self` followed by those of `other`.
     /// The Klobuchar parameters of `other` replace those of `self` when `other` has
     /// some; otherwise `self` keeps its own.
     ///
@@ -711,9 +720,9 @@ impl Navigation {
     /// alpha values and the four beta values apart; this container holds one set of
     /// both, so a set of `other` replaces the whole set of `self`.
     pub fn merge(&mut self, other: Navigation) {
-        for ephemeris in other.ephemerides {
-            self.insert(ephemeris);
-        }
+        let mut all = core::mem::take(&mut self.ephemerides);
+        all.extend(other.ephemerides);
+        self.ephemerides = Navigation::new(all, None).ephemerides;
         if other.klobuchar.is_some() {
             self.klobuchar = other.klobuchar;
         }
@@ -870,44 +879,106 @@ mod tests {
 
     impl RinexRecord {
         fn to_ephemeris(&self) -> Ephemeris {
-            let d = &self.data;
             let toc = Time::from_calendar(self.toc).unwrap();
-            let week = d[21] as i32;
-            Ephemeris {
-                satellite: gps(self.prn),
-                iode: d[3] as i32,
-                iodc: d[26] as i32,
-                sva: ura_index(d[23]),
-                svh: d[24] as u32,
-                week,
-                code: d[20] as i32,
-                flag: d[22] as i32,
-                toe: Time::from_gps_week(week, d[11]).unwrap().adjust_week(toc),
-                toc,
-                ttr: Time::from_gps_week(week, d[27]).unwrap().adjust_week(toc),
-                a: d[10] * d[10],
-                e: d[8],
-                i0: d[15],
-                omg0: d[13],
-                omg: d[17],
-                m0: d[6],
-                deln: d[5],
-                omgd: d[18],
-                idot: d[19],
-                crc: d[16],
-                crs: d[4],
-                cuc: d[7],
-                cus: d[9],
-                cic: d[12],
-                cis: d[14],
-                toes: d[11],
-                fit: d[28],
-                f0: d[0],
-                f1: d[1],
-                f2: d[2],
-                group_delay: GroupDelay::Tgd(d[25]),
-            }
+            ephemeris_of(gps(self.prn), toc, &self.data)
         }
+    }
+
+    /// Makes an `Ephemeris` from the values `data[0]` to `data[28]` of a navigation
+    /// record in the order of the file, as C `decode_eph` does for the system of the
+    /// satellite (`src/rinex.c:1197-1305`). `toc` is the time of clock of the file. The
+    /// BeiDou times are BDT in the file and GPS time in the record (`bdt2gpst(bdt2time(
+    /// eph->week,data[11]))` for `toe`, the same with `data[27]` for `ttr`,
+    /// `src/rinex.c:1277-1278`); `toe` and `ttr` are then moved to the week of `toc`
+    /// of the file (`src/rinex.c:1279-1280`). RR-53 owns the real reader.
+    fn ephemeris_of(satellite: Satellite, toc: Time, d: &[f64]) -> Ephemeris {
+        let week = d[21] as i32;
+        let gps_week_time = |tow: f64| Time::from_gps_week(week, tow).unwrap().adjust_week(toc);
+        let mut eph = Ephemeris {
+            satellite,
+            iode: d[3] as i32,
+            iodc: 0,
+            sva: 0,
+            svh: d[24] as u32,
+            week,
+            code: 0,
+            flag: 0,
+            toe: toc,
+            toc,
+            ttr: toc,
+            a: d[10] * d[10],
+            e: d[8],
+            i0: d[15],
+            omg0: d[13],
+            omg: d[17],
+            m0: d[6],
+            deln: d[5],
+            omgd: d[18],
+            idot: d[19],
+            crc: d[16],
+            crs: d[4],
+            cuc: d[7],
+            cus: d[9],
+            cic: d[12],
+            cis: d[14],
+            toes: d[11],
+            fit: 0.0,
+            f0: d[0],
+            f1: d[1],
+            f2: d[2],
+            group_delay: GroupDelay::Tgd(d[25]),
+        };
+        match satellite.system() {
+            System::Gps | System::Qzss => {
+                eph.iodc = d[26] as i32;
+                eph.toe = gps_week_time(d[11]);
+                eph.ttr = gps_week_time(d[27]);
+                eph.code = d[20] as i32;
+                eph.sva = ura_index(d[23]);
+                eph.flag = d[22] as i32;
+                eph.fit = if satellite.system() == System::Gps {
+                    d[28]
+                } else if d[28] == 0.0 {
+                    2.0
+                } else {
+                    4.0
+                };
+            }
+            System::Galileo => {
+                eph.toe = gps_week_time(d[11]);
+                eph.ttr = gps_week_time(d[27]);
+                eph.code = d[20] as i32;
+                eph.sva = sisa_index(d[23]);
+                eph.group_delay = GroupDelay::Galileo {
+                    e1_e5a: d[25],
+                    e1_e5b: d[26],
+                };
+            }
+            System::BeiDou => {
+                let bdt = |tow: f64| {
+                    Time::from_bdt_week(week, tow)
+                        .unwrap()
+                        .bdt_to_gps()
+                        .adjust_week(toc)
+                };
+                eph.toc = toc.bdt_to_gps();
+                eph.iodc = d[28] as i32;
+                eph.toe = bdt(d[11]);
+                eph.ttr = bdt(d[27]);
+                eph.sva = ura_index(d[23]);
+                eph.group_delay = GroupDelay::BeiDou {
+                    tgd1: d[25],
+                    tgd2: d[26],
+                };
+            }
+            System::Navic => {
+                eph.toe = gps_week_time(d[11]);
+                eph.ttr = gps_week_time(d[27]);
+                eph.sva = ura_index(d[23]);
+            }
+            _ => panic!("no record of this system"),
+        }
+        eph
     }
 
     /// A `4 satposs` line of `testdata/reference/spp_gps_0759_trace.txt` and the
@@ -1854,11 +1925,9 @@ mod tests {
         }
     }
 
-    /// Makes an `Ephemeris` from the 8 lines of a RINEX 3 record as C `decode_eph`
-    /// does (`src/rinex.c:1197-1305`): the values `data[0]` to `data[30]` are read in the
-    /// order of the file, the fields are set per system. The BeiDou times are BDT in the
-    /// file and GPS time in the record (`src/rinex.c:1272-1280`). RR-53 owns the real
-    /// reader.
+    /// Makes an `Ephemeris` from the 8 lines of a RINEX 3 record: it reads the satellite,
+    /// the time of clock and the values `data[0]` to `data[30]` in the order of the file
+    /// and calls [`ephemeris_of`].
     fn decode(record: &Record) -> Ephemeris {
         let first = record.lines[0];
         let satellite = sat_of(&first[0..3]);
@@ -1873,94 +1942,7 @@ mod tests {
         for line in &record.lines[1..] {
             data.extend((0..4).map(|k| field(line, 4 + 19 * k, 23 + 19 * k)));
         }
-        let d = &data;
-        let toc = Time::from_calendar(toc_calendar).unwrap();
-        let week = d[21] as i32;
-        let gps_week_time = |tow: f64| Time::from_gps_week(week, tow).unwrap().adjust_week(toc);
-        let mut eph = Ephemeris {
-            satellite,
-            iode: d[3] as i32,
-            iodc: 0,
-            sva: 0,
-            svh: d[24] as u32,
-            week,
-            code: 0,
-            flag: 0,
-            toe: toc,
-            toc,
-            ttr: toc,
-            a: d[10] * d[10],
-            e: d[8],
-            i0: d[15],
-            omg0: d[13],
-            omg: d[17],
-            m0: d[6],
-            deln: d[5],
-            omgd: d[18],
-            idot: d[19],
-            crc: d[16],
-            crs: d[4],
-            cuc: d[7],
-            cus: d[9],
-            cic: d[12],
-            cis: d[14],
-            toes: d[11],
-            fit: 0.0,
-            f0: d[0],
-            f1: d[1],
-            f2: d[2],
-            group_delay: GroupDelay::Tgd(d[25]),
-        };
-        match satellite.system() {
-            System::Gps | System::Qzss => {
-                eph.iodc = d[26] as i32;
-                eph.toe = gps_week_time(d[11]);
-                eph.ttr = gps_week_time(d[27]);
-                eph.code = d[20] as i32;
-                eph.svh = d[24] as u32;
-                eph.sva = ura_index(d[23]);
-                eph.flag = d[22] as i32;
-                eph.fit = if satellite.system() == System::Gps {
-                    d[28]
-                } else if d[28] == 0.0 {
-                    2.0
-                } else {
-                    4.0
-                };
-            }
-            System::Galileo => {
-                eph.toe = gps_week_time(d[11]);
-                eph.ttr = gps_week_time(d[27]);
-                eph.code = d[20] as i32;
-                eph.sva = sisa_index(d[23]);
-                eph.group_delay = GroupDelay::Galileo {
-                    e1_e5a: d[25],
-                    e1_e5b: d[26],
-                };
-            }
-            System::BeiDou => {
-                let bdt = |tow: f64| {
-                    let origin = Time::from_calendar([2006.0, 1.0, 1.0, 0.0, 0.0, 0.0]).unwrap();
-                    ((origin + (f64::from(week) * 604800.0 + tow)) + 14.0).adjust_week(toc)
-                };
-                eph.toc = toc + 14.0;
-                eph.iodc = d[28] as i32;
-                eph.toe = bdt(d[11]);
-                eph.ttr = bdt(d[27]);
-                eph.sva = ura_index(d[23]);
-                eph.group_delay = GroupDelay::BeiDou {
-                    tgd1: d[25],
-                    tgd2: d[26],
-                };
-            }
-            System::Navic => {
-                eph.toe = gps_week_time(d[11]);
-                eph.ttr = gps_week_time(d[27]);
-                eph.sva = ura_index(d[23]);
-            }
-            _ => panic!("no record of this system"),
-        }
-        eph
+        ephemeris_of(satellite, Time::from_calendar(toc_calendar).unwrap(), &data)
     }
 
     fn navigation_of(records: &[&Record]) -> Navigation {
@@ -2422,6 +2404,30 @@ mod tests {
         let mut b = Navigation::new(second.to_vec(), None);
         b.merge(Navigation::new(first.to_vec(), None));
         assert_eq!(b.ephemerides(), expected.ephemerides());
+    }
+
+    /// Two records with equal sort keys and equal duplicate keys but another `f0`: the
+    /// one that is given first stays, for `insert`, `merge` and `Navigation::new`. The
+    /// rustdoc of `Navigation::new` states this rule. The two records differ in a field
+    /// that is not part of a key, so the test sees which one stays.
+    #[test]
+    fn equal_keys_keep_the_record_that_was_given_first() {
+        let toe = week_time(5000.0);
+        let first = plain(5, 1, toe, week_time(10.0));
+        let mut second = first.clone();
+        second.f0 = 1.0e-4;
+        assert_ne!(first, second);
+        for (a, b) in [(&first, &second), (&second, &first)] {
+            let mut nav = Navigation::new(Vec::new(), None);
+            nav.insert(a.clone());
+            nav.insert(b.clone());
+            assert_eq!(nav.ephemerides(), core::slice::from_ref(a));
+            let by_new = Navigation::new(vec![a.clone(), b.clone()], None);
+            assert_eq!(by_new.ephemerides(), core::slice::from_ref(a));
+            let mut merged = Navigation::new(vec![a.clone()], None);
+            merged.merge(Navigation::new(vec![b.clone()], None));
+            assert_eq!(merged.ephemerides(), core::slice::from_ref(a));
+        }
     }
 
     /// Outcome rule 6, source `readobsnav`, `src/postpos.c:749-770`, and `decode_navh`,
