@@ -249,10 +249,11 @@ impl RinexObs {
 /// The time system comes from the system letter of `RINEX VERSION / TYPE` and from
 /// `TIME OF FIRST OBS` (C `readrnxh`, `src/rinex.c:698-707`; `decode_obsh`,
 /// `src/rinex.c:477-482`). GPS, Galileo and QZSS times are read as GPS time, as C does.
-/// GLONASS time (UTC, the letter `R` or `GLO`) is converted with [`rtklib2_core::time::Time::utc_to_gps`], as
-/// C does for every epoch (`utc2gpst`, `src/rinex.c:1170`). BeiDou time and NavIC time
-/// give [`Error::Header`] (known difference D4: C keeps these times without a
-/// conversion, so a BeiDou-time file is read 14 s off).
+/// GLONASS time (UTC, the letter `R` or `GLO`) is converted with
+/// [`rtklib2_core::time::Time::utc_to_gps`], as C does for every epoch (`utc2gpst`,
+/// `src/rinex.c:1170`). BeiDou time and NavIC time give [`Error::Header`] (known
+/// difference D4: C keeps these times without a conversion, so a BeiDou-time file is
+/// read 14 s off).
 ///
 /// # Result
 ///
@@ -324,9 +325,9 @@ impl RinexObs {
 ///   `src/rinex.c:756`). A valid file gives the same data. A blank count of
 ///   satellites, or a count of 0 or less, skips the line as in C (`src/rinex.c:752`).
 /// - K8: where the RINEX 2.11 and 3.04 documents and C differ, this reader follows the
-///   documents; and it does not copy some C limits. It holds for RINEX 3 too. The C chain is `readrnxobs`
-///   (`src/rinex.c:1130`) around `readrnxobsb` (`src/rinex.c:1065`), then `sortobs` and
-///   `inputobs`. Points:
+///   documents; and it does not copy some C limits. It holds for RINEX 3 too. The C
+///   chain is `readrnxobs` (`src/rinex.c:1130`) around `readrnxobsb`
+///   (`src/rinex.c:1065`), then `sortobs` and `inputobs`. Points:
 ///   1. A type name whose first letter is not `C`, `P`, `L`, `D` or `S` gives no data.
 ///      C reads such a type as a pseudorange: `strchr(obscodes,tobs[i][0])` is `NULL`
 ///      and the type becomes 0 (`src/rinex.c:1001`, `obscodes` at `src/rinex.c:139`).

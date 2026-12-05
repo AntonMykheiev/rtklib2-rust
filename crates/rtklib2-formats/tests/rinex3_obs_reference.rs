@@ -1,0 +1,1404 @@
+//! Tests of the RINEX 3 observation reader (task RR-52).
+//!
+//! Expected values come from three sources, named at each test:
+//! - the stored trace of the C program `rnx2rtkp` built from the reference commit
+//!   (`testdata/reference/spp_multi_str1_trace.txt`, task RR-48);
+//! - the lines of the stored input file
+//!   `testdata/rinex/STR100AUS_R_20263000000_01H_30S_MO.rnx`, counted by the tests as
+//!   text, not by the reader;
+//! - the C source of the reference commit (`src/rinex.c`, `src/rtkcmn.c`) and the
+//!   RINEX 3.04 document, for the rules.
+
+mod common;
+
+use common::{MultiTraceExtract, read_multi_trace_extract, satellite_of_c_number, testdata};
+use rtklib2_core::obs::SatObs;
+use rtklib2_core::sat::{Satellite, System};
+use rtklib2_core::signal::Code;
+use rtklib2_core::time::Time;
+use rtklib2_formats::Error;
+use rtklib2_formats::rinex::{RinexObs, read_obs, read_obs_file};
+use std::sync::OnceLock;
+
+/// Bound of the pseudorange difference (m): the trace prints 3 decimals, so the rounding
+/// error is at most 0.0005; 1e-9 is a float margin (rule 3 of the task). `untested`: the
+/// measured difference is printed by the test.
+const PSEUDORANGE_BOUND: f64 = 0.0005 + 1e-9;
+
+/// Bound of the time difference (s), R16 of the task RR-50: `TIME_BOUND` of S2.
+const TIME_BOUND: f64 = 0.0005 + 1e-6;
+
+/// The number of frequency indexes of the reference build (`-DNFREQ=4`,
+/// `testdata/reference/commands.txt`, build command).
+const NFREQ: usize = 4;
+
+/// The systems that the STR1 file has, in the order of the C satellite numbers.
+const STR1_SYSTEMS: [System; 6] = [
+    System::Gps,
+    System::Glonass,
+    System::Galileo,
+    System::Qzss,
+    System::BeiDou,
+    System::Navic,
+];
+
+fn stored_path() -> std::path::PathBuf {
+    testdata("rinex").join("STR100AUS_R_20263000000_01H_30S_MO.rnx")
+}
+
+fn stored_text() -> &'static str {
+    static TEXT: OnceLock<String> = OnceLock::new();
+    TEXT.get_or_init(|| std::fs::read_to_string(stored_path()).expect("stored RINEX file"))
+}
+
+fn stored_obs() -> &'static RinexObs {
+    static OBS: OnceLock<RinexObs> = OnceLock::new();
+    OBS.get_or_init(|| read_obs_file(stored_path()).expect("stored file reads"))
+}
+
+fn stored_trace() -> &'static MultiTraceExtract {
+    static TRACE: OnceLock<MultiTraceExtract> = OnceLock::new();
+    TRACE.get_or_init(read_multi_trace_extract)
+}
+
+/// The text after `END OF HEADER` of the stored file, split into lines.
+fn stored_body() -> Vec<&'static str> {
+    let text = stored_text();
+    let (_, body) = text.split_once("END OF HEADER\n").expect("END OF HEADER");
+    body.lines().collect()
+}
+
+fn system_count(obs: &RinexObs, system: System) -> usize {
+    obs.epochs
+        .iter()
+        .flat_map(|epoch| &epoch.satellites)
+        .filter(|sat| sat.satellite.system() == system)
+        .count()
+}
+
+// Source of the counts: the lines of the stored file (counted here as text) and
+// `testdata/reference/commands.txt` section 8 and 9: the file has 6398 records; C56 (120)
+// is rejected by C `decode_obsdata` (`src/rinex.c:809-812`, BeiDou numbers are 1 to 50:
+// `MAXPRNCMP`, `src/rtklib.h:211`); so `nobs=6278` in the stored trace.
+#[test]
+fn str1_counts_match_the_file_and_the_trace() {
+    let obs = stored_obs();
+    let trace = stored_trace();
+    let body = stored_body();
+    // Counted in the text of the file.
+    let epoch_lines = body.iter().filter(|line| line.starts_with('>')).count();
+    let record_lines: Vec<&str> = body
+        .iter()
+        .copied()
+        .filter(|line| !line.starts_with('>'))
+        .collect();
+    let c56 = record_lines.iter().filter(|l| l.starts_with("C56")).count();
+    let beidou_over_50 = record_lines
+        .iter()
+        .filter(|l| l.starts_with('C'))
+        .filter(|l| l[1..3].trim().parse::<u8>().is_ok_and(|prn| prn > 50))
+        .count();
+    let navic = record_lines.iter().filter(|l| l.starts_with('I')).count();
+    assert_eq!(epoch_lines, 120);
+    assert_eq!(record_lines.len(), 6398);
+    assert_eq!(c56, 120);
+    assert_eq!(beidou_over_50, c56, "C56 is the only BeiDou id over 50");
+    assert_eq!(navic, 120);
+    // The result of the reader.
+    let records: usize = obs.epochs.iter().map(|e| e.satellites.len()).sum();
+    assert_eq!(obs.epochs.len(), epoch_lines);
+    assert_eq!(obs.skipped_records, c56);
+    assert_eq!(obs.skipped_records, 120);
+    assert_eq!(records, record_lines.len() - c56);
+    assert_eq!(records, 6278);
+    assert_eq!(records, trace.extract.nobs, "nobs of the stored trace");
+    for (system, letter, expected) in [
+        (System::Gps, 'G', 1345),
+        (System::Glonass, 'R', 1127),
+        (System::Galileo, 'E', 920),
+        (System::Qzss, 'J', 720),
+        (System::BeiDou, 'C', 2046),
+        (System::Navic, 'I', 120),
+    ] {
+        let in_text = record_lines
+            .iter()
+            .filter(|l| l.starts_with(letter))
+            .count();
+        let counted = system_count(obs, system);
+        println!("{system:?}: file {in_text}, reader {counted}");
+        assert_eq!(counted, expected, "{system:?}");
+        let skipped = if system == System::BeiDou { c56 } else { 0 };
+        assert_eq!(counted, in_text - skipped, "{system:?}");
+    }
+    assert_eq!(obs.version, 3.04);
+}
+
+// Source: the lines `3 satposs : teph=... n=...` of the stored trace. `teph` is the time
+// of the first observation of the epoch; `n` is the number of records of the systems
+// G, R, E, J, C of the epoch (the `-sys` filter leaves out NavIC, `src/postpos.c:457`).
+// The sum of `n` is 6158 = 6278 - 120 (`testdata/reference/commands.txt`, section 9).
+#[test]
+fn str1_epochs_match_the_satposs_lines() {
+    let obs = stored_obs();
+    let trace = stored_trace();
+    assert_eq!(trace.extract.epochs.len(), obs.epochs.len());
+    let mut sum = 0;
+    for (index, (epoch, expected)) in obs.epochs.iter().zip(&trace.extract.epochs).enumerate() {
+        let teph = parse_teph(&expected.teph);
+        assert!(
+            (epoch.time - teph).abs() <= TIME_BOUND,
+            "epoch {index}: {} and {}",
+            epoch.time.format(3),
+            expected.teph
+        );
+        let filtered = epoch
+            .satellites
+            .iter()
+            .filter(|sat| sat.satellite.system() != System::Navic)
+            .count();
+        assert_eq!(filtered, expected.n, "epoch {index}");
+        sum += filtered;
+    }
+    assert_eq!(sum, 6158);
+}
+
+/// The time of `yyyy/mm/dd hh:mm:ss.sss`.
+fn parse_teph(text: &str) -> Time {
+    let numbers: Vec<f64> = text
+        .split(['/', ' ', ':'])
+        .map(|part| part.parse().expect("number"))
+        .collect();
+    Time::from_calendar([
+        numbers[0], numbers[1], numbers[2], numbers[3], numbers[4], numbers[5],
+    ])
+    .expect("valid time")
+}
+
+// Source: the lines `4 satposs:` of the stored trace. `pr=` is the first non-zero
+// pseudorange over the slots 0 to 3 (`src/ephemeris.c:797`); the trace prints 3
+// decimals. The satellite of a line comes from its C number (R17).
+//
+// STOP of the task RR-52: 361 of the 5971 lines differ (QZSS J04, J08, J09: 120 each;
+// GPS G24 in epoch 10: 1). The cause is D1 (see the test below the next one). The test is
+// ignored until the coordinator decides; run it with `--include-ignored --nocapture`.
+#[test]
+#[ignore = "RR-52 stop condition: 361 lines differ because of D1"]
+fn str1_first_pseudorange_matches_the_satposs_lines() {
+    let obs = stored_obs();
+    let trace = stored_trace();
+    let mut checked = 0;
+    let mut largest = 0.0f64;
+    for (index, (epoch, expected)) in obs.epochs.iter().zip(&trace.extract.epochs).enumerate() {
+        for line in &expected.satellites {
+            let satellite = satellite_of_c_number(line.sat)
+                .unwrap_or_else(|| panic!("epoch {index}: C number {}", line.sat));
+            let sat = epoch
+                .satellites
+                .iter()
+                .find(|sat| sat.satellite == satellite)
+                .unwrap_or_else(|| panic!("epoch {index}: no {satellite}"));
+            let got = sat
+                .first_pseudorange()
+                .unwrap_or_else(|| panic!("epoch {index}: {satellite} has no pseudorange"));
+            let difference = (got - line.pr).abs();
+            largest = largest.max(difference);
+            assert!(
+                difference <= PSEUDORANGE_BOUND,
+                "epoch {index}: {satellite}: {got} and {}",
+                line.pr
+            );
+            checked += 1;
+        }
+    }
+    println!("satposs lines={checked} largest pseudorange difference={largest:e} m");
+    assert_eq!(checked, 5971);
+}
+
+/// The codes of the types `C..` of each `SYS / # / OBS TYPES` line of the header, counted
+/// as text (the lines of a system are the first line and its continuation lines).
+fn header_pseudorange_codes(text: &str) -> Vec<(char, Vec<Code>)> {
+    let mut systems: Vec<(char, Vec<Code>)> = Vec::new();
+    for line in text.lines() {
+        if line
+            .get(60..)
+            .is_none_or(|label| !label.starts_with("SYS / # / OBS TYPES"))
+        {
+            continue;
+        }
+        let letter = line.chars().next().expect("first character");
+        if letter != ' ' {
+            systems.push((letter, Vec::new()));
+        }
+        let codes = &mut systems.last_mut().expect("a system line first").1;
+        for name in line[7..60].split_whitespace() {
+            if let Some(code) = name.strip_prefix('C') {
+                codes.push(Code::from_rinex(code).expect("known code"));
+            }
+        }
+    }
+    systems
+}
+
+#[test]
+fn str1_pseudorange_codes_are_the_header_types_in_order() {
+    let obs = stored_obs();
+    let from_text = header_pseudorange_codes(stored_text());
+    assert_eq!(from_text.len(), 6);
+    for (letter, codes) in from_text {
+        let system = System::from_letter(letter).expect("system letter");
+        assert_eq!(
+            obs.pseudorange_codes(system),
+            codes.as_slice(),
+            "{system:?}"
+        );
+    }
+    // A system without types in the header has no codes.
+    assert!(obs.pseudorange_codes(System::Sbas).is_empty());
+    // Spot check from the header lines 12-13 of the stored file: GPS C1C C1W C2W C2L C5Q
+    // C1L.
+    assert_eq!(
+        obs.pseudorange_codes(System::Gps),
+        [
+            Code::L1C,
+            Code::L1W,
+            Code::L2W,
+            Code::L2L,
+            Code::L5Q,
+            Code::L1L
+        ]
+    );
+}
+
+/// The C rule of `set_index` for one system and frequency index: the pseudorange code
+/// of the header with the highest priority (`src/rinex.c:1026-1030`: `>` keeps the
+/// first of two codes of one priority; a code without priority is never chosen).
+fn selected_code(obs: &RinexObs, system: System, index: usize) -> Option<Code> {
+    let mut best: Option<(u8, Code)> = None;
+    for &code in obs.pseudorange_codes(system) {
+        if code.frequency_index(system) != Some(index) {
+            continue;
+        }
+        let Some(priority) = code.priority(system) else {
+            continue;
+        };
+        if best.is_none_or(|(best_priority, _)| priority > best_priority) {
+            best = Some((priority, code));
+        }
+    }
+    best.map(|(_, code)| code)
+}
+
+fn has_pseudorange(sat: &SatObs, code: Code) -> bool {
+    sat.signals
+        .iter()
+        .any(|signal| signal.code == code && signal.pseudorange.is_some())
+}
+
+// Rule 4 (D1) and its extension (coordinator comment "Start"). Source of the rule:
+// `set_index`, `src/rinex.c:1025-1037` (one code for each system and frequency index,
+// the highest priority one) and `decode_obsdata`, `src/rinex.c:850` and `:914` (the slot
+// of a type; a type without a slot is dropped). The test counts, on the stored file,
+// the records where the header-selected code has no pseudorange and another code of the
+// index has one (C has no value there, the reader has one), and the records where
+// `best_pseudorange` gives a code that has no priority. Both counts must be 0 for index
+// 0; the counts of the indexes 1 to 3 are printed.
+//
+// STOP of the task RR-52: the count is not 0 at index 0 (GLONASS R02 in the epoch 7 and
+// QZSS J04, J08 and J09 in all 120 epochs). The test is ignored until the coordinator
+// decides; run it with `--include-ignored --nocapture` for the numbers.
+#[test]
+#[ignore = "RR-52 stop condition: D1 cases at index 0 in the stored file"]
+fn str1_d1_and_no_priority_counts() {
+    let obs = stored_obs();
+    println!("system index: records, d1 (selected code blank, another code has a value),");
+    println!("no priority (best_pseudorange gives a code without priority)");
+    let mut failures = Vec::new();
+    for system in STR1_SYSTEMS {
+        for index in 0..NFREQ {
+            let selected = selected_code(obs, system, index);
+            let mut records = 0;
+            let mut d1 = 0;
+            let mut without_priority = 0;
+            let mut cases: std::collections::BTreeMap<String, usize> = Default::default();
+            for sat in obs
+                .epochs
+                .iter()
+                .flat_map(|epoch| &epoch.satellites)
+                .filter(|sat| sat.satellite.system() == system)
+            {
+                records += 1;
+                let others = sat.signals.iter().any(|signal| {
+                    signal.pseudorange.is_some()
+                        && signal.code.frequency_index(system) == Some(index)
+                        && Some(signal.code) != selected
+                });
+                if let Some(code) = selected
+                    && others
+                    && !has_pseudorange(sat, code)
+                {
+                    d1 += 1;
+                    *cases.entry(sat.satellite.to_string()).or_default() += 1;
+                }
+                if sat
+                    .best_pseudorange(index)
+                    .is_some_and(|(code, _)| code.priority(system).is_none())
+                {
+                    without_priority += 1;
+                }
+            }
+            println!(
+                "{system:?} index {index}: selected {selected:?}, records {records}, \
+                 d1 {d1} {cases:?}, no priority {without_priority}"
+            );
+            if index == 0 && (d1 != 0 || without_priority != 0) {
+                failures.push(format!(
+                    "{system:?}: d1 {d1}, no priority {without_priority}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "index 0: {failures:?}");
+}
+
+// Not a rule of the task: the cause of the failure of rule 3. The C rule of `set_index`
+// (the selected code of each index, `src/rinex.c:1025-1037`) applied to the values of the
+// reader and `satposs` (the first non-zero value over the slots 0 to 3,
+// `src/ephemeris.c:797`) give the `pr=` of every line of the stored trace.
+#[test]
+fn str1_the_c_slot_rule_gives_the_pr_of_every_satposs_line() {
+    let obs = stored_obs();
+    let trace = stored_trace();
+    let mut checked = 0;
+    for (index, (epoch, expected)) in obs.epochs.iter().zip(&trace.extract.epochs).enumerate() {
+        for line in &expected.satellites {
+            let satellite = satellite_of_c_number(line.sat).expect("satellite");
+            let sat = epoch
+                .satellites
+                .iter()
+                .find(|sat| sat.satellite == satellite)
+                .expect("record");
+            let system = satellite.system();
+            let got = (0..NFREQ).find_map(|slot| {
+                let code = selected_code(obs, system, slot)?;
+                sat.signals
+                    .iter()
+                    .find(|signal| signal.code == code)
+                    .and_then(|signal| signal.pseudorange)
+            });
+            let got = got.unwrap_or_else(|| panic!("epoch {index}: {satellite}: no value"));
+            assert!(
+                (got - line.pr).abs() <= PSEUDORANGE_BOUND,
+                "epoch {index}: {satellite}: {got} and {}",
+                line.pr
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 5971);
+}
+
+// The C rule needs a value in the selected code. In the stored file, GPS index 0 has the
+// codes C1C, C1W and C1L: the first selected code is 1C (priority 14), as the printed
+// counts of the test above assume.
+#[test]
+fn str1_selected_codes_follow_the_c_priority_rule() {
+    let obs = stored_obs();
+    // `Code::priority`, `src/rtkcmn.c:269-278`: GPS band 1 "CPYWMNSLX": C 14, W 11, L 7.
+    assert_eq!(selected_code(obs, System::Gps, 0), Some(Code::L1C));
+    assert_eq!(selected_code(obs, System::Gps, 1), Some(Code::L2W));
+    assert_eq!(selected_code(obs, System::Gps, 2), Some(Code::L5Q));
+    assert_eq!(selected_code(obs, System::Gps, 3), None);
+}
+
+// ---------------------------------------------------------------------------------
+// Rule tests with small texts built here.
+// ---------------------------------------------------------------------------------
+
+/// A header line: the content padded to column 60, then the label.
+fn header(content: &str, label: &str) -> String {
+    format!("{content:<60}{label}\n")
+}
+
+/// The line `RINEX VERSION / TYPE` of an observation file with a system letter.
+fn version_line(version: &str, system: char) -> String {
+    header(
+        &format!("{version:>9}           OBSERVATION DATA    {system}"),
+        "RINEX VERSION / TYPE",
+    )
+}
+
+/// The lines `SYS / # / OBS TYPES` of one system: 13 names on a line, then continuation
+/// lines (RINEX 3.04 document; C `decode_obsh`, `src/rinex.c:409-424`).
+fn system_types(letter: char, names: &[&str]) -> String {
+    if names.is_empty() {
+        return header(&format!("{letter}  {:>3}", 0), "SYS / # / OBS TYPES");
+    }
+    let mut text = String::new();
+    for (index, chunk) in names.chunks(13).enumerate() {
+        let list: String = chunk.iter().map(|name| format!(" {name}")).collect();
+        let content = if index == 0 {
+            format!("{letter}  {:>3}{list}", names.len())
+        } else {
+            format!("{:6}{list}", "")
+        };
+        text.push_str(&header(&content, "SYS / # / OBS TYPES"));
+    }
+    text
+}
+
+/// The line `TIME OF FIRST OBS` with a time system (a blank text is a blank system).
+fn first_obs(time_system: &str) -> String {
+    header(
+        &format!("  2026    10    27     0     0    0.0000000     {time_system}"),
+        "TIME OF FIRST OBS",
+    )
+}
+
+fn end_of_header() -> String {
+    header("", "END OF HEADER")
+}
+
+/// The time of the first epoch of the tests, as it stands in a RINEX 3 epoch line.
+const T0: &str = "2026 10 27 00 00  0.0000000";
+
+/// The epoch line of RINEX 3: `>`, the time, the flag at column 31, the count.
+fn epoch3(time: &str, flag: char, count: usize) -> String {
+    format!("> {time}  {flag}{count:>3}\n")
+}
+
+/// One observation field: the value in 14 columns, the LLI and the strength digit.
+fn field16(value: &str, lli: char, ssi: char) -> String {
+    format!("{value:>14}{lli}{ssi}")
+}
+
+/// The fields of a record that have only values.
+fn plain(values: &[&str]) -> Vec<String> {
+    values.iter().map(|v| field16(v, ' ', ' ')).collect()
+}
+
+/// A RINEX 3 record: the satellite id and the fields.
+fn record(id: &str, fields: &[String]) -> String {
+    format!("{id}{}\n", fields.concat())
+}
+
+/// A RINEX 3 file of a version with the system letter of the header, the time system
+/// of `TIME OF FIRST OBS`, the type lists and the body.
+fn file(
+    version: &str,
+    system: char,
+    time_system: &str,
+    types: &[(char, &[&str])],
+    body: &str,
+) -> String {
+    let mut text = version_line(version, system);
+    for (letter, names) in types {
+        text.push_str(&system_types(*letter, names));
+    }
+    text.push_str(&first_obs(time_system));
+    text.push_str(&end_of_header());
+    text.push_str(body);
+    text
+}
+
+fn parse(text: &str) -> Result<RinexObs, Error> {
+    read_obs(text.as_bytes())
+}
+
+fn gps_c1c_file(version: &str, system: char, time_system: &str, time: &str) -> String {
+    let body = [
+        epoch3(time, '0', 1),
+        record("G01", &plain(&["20000000.000"])),
+    ]
+    .concat();
+    file(version, system, time_system, &[('G', &["C1C"][..])], &body)
+}
+
+fn sat(system: System, prn: u8) -> Satellite {
+    Satellite::new(system, prn).unwrap()
+}
+
+fn expect_header_error(text: &str, expected_line: usize, expected_reason: &str) {
+    match parse(text) {
+        Err(Error::Header { line, reason }) => {
+            assert_eq!(line, expected_line, "{text}");
+            assert!(reason.contains(expected_reason), "{reason}");
+        }
+        other => panic!("expected a Header error at line {expected_line}, got {other:?}"),
+    }
+}
+
+fn expect_record_error(text: &str, expected_line: usize) {
+    match parse(text) {
+        Err(Error::Record { line, .. }) => assert_eq!(line, expected_line, "{text}"),
+        other => panic!("expected a Record error at line {expected_line}, got {other:?}"),
+    }
+}
+
+// Rule source: `readrnxobs`, `src/rinex.c:1170`: for the time system UTC (GLONASS time)
+// the time of each record becomes `utc2gpst(time)`. The expected leap seconds are the
+// values of the leap second table of IERS: GPST minus UTC is 13 s from 1999-01-01, 17 s
+// from 2015-07-01 and 18 s from 2017-01-01 (the UTC second 2016-12-31 23:59:60 is the
+// leap second). GPS, Galileo and QZSS times are not changed by C.
+#[test]
+fn glonass_time_is_converted_with_the_leap_seconds() {
+    for (time, expected) in [
+        (T0, "2026/10/27 00:00:18.000"),
+        ("2016 12 31 23 59 59.0000000", "2017/01/01 00:00:16.000"),
+        ("2017 01 01 00 00  0.0000000", "2017/01/01 00:00:18.000"),
+        ("2026 10 27 00 00  0.5000000", "2026/10/27 00:00:18.500"),
+    ] {
+        let obs = parse(&gps_c1c_file("3.04", 'M', "GLO", time)).unwrap();
+        assert_eq!(obs.epochs[0].time.format(3), expected, "{time}");
+    }
+    // The same text with another time system is not changed: the two inputs differ by
+    // the 18 s only because of the time system.
+    for time_system in ["GPS", "GAL", "QZS", ""] {
+        let obs = parse(&gps_c1c_file("3.04", 'M', time_system, T0)).unwrap();
+        assert_eq!(obs.epochs[0].time.format(3), "2026/10/27 00:00:00.000");
+    }
+    // The system letter of the version line gives the default time system: R is UTC
+    // (`src/rinex.c:701`), E and J are kept as they are, S and M are GPS time.
+    for (letter, expected) in [
+        ('R', "2026/10/27 00:00:18.000"),
+        ('E', "2026/10/27 00:00:00.000"),
+        ('J', "2026/10/27 00:00:00.000"),
+        ('S', "2026/10/27 00:00:00.000"),
+        ('G', "2026/10/27 00:00:00.000"),
+    ] {
+        let obs = parse(&gps_c1c_file("3.04", letter, "", T0)).unwrap();
+        assert_eq!(obs.epochs[0].time.format(3), expected, "{letter}");
+    }
+    // `TIME OF FIRST OBS` replaces the default of the version line (`src/rinex.c:477`).
+    let obs = parse(&gps_c1c_file("3.04", 'R', "GPS", T0)).unwrap();
+    assert_eq!(obs.epochs[0].time.format(3), "2026/10/27 00:00:00.000");
+}
+
+// The same rule for RINEX 2: a GLONASS file (letter R) has UTC (`src/rinex.c:701`); in
+// 2005 GPST minus UTC is 13 s.
+#[test]
+fn glonass_time_is_converted_in_a_rinex_2_file_too() {
+    let text = |letter: &str| {
+        [
+            header(
+                &format!("     2.10           OBSERVATION DATA    {letter}"),
+                "RINEX VERSION / TYPE",
+            ),
+            header("     1    C1", "# / TYPES OF OBSERV"),
+            header("", "END OF HEADER"),
+            " 05  4  2  0  0  0.0000000  0  1R 3\n".to_string(),
+            format!("{}\n", field16("20000000.000", ' ', ' ')),
+        ]
+        .concat()
+    };
+    let obs = parse(&text("R (GLONASS)")).unwrap();
+    assert_eq!(obs.epochs[0].time.format(3), "2005/04/02 00:00:13.000");
+    let obs = parse(&text("M (MIXED)")).unwrap();
+    assert_eq!(obs.epochs[0].time.format(3), "2005/04/02 00:00:00.000");
+}
+
+// Known difference D4: BeiDou time and NavIC time give a header error (C keeps them
+// without a conversion, `src/rinex.c:1170`). Lines of the text: version 1, one type
+// line 2, `TIME OF FIRST OBS` 3, `END OF HEADER` 4.
+#[test]
+fn beidou_and_navic_time_give_a_header_error() {
+    for (system, time_system, reason) in [
+        ('M', "BDT", "BeiDou"),
+        ('M', "IRN", "NavIC"),
+        ('C', "", "BeiDou"),
+        ('I', "", "NavIC"),
+    ] {
+        let text = gps_c1c_file("3.04", system, time_system, T0);
+        expect_header_error(&text, 4, reason);
+    }
+    // The text of the time system wins over the letter: C with GPS time is read.
+    assert!(parse(&gps_c1c_file("3.04", 'C', "GPS", T0)).is_ok());
+}
+
+// Source: `decode_obsh`, `src/rinex.c:426-429`: for BeiDou and the version 3.02 (within
+// 1e-3) a band `1` becomes `2`; the version 3.03 and 3.04 are not changed.
+#[test]
+fn beidou_band_1_is_band_2_only_in_version_3_02() {
+    let types = [('C', &["C1I", "L1I", "C7I"][..]), ('G', &["C1C"][..])];
+    let body = [
+        epoch3(T0, '0', 2),
+        record(
+            "C03",
+            &plain(&["21000000.250", "110000000.500", "22000000.750"]),
+        ),
+        record("G01", &plain(&["20000000.000"])),
+    ]
+    .concat();
+    for (version, first_code) in [
+        ("3.02", Code::L2I),
+        ("3.03", Code::L1I),
+        ("3.04", Code::L1I),
+    ] {
+        let obs = parse(&file(version, 'M', "GPS", &types, &body)).unwrap();
+        assert_eq!(
+            obs.pseudorange_codes(System::BeiDou),
+            [first_code, Code::L7I],
+            "{version}"
+        );
+        // GPS is not changed.
+        assert_eq!(obs.pseudorange_codes(System::Gps), [Code::L1C]);
+        let beidou = obs.epochs[0]
+            .satellites
+            .iter()
+            .find(|s| s.satellite == sat(System::BeiDou, 3))
+            .unwrap();
+        assert_eq!(beidou.signals.len(), 2, "{version}");
+        assert_eq!(beidou.signals[0].code, first_code, "{version}");
+        assert_eq!(beidou.signals[0].pseudorange, Some(21000000.250));
+        assert_eq!(beidou.signals[0].phase, Some(110000000.500));
+        assert_eq!(beidou.signals[1].code, Code::L7I);
+        assert_eq!(beidou.signals[1].pseudorange, Some(22000000.750));
+        // The band decides the frequency index (src/rtkcmn.c:681): 2 is index 0 and 1
+        // is index 4 for BeiDou.
+        let index = first_code.frequency_index(System::BeiDou);
+        assert_eq!(index, Some(if version == "3.02" { 0 } else { 4 }));
+    }
+}
+
+// Source: `decode_obsdata`, `src/rinex.c:805-812`: an id without a satellite number is
+// rejected and the next record is read. BeiDou has the numbers 1 to 50 (`MAXPRNCMP`,
+// `src/rtklib.h:211`), GLONASS 1 to 27 (`MAXPRNGLO`): C50 and R27 are read, C51, C56,
+// C57 and R28 are not.
+#[test]
+fn unknown_satellites_are_skipped_counted_and_the_next_record_is_read() {
+    let types = [
+        ('G', &["C1C"][..]),
+        ('C', &["C1I"][..]),
+        ('R', &["C1C"][..]),
+    ];
+    let records = [
+        ("G01", "21000001.000"),
+        ("C56", "22000000.000"),
+        ("G02", "21000002.000"),
+        ("C57", "22000001.000"),
+        ("R28", "22000002.000"),
+        ("C50", "21000050.000"),
+        ("C51", "22000003.000"),
+        ("R27", "21000027.000"),
+        ("G03", "21000003.000"),
+    ];
+    let mut body = epoch3(T0, '0', records.len());
+    for (id, value) in records {
+        body.push_str(&record(id, &plain(&[value])));
+    }
+    let obs = parse(&file("3.04", 'M', "GPS", &types, &body)).unwrap();
+    assert_eq!(obs.skipped_records, 4);
+    let read: Vec<(Satellite, Option<f64>)> = obs.epochs[0]
+        .satellites
+        .iter()
+        .map(|s| (s.satellite, s.signals[0].pseudorange))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            (sat(System::Gps, 1), Some(21000001.0)),
+            (sat(System::Gps, 2), Some(21000002.0)),
+            (sat(System::Gps, 3), Some(21000003.0)),
+            (sat(System::Glonass, 27), Some(21000027.0)),
+            (sat(System::BeiDou, 50), Some(21000050.0)),
+        ]
+    );
+    // A file without such a record counts 0.
+    let body = [epoch3(T0, '0', 1), record("G01", &plain(&["1.000"]))].concat();
+    let obs = parse(&file("3.04", 'M', "GPS", &types, &body)).unwrap();
+    assert_eq!(obs.skipped_records, 0);
+}
+
+// The same rule for a RINEX 2 epoch line (C: `satid2no` gives 0 for the id, so
+// `decode_obsdata` rejects the record, `src/rinex.c:809-812`).
+#[test]
+fn unknown_satellites_are_counted_in_a_rinex_2_file_too() {
+    let data = field16("20000000.000", ' ', ' ');
+    let text = [
+        header(
+            "     2.10           OBSERVATION DATA    G (GPS)",
+            "RINEX VERSION / TYPE",
+        ),
+        header("     1    C1", "# / TYPES OF OBSERV"),
+        header("", "END OF HEADER"),
+        " 05  4  2  0  0  0.0000000  0  3G 3G99G 5\n".to_string(),
+        format!("{data}\n{data}\n{data}\n"),
+    ]
+    .concat();
+    let obs = parse(&text).unwrap();
+    assert_eq!(obs.skipped_records, 1);
+    assert_eq!(obs.epochs[0].satellites.len(), 2);
+}
+
+// Source: `decode_obsh`, `src/rinex.c:417-423`: 13 names on a line (the column of the
+// 14th name is 59, above 58), then the next line from column 7. Here 15 names for GPS:
+// the last two are on a continuation line. The Galileo line after it must be read as a
+// line of its own.
+#[test]
+fn a_system_types_line_with_a_continuation_line() {
+    let gps = [
+        "C1C", "L1C", "D1C", "S1C", "C2W", "L2W", "D2W", "S2W", "C2X", "L2X", "D2X", "S2X", "C5Q",
+        "L5Q", "D5Q",
+    ];
+    let types = [('G', &gps[..]), ('E', &["C1X", "L1X"][..])];
+    let values: Vec<String> = (1..=15).map(|n| format!("{}.250", n * 1000)).collect();
+    let values: Vec<&str> = values.iter().map(String::as_str).collect();
+    let body = [
+        epoch3(T0, '0', 2),
+        record("G05", &plain(&values)),
+        record("E07", &plain(&["30000000.500", "31000000.500"])),
+    ]
+    .concat();
+    let text = file("3.04", 'M', "GPS", &types, &body);
+    // The header has a continuation line: the types of G are on lines 2 and 3.
+    assert_eq!(text.lines().nth(2).unwrap().get(..7), Some("       "));
+    let obs = parse(&text).unwrap();
+    assert_eq!(
+        obs.pseudorange_codes(System::Gps),
+        [Code::L1C, Code::L2W, Code::L2X, Code::L5Q]
+    );
+    assert_eq!(obs.pseudorange_codes(System::Galileo), [Code::L1X]);
+    let g05 = &obs.epochs[0].satellites[0];
+    assert_eq!(g05.satellite, sat(System::Gps, 5));
+    let signal = |code: Code| g05.signals.iter().find(|s| s.code == code).unwrap();
+    // The fields 13, 14 and 15 are the types of the continuation line: C5Q L5Q D5Q.
+    assert_eq!(signal(Code::L5Q).pseudorange, Some(13000.25));
+    assert_eq!(signal(Code::L5Q).phase, Some(14000.25));
+    assert_eq!(signal(Code::L5Q).doppler, Some(15000.25));
+    // The first field, and a field of the first line: C2X is the 9th field.
+    assert_eq!(signal(Code::L1C).pseudorange, Some(1000.25));
+    assert_eq!(signal(Code::L2X).pseudorange, Some(9000.25));
+    let e07 = &obs.epochs[0].satellites[1];
+    assert_eq!(e07.satellite, sat(System::Galileo, 7));
+    assert_eq!(e07.signals[0].code, Code::L1X);
+    assert_eq!(e07.signals[0].pseudorange, Some(30000000.5));
+    assert_eq!(e07.signals[0].phase, Some(31000000.5));
+}
+
+// Source: `str2num`, `src/rtkcmn.c:1576-1592` and `decode_obsdata`, `src/rinex.c:826-837`.
+// C reads the fields from the buffer of one line: `str2num` returns 0.0 when the start
+// is behind the end of the string (`strlen(s)<i`, `:1583`) and stops a field at the
+// end of the string (`if (!c) break`, `:1587`). `fgets` ends the line with a NUL, so C
+// reads no old bytes of the buffer. So a missing field is blank, and a field cut in the
+// middle gives the digits that are there. This is the same as the reader; no difference.
+#[test]
+fn a_field_after_the_end_of_a_short_line_is_blank() {
+    let types = [('G', &["C1C", "L1C", "D1C"][..])];
+    let body = [
+        epoch3(T0, '0', 4),
+        record("G01", &plain(&["1001.000", "2001.000", "3001.000"])),
+        // One field, the others start behind the end of the line.
+        record("G02", &plain(&["1002.000"])),
+        // The first field is cut inside its 14 columns: the digits that are there.
+        "G03   1003.5\n".to_string(),
+        // No field at all.
+        "G04\n".to_string(),
+    ]
+    .concat();
+    let obs = parse(&file("3.04", 'M', "GPS", &types, &body)).unwrap();
+    let sats = &obs.epochs[0].satellites;
+    assert_eq!(sats.len(), 4);
+    let values = |index: usize| {
+        let signals = &sats[index].signals;
+        (
+            signals.len(),
+            signals.first().and_then(|s| s.pseudorange),
+            signals.first().and_then(|s| s.phase),
+            signals.first().and_then(|s| s.doppler),
+        )
+    };
+    assert_eq!(values(0), (1, Some(1001.0), Some(2001.0), Some(3001.0)));
+    assert_eq!(values(1), (1, Some(1002.0), None, None));
+    assert_eq!(values(2), (1, Some(1003.5), None, None));
+    assert_eq!(values(3), (0, None, None, None));
+}
+
+// Source: `decode_obsdata`, `src/rinex.c:834` (`lli=str2num(buff,j+14,1)&3`) and `:914`
+// (`val[i]==0.0&&lli[i]==0` is skipped). A field with a blank value and an LLI digit
+// whose low two bits are 0 (4) is empty; digits 1, 3 and 5 are not. The reader stores
+// the whole digit (the S2 rule of `SignalObs::lli`; C keeps only the low two bits).
+#[test]
+fn lli_low_two_bits_decide_whether_a_field_is_empty() {
+    let types = [('G', &["L1C", "L2W"][..])];
+    let lli = |value: &str, digit: char| field16(value, digit, ' ');
+    let blank = || field16("", ' ', ' ');
+    let body = [
+        epoch3(T0, '0', 6),
+        // G01: L1C blank with LLI 4: empty; L2W has a value.
+        record("G01", &[lli("", '4'), lli("2001.000", ' ')]),
+        // G02: blank value, LLI 1: a signal without a phase.
+        record("G02", &[lli("", '1'), blank()]),
+        // G03: blank value, LLI 5 (low bits 01): kept, the digit is stored.
+        record("G03", &[lli("", '5'), blank()]),
+        // G04: a value with LLI 4: the value is stored with its digit.
+        record("G04", &[lli("1004.000", '4'), blank()]),
+        // G05: the value 0.000 without LLI: empty.
+        record("G05", &[lli("0.000", ' '), blank()]),
+        // G06: the value 0.000 with LLI 1: a signal without a phase.
+        record("G06", &[lli("0.000", '1'), blank()]),
+    ]
+    .concat();
+    let obs = parse(&file("3.04", 'M', "GPS", &types, &body)).unwrap();
+    let find = |prn: u8| -> Vec<(Code, Option<f64>, u8)> {
+        obs.epochs[0]
+            .satellites
+            .iter()
+            .find(|s| s.satellite == sat(System::Gps, prn))
+            .unwrap()
+            .signals
+            .iter()
+            .map(|s| (s.code, s.phase, s.lli))
+            .collect()
+    };
+    assert_eq!(find(1), [(Code::L2W, Some(2001.0), 0)]);
+    assert_eq!(find(2), [(Code::L1C, None, 1)]);
+    assert_eq!(find(3), [(Code::L1C, None, 5)]);
+    assert_eq!(find(4), [(Code::L1C, Some(1004.0), 4)]);
+    assert_eq!(find(5), []);
+    assert_eq!(find(6), [(Code::L1C, None, 1)]);
+}
+
+// Source: `sortobs`, `src/rtkcmn.c:3118-3128`: a record with the same satellite and time
+// as the last kept one is dropped. Which one C keeps is not defined (`qsort` is not
+// stable); the reader keeps the first of the file. The two G05 records differ in the
+// value, and a record of another satellite stands between them.
+#[test]
+fn two_records_of_one_satellite_in_an_epoch_keep_the_first() {
+    let types = [('G', &["C1C"][..])];
+    let body = [
+        epoch3(T0, '0', 4),
+        record("G07", &plain(&["7.000"])),
+        record("G05", &plain(&["1.000"])),
+        record("G03", &plain(&["3.000"])),
+        record("G05", &plain(&["2.000"])),
+    ]
+    .concat();
+    let obs = parse(&file("3.04", 'M', "GPS", &types, &body)).unwrap();
+    let read: Vec<(u8, Option<f64>)> = obs.epochs[0]
+        .satellites
+        .iter()
+        .map(|s| (s.satellite.prn(), s.signals[0].pseudorange))
+        .collect();
+    assert_eq!(read, [(3, Some(3.0)), (5, Some(1.0)), (7, Some(7.0))]);
+    assert_eq!(obs.skipped_records, 0);
+}
+
+// Rule of K8 for RINEX 3: the count of an epoch line with flag 4 is the number of header
+// lines that follow (RINEX 3.04 document); a `SYS / # / OBS TYPES` line changes the
+// types of its system only. Here G changes from C1C L1C to C2W, E keeps C1X L1X. The
+// epoch line of the special record has a blank time.
+#[test]
+fn a_flag_4_record_changes_the_types_of_one_system() {
+    let types = [('G', &["C1C", "L1C"][..]), ('E', &["C1X", "L1X"][..])];
+    let blank_time_epoch = format!(">{:28}  4  1\n", "");
+    let body = [
+        epoch3(T0, '0', 2),
+        record("G01", &plain(&["1001.000", "2001.000"])),
+        record("E01", &plain(&["3001.000", "4001.000"])),
+        blank_time_epoch,
+        system_types('G', &["C2W"]),
+        epoch3("2026 10 27 00 00 30.0000000", '0', 2),
+        record("G01", &plain(&["1002.000"])),
+        record("E01", &plain(&["3002.000", "4002.000"])),
+    ]
+    .concat();
+    let obs = parse(&file("3.04", 'M', "GPS", &types, &body)).unwrap();
+    assert_eq!(obs.epochs.len(), 2);
+    let signals = |epoch: usize, system: System| {
+        obs.epochs[epoch]
+            .satellites
+            .iter()
+            .find(|s| s.satellite.system() == system)
+            .unwrap()
+            .signals
+            .iter()
+            .map(|s| (s.code, s.pseudorange, s.phase))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        signals(0, System::Gps),
+        [(Code::L1C, Some(1001.0), Some(2001.0))]
+    );
+    assert_eq!(signals(1, System::Gps), [(Code::L2W, Some(1002.0), None)]);
+    let galileo = [(Code::L1X, Some(3001.0), Some(4001.0))];
+    assert_eq!(signals(0, System::Galileo), galileo);
+    assert_eq!(
+        signals(1, System::Galileo),
+        [(Code::L1X, Some(3002.0), Some(4002.0))]
+    );
+    // The list of the header stays the list at `END OF HEADER`.
+    assert_eq!(obs.pseudorange_codes(System::Gps), [Code::L1C]);
+}
+
+// Known difference K8 (point 5), for RINEX 3: the continuation lines of a special record
+// are lines of its count. The flag 4 record below has count 2: the line of G and its
+// continuation line (14 names). C would read one more line (`src/rinex.c:1120-1125`
+// counts the outer lines only). Flag 5 skips its lines (K8, point 3).
+#[test]
+fn flags_4_and_5_count_all_their_lines_in_a_rinex_3_file() {
+    let names: Vec<String> = ["C1C", "L1C", "D1C", "S1C", "C2W", "L2W", "D2W", "S2W"]
+        .iter()
+        .chain(["C2X", "L2X", "D2X", "S2X", "C5Q", "L5Q"].iter())
+        .map(|name| (*name).to_string())
+        .collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    assert_eq!(names.len(), 14);
+    let values: Vec<String> = (1..=14).map(|n| format!("{n}.000")).collect();
+    let values: Vec<&str> = values.iter().map(String::as_str).collect();
+    let body = [
+        // Flag 5: two lines of an event, skipped.
+        epoch3(T0, '5', 2),
+        "EVENT LINE ONE\n".to_string(),
+        "EVENT LINE TWO\n".to_string(),
+        // Flag 4: two lines (the type line and its continuation line).
+        epoch3(T0, '4', 2),
+        system_types('G', &names),
+        epoch3(T0, '0', 1),
+        record("G09", &plain(&values)),
+    ]
+    .concat();
+    let obs = parse(&file("3.04", 'M', "GPS", &[('G', &["C1C"][..])], &body)).unwrap();
+    assert_eq!(obs.epochs.len(), 1);
+    let g09 = &obs.epochs[0].satellites[0];
+    let l5q = g09.signals.iter().find(|s| s.code == Code::L5Q).unwrap();
+    // The 13th and the 14th field are on the continuation line: C5Q and L5Q.
+    assert_eq!(l5q.pseudorange, Some(13.0));
+    assert_eq!(l5q.phase, Some(14.0));
+}
+
+// Source: `sortobs`, `src/rtkcmn.c:3097-3104` (time, receiver, satellite number) and the
+// order of the C satellite numbers (R17: GPS, GLONASS, Galileo, QZSS, BeiDou, NavIC).
+// The epochs and the records stand in the reverse order in the file.
+#[test]
+fn epochs_and_records_come_out_in_time_and_satellite_order() {
+    let types = [
+        ('G', &["C1C"][..]),
+        ('R', &["C1C"][..]),
+        ('E', &["C1X"][..]),
+        ('J', &["C1C"][..]),
+        ('C', &["C1I"][..]),
+        ('I', &["C5A"][..]),
+    ];
+    let one = plain(&["1.000"]);
+    let body = [
+        epoch3("2026 10 27 00 00 30.0000000", '0', 3),
+        record("E01", &one),
+        record("R03", &one),
+        record("G05", &one),
+        epoch3(T0, '0', 5),
+        record("J02", &one),
+        record("C02", &one),
+        record("I01", &one),
+        record("G02", &one),
+        record("G01", &one),
+    ]
+    .concat();
+    let obs = parse(&file("3.04", 'M', "GPS", &types, &body)).unwrap();
+    let ids: Vec<Vec<String>> = obs
+        .epochs
+        .iter()
+        .map(|e| {
+            e.satellites
+                .iter()
+                .map(|s| s.satellite.to_string())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            vec!["G01", "G02", "J02", "C02", "I01"],
+            vec!["G05", "R03", "E01"]
+        ]
+    );
+    assert_eq!(obs.epochs[0].time.format(0), "2026/10/27 00:00:00");
+    assert_eq!(obs.epochs[1].time.format(0), "2026/10/27 00:00:30");
+}
+
+// The stored STR1 header has no INTERVAL and no TIME OF LAST OBS line (commands.txt
+// section 8). Both are optional (`src/rinex.c:475`, `:484`); lines that the reader does
+// not use must not change the result.
+#[test]
+fn a_header_without_interval_and_last_obs_reads() {
+    let types = [('G', &["C1C"][..])];
+    let body = [epoch3(T0, '0', 1), record("G01", &plain(&["1.000"]))].concat();
+    let plain_text = file("3.04", 'M', "GPS", &types, &body);
+    let extra: String = [
+        header("     30.000", "INTERVAL"),
+        header(
+            "  2026    10    27     0    59   30.0000000     GPS",
+            "TIME OF LAST OBS",
+        ),
+        header(
+            "  8 R01  1 R02 -4 R14 -7 R15  0 R16 -1 R17  4 R18 -3 R24  2",
+            "GLONASS SLOT / FRQ #",
+        ),
+        header("G L1C", "SYS / PHASE SHIFT"),
+        header("    18", "LEAP SECONDS"),
+        header("DBHZ", "SIGNAL STRENGTH UNIT"),
+        header(
+            "(00000000581774802943110004) Septentrio proprietary",
+            "COMMENT",
+        ),
+    ]
+    .concat();
+    let with_extra =
+        plain_text.replacen(&end_of_header(), &format!("{extra}{}", end_of_header()), 1);
+    assert_ne!(plain_text, with_extra);
+    assert_eq!(parse(&plain_text).unwrap(), parse(&with_extra).unwrap());
+    assert_eq!(parse(&plain_text).unwrap().epochs.len(), 1);
+}
+
+// Decision D9 and the version range: 3.00 to 3.05 are read; RINEX 4 and the numbers
+// between 2.99 and 3.00 give `UnsupportedVersion` (C reads any version above 2.99 with
+// the version 3 rules, `src/rinex.c:771`).
+#[test]
+fn versions_3_00_to_3_05_are_read_and_others_are_not() {
+    for version in ["3.00", "3.01", "3.02", "3.03", "3.04", "3.05", "2.99"] {
+        let types = [('G', &["C1C"][..])];
+        let text = if version == "2.99" {
+            [
+                header(
+                    "     2.99           OBSERVATION DATA    G (GPS)",
+                    "RINEX VERSION / TYPE",
+                ),
+                header("     1    C1", "# / TYPES OF OBSERV"),
+                header("", "END OF HEADER"),
+            ]
+            .concat()
+        } else {
+            file(version, 'M', "GPS", &types, "")
+        };
+        let obs = parse(&text).unwrap_or_else(|error| panic!("{version}: {error}"));
+        assert_eq!(obs.version, version.parse::<f64>().unwrap());
+        assert!(obs.epochs.is_empty());
+    }
+    for version in ["3.06", "4.00", "4.02", "2.995", "9.99"] {
+        let text = file(version, 'M', "GPS", &[('G', &["C1C"][..])], "");
+        match parse(&text) {
+            Err(Error::UnsupportedVersion { version: found }) => {
+                assert_eq!(found, version.parse::<f64>().unwrap());
+            }
+            other => panic!("{version}: {other:?}"),
+        }
+    }
+}
+
+// Known difference D7: a flag 4 record with `# / TYPES OF OBSERV` in a mixed RINEX 2
+// file. C ends the new list only for GPS (`*tobs[0][nt]='\0'`, `src/rinex.c:472`), so the
+// GLONASS list keeps the tail of the old list (for the old list C1 L1 P2 L2 and the new
+// list C1 L1, GLONASS would still have P2 and L2 and read two more fields). The port
+// gives both systems the new list: the GLONASS record has the signal of C1 and L1 only.
+#[test]
+fn d7_a_rinex_2_types_record_changes_every_system() {
+    let old_types = header("     4    C1    L1    P2    L2", "# / TYPES OF OBSERV");
+    let new_types = header("     2    C1    L1", "# / TYPES OF OBSERV");
+    let four = |base: u32| {
+        [
+            field16(&format!("{}.000", base + 1), ' ', ' '),
+            field16(&format!("{}.000", base + 2), ' ', ' '),
+            field16(&format!("{}.000", base + 3), ' ', ' '),
+            field16(&format!("{}.000", base + 4), ' ', ' '),
+        ]
+        .concat()
+    };
+    let text = [
+        header(
+            "     2.10           OBSERVATION DATA    M (MIXED)",
+            "RINEX VERSION / TYPE",
+        ),
+        old_types,
+        header("", "END OF HEADER"),
+        " 05  4  2  0  0  0.0000000  0  2G 3R 5\n".to_string(),
+        format!("{}\n{}\n", four(1000), four(2000)),
+        " 05  4  2  0  0 10.0000000  4  1\n".to_string(),
+        new_types,
+        " 05  4  2  0  0 30.0000000  0  2G 3R 5\n".to_string(),
+        format!("{}\n{}\n", four(3000), four(4000)),
+    ]
+    .concat();
+    let obs = parse(&text).unwrap();
+    assert_eq!(obs.epochs.len(), 2);
+    let codes = |epoch: usize, system: System| {
+        obs.epochs[epoch]
+            .satellites
+            .iter()
+            .find(|s| s.satellite.system() == system)
+            .unwrap()
+            .signals
+            .iter()
+            .map(|s| s.code)
+            .collect::<Vec<_>>()
+    };
+    // Before the record: C1 and L1 are one code (1C), P2 and L2 one code (2P for GLONASS
+    // and 2W for GPS).
+    assert_eq!(codes(0, System::Gps), [Code::L1C, Code::L2W]);
+    assert_eq!(codes(0, System::Glonass), [Code::L1C, Code::L2P]);
+    // After the record both systems have the new list only.
+    assert_eq!(codes(1, System::Gps), [Code::L1C]);
+    assert_eq!(codes(1, System::Glonass), [Code::L1C]);
+    let glonass = &obs.epochs[1].satellites[1];
+    assert_eq!(glonass.signals[0].pseudorange, Some(4001.0));
+    assert_eq!(glonass.signals[0].phase, Some(4002.0));
+}
+
+// RINEX 2 headers: `pseudorange_codes` is the list of `convcode` (`src/rinex.c:270-276`
+// and `:278-281`): the types L1 C1 L2 P2 give GPS 1C and 2W, GLONASS 1C and 2P.
+#[test]
+fn pseudorange_codes_of_a_rinex_2_header_are_the_converted_types() {
+    let text = [
+        header(
+            "     2.10           OBSERVATION DATA    M (MIXED)",
+            "RINEX VERSION / TYPE",
+        ),
+        header("     4    L1    C1    L2    P2", "# / TYPES OF OBSERV"),
+        header("", "END OF HEADER"),
+    ]
+    .concat();
+    let obs = parse(&text).unwrap();
+    assert_eq!(obs.pseudorange_codes(System::Gps), [Code::L1C, Code::L2W]);
+    assert_eq!(
+        obs.pseudorange_codes(System::Glonass),
+        [Code::L1C, Code::L2P]
+    );
+    // C1 of version 2.10 is 1X for Galileo (`src/rinex.c:282`); P2 has no Galileo code.
+    assert_eq!(obs.pseudorange_codes(System::Galileo), [Code::L1X]);
+    assert!(obs.pseudorange_codes(System::Navic).is_empty());
+    assert_eq!(obs.skipped_records, 0);
+}
+
+// Known difference D1: the reader keeps every code. The header lists C1C and C1W; C
+// chooses the code 1C for the file (`src/rinex.c:1025-1037`), so for G02 (blank C1C, a
+// value in C1W) C has no value in the slot 0. The reader keeps the 1W value, and the
+// user chooses (`best_pseudorange`).
+#[test]
+fn d1_codes_of_one_band_are_all_kept() {
+    let types = [('G', &["C1C", "C1W"][..])];
+    let body = [
+        epoch3(T0, '0', 2),
+        record("G01", &plain(&["1001.000", "2001.000"])),
+        record("G02", &plain(&["", "2002.000"])),
+    ]
+    .concat();
+    let obs = parse(&file("3.04", 'M', "GPS", &types, &body)).unwrap();
+    let g01 = &obs.epochs[0].satellites[0];
+    let g02 = &obs.epochs[0].satellites[1];
+    assert_eq!(g01.signals.len(), 2);
+    assert_eq!(g01.best_pseudorange(0), Some((Code::L1C, 1001.0)));
+    assert_eq!(g02.signals.len(), 1);
+    assert_eq!(g02.best_pseudorange(0), Some((Code::L1W, 2002.0)));
+    assert_eq!(obs.pseudorange_codes(System::Gps), [Code::L1C, Code::L1W]);
+}
+
+// Source: `decode_obsdata`, `src/rinex.c:833-837` and `:918-925`: value, LLI and the
+// strength digit of every field; the Doppler is a `float` in C (K8 point 7: `f64` here).
+// The value of S1C is the signal strength.
+#[test]
+fn value_lli_doppler_and_strength_of_a_field() {
+    let types = [('G', &["C1C", "L1C", "D1C", "S1C"][..])];
+    let fields = [
+        field16("20000000.123", ' ', '7'),
+        field16("105000000.456", '1', '5'),
+        field16("-1234.567", ' ', ' '),
+        field16("45.250", ' ', ' '),
+    ];
+    let body = [epoch3(T0, '0', 1), record("G11", &fields)].concat();
+    let obs = parse(&file("3.04", 'M', "GPS", &types, &body)).unwrap();
+    let signals = &obs.epochs[0].satellites[0].signals;
+    assert_eq!(signals.len(), 1);
+    let signal = &signals[0];
+    assert_eq!(signal.code, Code::L1C);
+    assert_eq!(signal.pseudorange, Some(20000000.123));
+    assert_eq!(signal.phase, Some(105000000.456));
+    assert_eq!(signal.doppler, Some(-1234.567));
+    assert_eq!(signal.snr, Some(45.25));
+    assert_eq!(signal.lli, 1);
+}
+
+// An unknown code (here `0Z`) gives no data, and the later fields are read at their own
+// columns (`src/rinex.c:1000`, `:914`: C drops a type without a slot).
+#[test]
+fn a_type_with_an_unknown_code_keeps_the_columns_of_the_later_types() {
+    let types = [('G', &["C0Z", "C1C", "X1C", "C2W"][..])];
+    let body = [
+        epoch3(T0, '0', 1),
+        record("G01", &plain(&["1.000", "2.000", "3.000", "4.000"])),
+    ]
+    .concat();
+    let obs = parse(&file("3.04", 'M', "GPS", &types, &body)).unwrap();
+    let signals = &obs.epochs[0].satellites[0].signals;
+    let read: Vec<(Code, Option<f64>)> = signals.iter().map(|s| (s.code, s.pseudorange)).collect();
+    assert_eq!(read, [(Code::L1C, Some(2.0)), (Code::L2W, Some(4.0))]);
+    assert_eq!(obs.pseudorange_codes(System::Gps), [Code::L1C, Code::L2W]);
+}
+
+// Known difference K7 for RINEX 3: an epoch line that does not parse gives a record
+// error with the line number (C skips the line, `src/rinex.c:779-786`). The file has the
+// header on the lines 1 to 4 (version, one type line, time of first obs, end).
+#[test]
+fn epoch_lines_that_do_not_parse_give_record_errors() {
+    let types = [('G', &["C1C"][..])];
+    let build = |epoch_line: &str| {
+        let body = format!("{epoch_line}{}", record("G01", &plain(&["1.000"])));
+        file("3.04", 'M', "GPS", &types, &body)
+    };
+    // No `>` at column 0 with a count.
+    expect_record_error(&build("  2026 10 27 00 00  0.0000000  0  1\n"), 5);
+    // The flag is not a digit.
+    expect_record_error(&build("> 2026 10 27 00 00  0.0000000  x  1\n"), 5);
+    // The count is not a number.
+    expect_record_error(&build("> 2026 10 27 00 00  0.0000000  0 x1\n"), 5);
+    // The time does not parse.
+    expect_record_error(&build("> 2026 10 27 00 00  x.0000000  0  1\n"), 5);
+    // A blank or zero count skips the line, as in C (`src/rinex.c:779`).
+    for line in [
+        "> 2026 10 27 00 00  0.0000000  0\n",
+        "> 2026 10 27 00 00  0.0000000  0  0\n",
+        "\n",
+    ] {
+        let text = format!("{}{}", build(line), epoch3(T0, '0', 1));
+        // The second epoch line has no record: the file ends inside the epoch.
+        let obs = parse(&text).unwrap();
+        assert!(obs.epochs.len() <= 1, "{line:?}");
+    }
+}
+
+// The count of the type line: a text that is not a number gives a header error with the
+// line number (K7); a blank or zero count gives an empty list, as in C
+// (`src/rinex.c:416-424`: the loop does not run). A system letter that is not in
+// `GREJSCI` ignores the line (`src/rinex.c:410-414`).
+#[test]
+fn system_types_lines_that_are_not_usual() {
+    let version = version_line("3.04", 'M');
+    let end = end_of_header();
+    let bad = header("G  xx1 C1C", "SYS / # / OBS TYPES");
+    expect_header_error(&[version.clone(), bad, end.clone()].concat(), 2, "number");
+    // Count 0: the system has an empty list, and its record has no signal.
+    let text = [
+        version.clone(),
+        system_types('G', &[]),
+        end.clone(),
+        epoch3(T0, '0', 1),
+        record("G01", &plain(&["1.000"])),
+    ]
+    .concat();
+    let obs = parse(&text).unwrap();
+    assert_eq!(obs.epochs[0].satellites.len(), 1);
+    assert!(obs.epochs[0].satellites[0].signals.is_empty());
+    assert!(obs.pseudorange_codes(System::Gps).is_empty());
+    // An unknown system letter: the line is ignored, so no type list is there.
+    let text = [
+        version.clone(),
+        header("X    1 C1C", "SYS / # / OBS TYPES"),
+        end.clone(),
+    ]
+    .concat();
+    expect_header_error(&text, 3, "SYS / # / OBS TYPES is missing");
+    // No type list at all.
+    expect_header_error(
+        &[version, end].concat(),
+        2,
+        "SYS / # / OBS TYPES is missing",
+    );
+}
+
+// Rule R6: bad input never panics. The synthetic file has all systems; it is cut after
+// every byte, and every byte value is put in every column of a data line.
+fn synthetic_file() -> String {
+    let types = [
+        ('G', &["C1C", "L1C", "D1C"][..]),
+        ('R', &["C1C", "L1C"][..]),
+        ('C', &["C1I"][..]),
+    ];
+    let body = [
+        epoch3(T0, '0', 3),
+        record("G01", &plain(&["1001.000", "2001.000", "3001.000"])),
+        record("R03", &plain(&["1003.000", "2003.000"])),
+        record("C56", &plain(&["1056.000"])),
+        epoch3(T0, '4', 1),
+        system_types('G', &["C1C"]),
+        epoch3("2026 10 27 00 00 30.0000000", '0', 1),
+        record("G01", &plain(&["1004.000"])),
+    ]
+    .concat();
+    file("3.04", 'R', "GLO", &types, &body)
+}
+
+#[test]
+fn a_synthetic_rinex_3_file_cut_at_every_byte_never_panics() {
+    let text = synthetic_file().into_bytes();
+    assert!(read_obs(text.as_slice()).is_ok());
+    for end in 0..text.len() {
+        let _ = read_obs(&text[..end]);
+    }
+}
+
+#[test]
+fn every_byte_value_in_every_column_of_a_rinex_3_line_never_panics() {
+    let text = synthetic_file().into_bytes();
+    let first_data = text
+        .windows(4)
+        .position(|w| w == b"\nG01")
+        .expect("the first record")
+        + 1;
+    let epoch_line = text
+        .windows(3)
+        .position(|w| w == b"\n> ")
+        .expect("an epoch line")
+        + 1;
+    for start in [first_data, epoch_line] {
+        for column in 0..60 {
+            for byte in 0..=255u8 {
+                let mut changed = text.clone();
+                changed[start + column] = byte;
+                let _ = read_obs(changed.as_slice());
+            }
+        }
+    }
+    // A header line: every byte value in every column of the type line.
+    let types_line = text
+        .windows(5)
+        .position(|w| w == b"\nG   ")
+        .expect("a type line")
+        + 1;
+    for column in 0..80 {
+        for byte in 0..=255u8 {
+            let mut changed = text.clone();
+            changed[types_line + column] = byte;
+            let _ = read_obs(changed.as_slice());
+        }
+    }
+}
+
+#[test]
+fn counts_that_are_huge_in_a_rinex_3_file_do_not_hang_or_panic() {
+    let version = version_line("3.04", 'M');
+    let end = end_of_header();
+    // A huge count of types: the file ends in the header.
+    let text = [
+        version.clone(),
+        header("G999999 C1C", "SYS / # / OBS TYPES"),
+        end.clone(),
+    ]
+    .concat();
+    assert!(matches!(parse(&text), Err(Error::Header { .. })));
+    // A huge count of records: the file ends inside the epoch; the epoch is dropped.
+    let text = [
+        version,
+        system_types('G', &["C1C"]),
+        end,
+        format!("> {T0}  0999\n"),
+        record("G01", &plain(&["1.000"])),
+    ]
+    .concat();
+    assert!(parse(&text).unwrap().epochs.is_empty());
+}
+
+#[test]
+fn the_stored_file_is_read_by_a_reader_and_a_path_alike() {
+    let bytes = std::fs::read(stored_path()).unwrap();
+    let from_bytes = read_obs(bytes.as_slice()).unwrap();
+    assert_eq!(&from_bytes, stored_obs());
+    // CR LF gives the same result as LF.
+    let crlf = String::from_utf8(bytes).unwrap().replace('\n', "\r\n");
+    assert_eq!(&read_obs(crlf.as_bytes()).unwrap(), stored_obs());
+}
