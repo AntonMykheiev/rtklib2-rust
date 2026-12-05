@@ -21,7 +21,7 @@ use rtklib2_formats::rinex::{RinexObs, read_obs, read_obs_file};
 const PSEUDORANGE_BOUND: f64 = 0.0005 + 1e-6;
 
 fn stored_file() -> Vec<u8> {
-    std::fs::read(testdata("rinex/07590920.05o")).expect("stored RINEX file")
+    std::fs::read(testdata("rinex").join("07590920.05o")).expect("stored RINEX file")
 }
 
 fn gps(prn: u8) -> Satellite {
@@ -1012,9 +1012,9 @@ fn every_byte_value_in_every_column_of_a_data_line_never_panics() {
 // the I/O error as `source`.
 #[test]
 fn read_obs_file_reads_a_path_and_reports_io_errors() {
-    let from_path = read_obs_file(testdata("rinex/07590920.05o")).unwrap();
+    let from_path = read_obs_file(testdata("rinex").join("07590920.05o")).unwrap();
     assert_eq!(from_path, stored_obs());
-    let missing = read_obs_file(testdata("rinex/does-not-exist.05o"));
+    let missing = read_obs_file(testdata("rinex").join("does-not-exist.05o"));
     match missing {
         Err(error @ Error::Io(_)) => {
             assert!(std::error::Error::source(&error).is_some());
