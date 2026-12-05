@@ -11,7 +11,7 @@ use super::{
     parse_time, parse_version_line_up_to,
 };
 use crate::Error;
-use rtklib2_core::obs::{ObsEpoch, SatObs, SignalObs};
+use rtklib2_core::obs::{CodeSelection, ObsEpoch, SatObs, SignalObs};
 use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::signal::Code;
 use std::cmp::Ordering;
@@ -208,29 +208,6 @@ pub struct RinexObs {
     /// `decode_obsdata` rejects the record (`src/rinex.c:809-812`). Only records of epochs
     /// with the flag 0, 1 or 6 are counted.
     pub skipped_records: usize,
-    /// The pseudorange codes of the header, for each system (private; see
-    /// [`RinexObs::pseudorange_codes`]).
-    pseudorange_codes: Vec<(System, Vec<Code>)>,
-}
-
-impl RinexObs {
-    /// The codes of the pseudorange types of the header for `system`, in the order of
-    /// the header.
-    ///
-    /// For a RINEX 3 file these are the types `C..` of the line `SYS / # / OBS TYPES` of
-    /// the system (for a BeiDou file of version 3.02 after the change of band `1` to
-    /// `2`, C `src/rinex.c:427-429`). For a RINEX 2 file they are the types `C1`, `P1`,
-    /// `C2` and so on of the line `# / TYPES OF OBSERV`, converted for the system (C
-    /// `convcode`). A type with a code that is not known gives no entry. Two types
-    /// with one code give two entries. The list is the one at `END OF HEADER`: a later
-    /// special record (epoch flag 4) that changes the types is not shown here. The
-    /// result is empty for a system that has no type in the header.
-    pub fn pseudorange_codes(&self, system: System) -> &[Code] {
-        self.pseudorange_codes
-            .iter()
-            .find(|(listed, _)| *listed == system)
-            .map_or(&[][..], |(_, codes)| codes.as_slice())
-    }
 }
 
 /// Reads a RINEX 2 or RINEX 3 observation file.
@@ -279,9 +256,9 @@ impl RinexObs {
 /// epoch is dropped, as in C.
 ///
 /// Each satellite has one [`SignalObs`] per observation code, in the order in which
-/// the codes first have a non-empty field in the record. The reader keeps every code;
-/// C keeps one pseudorange code for each system and frequency index (known difference
-/// D1, see below). The names of RINEX 2 are converted to RINEX 3 codes for the system
+/// the codes first have a non-empty field in the record. The reader keeps every code.
+/// Which code a user takes for a frequency index is decided by [`ObsEpoch::code_selection`]
+/// (see "Code selection"). The names of RINEX 2 are converted to RINEX 3 codes for the system
 /// of the satellite (C: `convcode`, `src/rinex.c:266`; for example `C1` is `1C` and
 /// `P2` is `2W` for GPS). A pseudorange, phase, Doppler and strength of one code are in
 /// one signal. When two types of one kind give the same code (for example `C2`
@@ -297,31 +274,42 @@ impl RinexObs {
 /// (`src/rinex.c:914`). The signal strength digit after the value (C `Pstd`, `Lstd`)
 /// is not stored.
 ///
+/// # Code selection
+///
+/// For a file of version 2.12 or later, each epoch has `code_selection` `Some`: for
+/// each system and frequency index, the one code that C `set_index` puts into the slot
+/// (`src/rinex.c:1026-1037`), made by [`CodeSelection::select`] from the codes of all
+/// types (pseudorange, phase, Doppler and strength, in list order) of the type list of
+/// that system. The list is the one that is valid for the epoch: a special record (flag
+/// 3 or 4) that changes a list counts from the next epoch on, as C calls `set_index` at
+/// each `readrnxobsb` call (`src/rinex.c:1077-1098`). For the RINEX 2 types the codes
+/// are the ones after the conversion of C `convcode`, and for BeiDou in a file of version
+/// 3.02 after the change of band `1` to `2`. [`SatObs::transmission_pseudorange`] and
+/// [`SatObs::pseudorange`] with this selection give the values of the C slots. For a file
+/// of version 2.11 or earlier the field is `None`: C takes the better of two codes of
+/// one index for each satellite (`src/rinex.c:858-910`), which is
+/// [`SatObs::best_pseudorange`].
+///
 /// # Known differences from C
 ///
-/// - D1: C chooses one pseudorange code for each system and frequency index for the
-///   whole file, the highest priority code that the header lists (`set_index`,
-///   `src/rinex.c:1025-1037`, used at `src/rinex.c:850` and `:912-918`); a satellite whose
-///   value of that code is blank has no value there, even when another code of the same
-///   band has one. This reader keeps all codes and the user chooses per satellite
-///   ([`SatObs::best_pseudorange`]). The results differ only for such a satellite.
 /// - D4: BeiDou time and NavIC time give an error (see "Time systems"); C reads them
 ///   without a conversion (`src/rinex.c:1170`).
 /// - D7: in a mixed RINEX 2 file, a special record (flag 4) with `# / TYPES OF OBSERV`
 ///   changes the types of every system. C ends the new list only for GPS
 ///   (`*tobs[0][nt]='\0'`, `src/rinex.c:472`), so the other systems keep the tail of
 ///   their old list.
-/// - D9: a RINEX 4 file gives [`Error::UnsupportedVersion`]; C reads it with the RINEX 3
-///   rules (`ver>2.99`, `src/rinex.c:771`).
+/// - D9: a RINEX 4 file, and a version above 2.99 and below 3.00 (for example 2.995),
+///   give [`Error::UnsupportedVersion`]; C reads them with the RINEX 3 rules
+///   (`ver>2.99`, `src/rinex.c:743` and `:771`).
 /// - K3: records that are less than 0.025 s apart (C: `DTTOL`, `src/rtklib.h:260`)
 ///   are not merged into one epoch, as C `inputobs` (`src/postpos.c:255`) does. Each
 ///   epoch record of the file is one epoch, also when two records have the same time
 ///   (C merges them in `inputobs`, which groups the records that `sortobs` sorted;
 ///   `src/postpos.c:255`). Merging would need a time per satellite.
 /// - K7: an epoch line (also a RINEX 3 one that does not start with `>`) or a number
-///   field that does not parse gives [`Error::Record`]
-///   (or [`Error::Header`] in the header) with the line number. C skips the line or
-///   reads the field as 0.0 (`str2num`, `src/rtkcmn.c:1576`; `decode_obsepoch`,
+///   field that does not parse gives [`Error::Record`] (or [`Error::Header`] in the
+///   header, also for the count of a `SYS / # / OBS TYPES` line) with the line number. C
+///   skips the line or reads the field as 0.0 (`str2num`, `src/rtkcmn.c:1576`; `decode_obsepoch`,
 ///   `src/rinex.c:756`). A valid file gives the same data. A blank count of
 ///   satellites, or a count of 0 or less, skips the line as in C (`src/rinex.c:752`).
 /// - K8: where the RINEX 2.11 and 3.04 documents and C differ, this reader follows the
@@ -364,6 +352,14 @@ impl RinexObs {
 ///      `:164`) has `P[3]` (`src/rtklib.h:595`), and the save loop has no upper check
 ///      of the slot (`src/rinex.c:912-926`), so it writes outside `P[]` for the
 ///      indexes 3 and 4.
+///  11. A type list label of the other main version is read over: `# / TYPES OF OBSERV`
+///      in a RINEX 3 file (C reads it and ends the GPS list, `src/rinex.c:452-472`) and
+///      `SYS / # / OBS TYPES` in a RINEX 2 file (C reads it, `src/rinex.c:409-424`). The
+///      RINEX 2.11 and 3.04 documents name each label for one version only.
+///
+/// A pseudorange or Doppler field with a blank value and LLI bits gives no value; C
+/// stores 0.0 (`src/rinex.c:916-917` and `:924`), which every C user reads as no value.
+/// This is not a difference.
 ///
 /// ```
 /// use rtklib2_formats::rinex::read_obs;
@@ -597,6 +593,27 @@ fn build_columns(
         .collect()
 }
 
+/// The codes of all types of a RINEX 2 list for one system, in list order (the code of
+/// every type, whatever its kind). C: `set_index` reads the code of each type
+/// (`src/rinex.c:1000`).
+fn listed_codes_2(version: f64, system: System, names: &[[u8; TYPE_NAME_WIDTH]]) -> Vec<Code> {
+    names
+        .iter()
+        .filter_map(|name| {
+            let (_, code) = convert_type(version, system, *name)?;
+            Code::from_rinex(std::str::from_utf8(&code).ok()?)
+        })
+        .collect()
+}
+
+/// The codes of all types of a RINEX 3 list, in list order.
+fn listed_codes_3(names: &[[u8; SYSTEM_TYPE_NAME_WIDTH]]) -> Vec<Code> {
+    names
+        .iter()
+        .filter_map(|name| Code::from_rinex(std::str::from_utf8(name.get(1..)?).ok()?))
+        .collect()
+}
+
 /// A signal with no value yet.
 fn empty_signal(code: Code) -> SignalObs {
     SignalObs {
@@ -750,8 +767,10 @@ struct Decoder<R> {
     time_system: TimeSystem,
     /// The number of records with an id that has no satellite.
     skipped: usize,
-    /// The pseudorange codes at the end of the header.
-    header_codes: Vec<(System, Vec<Code>)>,
+    /// The codes of all types of each system, in list order.
+    listed: Vec<(System, Vec<Code>)>,
+    /// The code selection of the epochs now: `None` up to version 2.11.
+    selection: Option<CodeSelection>,
     epochs: Vec<ObsEpoch>,
 }
 
@@ -765,7 +784,8 @@ impl<R: BufRead> Decoder<R> {
             columns: Vec::new(),
             time_system: TimeSystem::Gps,
             skipped: 0,
-            header_codes: Vec::new(),
+            listed: Vec::new(),
+            selection: None,
             epochs: Vec::new(),
         }
     }
@@ -819,7 +839,6 @@ impl<R: BufRead> Decoder<R> {
                         ));
                     }
                     self.check_time_system(line.number)?;
-                    self.header_codes = self.pseudorange_codes_now();
                     return Ok(());
                 }
             }
@@ -836,20 +855,26 @@ impl<R: BufRead> Decoder<R> {
         }
     }
 
-    /// The pseudorange codes of the columns now, for each system, in header order.
-    fn pseudorange_codes_now(&self) -> Vec<(System, Vec<Code>)> {
-        self.columns
-            .iter()
-            .map(|(system, columns)| {
-                let codes = columns
-                    .iter()
-                    .flatten()
-                    .filter(|column| column.kind == Kind::Pseudorange)
-                    .map(|column| column.code)
-                    .collect();
-                (*system, codes)
-            })
-            .collect()
+    /// Makes the code selection of the epochs from the lists now. C: `set_index` at
+    /// each `readrnxobsb` call (`src/rinex.c:1077-1098`). Up to version 2.11 C uses the
+    /// rule of each satellite and there is no selection (`src/rinex.c:850`, `:858-910`).
+    fn update_selection(&mut self) {
+        self.selection = (self.version >= VERSION_2_12).then(|| {
+            let mut selection = CodeSelection::default();
+            for (system, codes) in &self.listed {
+                selection.select(*system, codes);
+            }
+            selection
+        });
+    }
+
+    /// Sets the list of codes of one system.
+    fn set_listed(&mut self, system: System, codes: Vec<Code>) {
+        match self.listed.iter_mut().find(|(listed, _)| *listed == system) {
+            Some((_, old)) => *old = codes,
+            None => self.listed.push((system, codes)),
+        }
+        self.update_selection();
     }
 
     /// The line `RINEX VERSION / TYPE`. C: `readrnxh`, `src/rinex.c:672-712`.
@@ -957,6 +982,7 @@ impl<R: BufRead> Decoder<R> {
                 }
             }
         }
+        self.set_listed(system, listed_codes_3(&names));
         let columns = build_columns_3(&names);
         match self
             .columns
@@ -1011,6 +1037,10 @@ impl<R: BufRead> Decoder<R> {
             column += TYPE_STEP;
         }
         self.names = names;
+        for system in CONVERTED_SYSTEMS {
+            let codes = listed_codes_2(self.version, system, &self.names);
+            self.set_listed(system, codes);
+        }
         self.columns = CONVERTED_SYSTEMS
             .iter()
             .map(|system| (*system, build_columns(self.version, *system, &self.names)))
@@ -1085,6 +1115,7 @@ impl<R: BufRead> Decoder<R> {
             self.epochs.push(ObsEpoch {
                 time,
                 satellites: records,
+                code_selection: self.selection,
             });
         }
         Ok(())
@@ -1206,7 +1237,6 @@ impl<R: BufRead> Decoder<R> {
             version: self.version,
             epochs,
             skipped_records: self.skipped,
-            pseudorange_codes: self.header_codes,
         }
     }
 }
