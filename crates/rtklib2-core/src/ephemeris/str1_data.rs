@@ -4,7 +4,7 @@
 //! that belong to them. Each record has 8 lines of the file; the doc comment of a
 //! record names the first line and the last line.
 //!
-//! Navigation records: IGS station STR1, (c) Commonwealth of Australia (Geoscience
+//! Navigation records: IGS station STR1, © Commonwealth of Australia (Geoscience
 //! Australia) 2026, licensed under Creative Commons Attribution 4.0 International
 //! (and Attribution 3.0 Australia). The source, the licenses and the attribution are
 //! in `testdata/reference/commands.txt`, section 8. Trace lines: output of the C

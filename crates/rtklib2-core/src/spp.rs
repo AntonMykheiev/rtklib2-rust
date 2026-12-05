@@ -448,9 +448,10 @@ impl Spp {
     /// (C: line 466); [`Error::BadGeometry`] when the GDOP of the used satellites is
     /// not above 0 or is above 30 (C: `valsol`, `src/pntpos.c:393-397`).
     ///
-    /// The engine uses only GPS satellites in this state and takes the group delay
-    /// `GroupDelay::Tgd` of the first record of the satellite; a GPS record with another
-    /// kind of group delay gets no group delay correction. RR-54 replaces this.
+    /// The engine uses only GPS satellites in this version and takes the group delay
+    /// `GroupDelay::Tgd` of the first record of the satellite; when the first record of
+    /// the satellite has another kind of group delay, the satellite gets no group delay
+    /// correction. A later version adds the other systems.
     ///
     /// Differences from C, besides K10:
     ///

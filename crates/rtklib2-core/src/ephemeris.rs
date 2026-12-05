@@ -884,13 +884,14 @@ mod tests {
         }
     }
 
-    /// Makes an `Ephemeris` from the values `data[0]` to `data[28]` of a navigation
-    /// record in the order of the file, as C `decode_eph` does for the system of the
-    /// satellite (`src/rinex.c:1197-1305`). `toc` is the time of clock of the file. The
-    /// BeiDou times are BDT in the file and GPS time in the record (`bdt2gpst(bdt2time(
-    /// eph->week,data[11]))` for `toe`, the same with `data[27]` for `ttr`,
-    /// `src/rinex.c:1277-1278`); `toe` and `ttr` are then moved to the week of `toc`
-    /// of the file (`src/rinex.c:1279-1280`). RR-53 owns the real reader.
+    /// Makes an `Ephemeris` from the values of a navigation record in the order of the
+    /// file (at least `data[0]` to `data[28]`; `decode` passes 31 values), as C
+    /// `decode_eph` does for the system of the satellite (`src/rinex.c:1197-1305`).
+    /// `toc` is the time of clock of the file. The BeiDou times are BDT in the file and
+    /// GPS time in the record: C uses `bdt2gpst(bdt2time(eph->week,data[11]))` for `toe`
+    /// and the same with `data[27]` for `ttr` (`src/rinex.c:1277-1278`). `toe` and `ttr`
+    /// are then moved to the week of `toc` of the file (`src/rinex.c:1279-1280`). RR-53
+    /// owns the real reader.
     fn ephemeris_of(satellite: Satellite, toc: Time, d: &[f64]) -> Ephemeris {
         let week = d[21] as i32;
         let gps_week_time = |tow: f64| Time::from_gps_week(week, tow).unwrap().adjust_week(toc);
