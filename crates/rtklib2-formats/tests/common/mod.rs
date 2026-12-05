@@ -1,5 +1,6 @@
-//! Shared helpers of the tests of `rtklib2-formats`: the path of the test data and
-//! the parser of the stored extract of the C trace.
+//! Shared helpers of the tests of `rtklib2-formats`: the path of the test data, the
+//! parser of the stored extract of the C trace, and the parser and the comparison of
+//! the solution lines of the stored `.pos` file.
 //!
 //! The format of the extract is owned by `testdata/reference/commands.txt` (the
 //! section "Run spp_gps_0759_trace", "Kept line kinds"). This file is the one parser
@@ -8,6 +9,9 @@
 // Each test crate uses a part of this module.
 #![allow(dead_code)]
 
+use rtklib2_core::consts::RE_WGS84;
+use rtklib2_core::coord::ecef_to_geodetic;
+use rtklib2_core::spp::Solution;
 use std::path::PathBuf;
 
 /// The path of a file in the folder `testdata/` of the workspace root.
@@ -184,4 +188,138 @@ pub fn read_trace_extract() -> TraceExtract {
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
     parse_trace_extract(&text)
+}
+
+/// One solution line of a `.pos` file in the default format of `rnx2rtkp` (latitude,
+/// longitude, height): the 15 columns of `outsols` and `outpos`
+/// (`src/solution.c:1745` and `:1234`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PosLine {
+    /// GPS week.
+    pub week: i32,
+    /// Time of week (s), 3 decimals.
+    pub tow: f64,
+    /// Latitude (deg), 9 decimals.
+    pub latitude: f64,
+    /// Longitude (deg), 9 decimals.
+    pub longitude: f64,
+    /// Ellipsoidal height (m), 4 decimals.
+    pub height: f64,
+    /// Solution status Q.
+    pub q: u8,
+    /// Number of satellites.
+    pub ns: usize,
+    /// Standard deviation of north (m).
+    pub sdn: f64,
+    /// Standard deviation of east (m).
+    pub sde: f64,
+    /// Standard deviation of up (m).
+    pub sdu: f64,
+    /// Signed root of the north-east covariance (m).
+    pub sdne: f64,
+    /// Signed root of the east-up covariance (m).
+    pub sdeu: f64,
+    /// Signed root of the up-north covariance (m).
+    pub sdun: f64,
+    /// Age of the differential correction (s).
+    pub age: f64,
+    /// Ratio of the ambiguity test.
+    pub ratio: f64,
+}
+
+/// Number of columns of a solution line.
+const POS_COLUMNS: usize = 15;
+
+fn parse_pos_line(line: &str) -> PosLine {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(fields.len(), POS_COLUMNS, "not 15 columns: {line:?}");
+    PosLine {
+        week: number(fields[0]),
+        tow: number(fields[1]),
+        latitude: number(fields[2]),
+        longitude: number(fields[3]),
+        height: number(fields[4]),
+        q: number(fields[5]),
+        ns: number(fields[6]),
+        sdn: number(fields[7]),
+        sde: number(fields[8]),
+        sdu: number(fields[9]),
+        sdne: number(fields[10]),
+        sdeu: number(fields[11]),
+        sdun: number(fields[12]),
+        age: number(fields[13]),
+        ratio: number(fields[14]),
+    }
+}
+
+/// Parses the solution lines of a `.pos` text: lines that start with `%` are skipped;
+/// a line end of CR LF is accepted.
+pub fn parse_pos_lines(text: &str) -> Vec<PosLine> {
+    text.lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .filter(|line| !line.starts_with('%') && !line.trim().is_empty())
+        .map(parse_pos_line)
+        .collect()
+}
+
+/// Reads `testdata/reference/spp_gps_0759.pos` and parses its solution lines.
+pub fn read_pos_lines() -> Vec<PosLine> {
+    let path = testdata("reference/spp_gps_0759.pos");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    parse_pos_lines(&text)
+}
+
+/// The differences between a solution and a line of a `.pos` file. A value is an
+/// absolute difference.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PosDifference {
+    /// The weeks are equal.
+    pub same_week: bool,
+    /// Time of week (s).
+    pub time: f64,
+    /// North, east and up position (m), in the local frame of the line.
+    pub position: [f64; 3],
+    /// The Q of the solution equals the Q of the line.
+    pub same_q: bool,
+    /// The number of satellites equals `ns` of the line.
+    pub same_satellites: bool,
+    /// The six standard deviations, in the order of the columns `sdn` to `sdun` (m).
+    pub deviations: [f64; 6],
+    /// `age` and `ratio` of the solution are `None` and the line prints 0.
+    pub age_ratio_none: bool,
+}
+
+/// Compares a solution with a line of the `.pos` file. The position difference is
+/// in local metres: `dN = dlat * RE_WGS84`, `dE = dlon * RE_WGS84 * cos(lat)` and
+/// `dU = dh`, at the latitude of the line.
+pub fn compare_pos_line(solution: &Solution, line: &PosLine) -> PosDifference {
+    let (week, tow) = solution.time.to_gps_week();
+    let pos = ecef_to_geodetic(&solution.position);
+    let lat = line.latitude.to_radians();
+    let d = solution.enu_deviations();
+    let wanted = [
+        line.sdn, line.sde, line.sdu, line.sdne, line.sdeu, line.sdun,
+    ];
+    let got = [d.north, d.east, d.up, d.north_east, d.east_up, d.up_north];
+    let mut deviations = [0.0; 6];
+    for (out, (a, b)) in deviations.iter_mut().zip(got.iter().zip(&wanted)) {
+        *out = (a - b).abs();
+    }
+    PosDifference {
+        same_week: week == line.week,
+        time: (tow - line.tow).abs(),
+        position: [
+            ((pos[0] - lat) * RE_WGS84).abs(),
+            ((pos[1] - line.longitude.to_radians()) * RE_WGS84 * lat.cos()).abs(),
+            (pos[2] - line.height).abs(),
+        ],
+        same_q: solution.status.q() == line.q,
+        same_satellites: solution.satellites == line.ns,
+        deviations,
+        age_ratio_none: solution.age.is_none()
+            && solution.ratio.is_none()
+            && line.age == 0.0
+            && line.ratio == 0.0,
+    }
 }

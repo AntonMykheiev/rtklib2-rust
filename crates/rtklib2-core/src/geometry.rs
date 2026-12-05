@@ -6,7 +6,8 @@
 //! not finite; no function panics.
 
 use crate::consts::{CLIGHT, OMGE, RE_WGS84};
-use crate::coord::{dot2, ecef_to_enu, norm};
+use crate::coord::{dot2, ecef_to_enu, norm, sum_products};
+use nalgebra::Matrix4;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
 /// Smallest horizontal length squared of the unit vector for which the azimuth is
@@ -66,6 +67,94 @@ pub fn azimuth_elevation(pos: &[f64; 3], e: &[f64; 3]) -> (f64, f64) {
         el = enu[2].asin();
     }
     (az, el)
+}
+
+/// Dilution of precision values of a set of satellites, from [`dops`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dops {
+    /// Geometric DOP.
+    pub gdop: f64,
+    /// Position DOP.
+    pub pdop: f64,
+    /// Horizontal DOP.
+    pub hdop: f64,
+    /// Vertical DOP.
+    pub vdop: f64,
+}
+
+/// Square root that gives 0.0 for a negative number and for NaN.
+/// C: the macro `SQRT`, `src/rtkcmn.c:3640` (and `src/solution.c:63`).
+pub(crate) fn sqrt_or_zero(x: f64) -> f64 {
+    if x < 0.0 || x.is_nan() { 0.0 } else { x.sqrt() }
+}
+
+/// Inverse of a 4x4 matrix (rows), or `None` when it cannot be inverted (a zero
+/// pivot).
+///
+/// It replaces C `matinv`, `src/rtkcmn.c:1386` (LU decomposition `ludcmp`, line 1336,
+/// and back-substitution `lubksb`, line 1371). The decomposition is the LU
+/// decomposition with partial pivoting of the crate `nalgebra`; the last bits of
+/// the result can differ from C.
+pub(crate) fn invert4(m: &[[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
+    let matrix = Matrix4::from_fn(|i, j| m[i][j]);
+    let inverse = matrix.lu().try_inverse()?;
+    let mut out = [[0.0; 4]; 4];
+    for (i, row) in out.iter_mut().enumerate() {
+        for (j, value) in row.iter_mut().enumerate() {
+            *value = inverse[(i, j)];
+        }
+    }
+    Some(out)
+}
+
+/// Returns the dilution of precision of the satellites with the look angles `azel`
+/// (`(azimuth, elevation)`, rad) that are not below `elevation_mask` (rad).
+///
+/// C: `dops`, `src/rtkcmn.c:3642`. A satellite is used when its elevation is not
+/// below the mask and is above 0. Gives `None` where C gives four zeros: fewer than
+/// 4 used satellites, and a matrix that cannot be inverted. As in C, a value whose
+/// sum is negative or NaN is 0.0 (macro `SQRT`, `src/rtkcmn.c:3640`).
+///
+/// C stops after `MAXSAT` satellites; this function has no limit. The inverse is
+/// computed by the LU decomposition of `nalgebra` in place of C `matinv`, see
+/// `invert4`; the last bits can differ from C.
+///
+/// ```
+/// use rtklib2_core::geometry::dops;
+///
+/// // Four satellites: three at 30 degrees and one in the zenith.
+/// let azel = [(0.0, 0.5236), (2.0944, 0.5236), (4.1888, 0.5236), (0.0, 1.5708)];
+/// let d = dops(&azel, 0.0).expect("four satellites");
+/// assert!(d.gdop > d.pdop && d.pdop > d.hdop);
+/// assert!(dops(&azel[..3], 0.0).is_none());
+/// ```
+pub fn dops(azel: &[(f64, f64)], elevation_mask: f64) -> Option<Dops> {
+    let mut rows: Vec<[f64; 4]> = Vec::with_capacity(azel.len());
+    for &(az, el) in azel {
+        if el < elevation_mask || el <= 0.0 {
+            continue;
+        }
+        let cosel = el.cos();
+        let sinel = el.sin();
+        rows.push([cosel * az.sin(), cosel * az.cos(), sinel, 1.0]);
+    }
+    if rows.len() < 4 {
+        return None;
+    }
+    // Q = H*H' with the sums in the order of C `matmul("NT",...)`.
+    let mut q = [[0.0; 4]; 4];
+    for (i, q_row) in q.iter_mut().enumerate() {
+        for (j, out) in q_row.iter_mut().enumerate() {
+            *out = sum_products(rows.iter().map(|h| h[i] * h[j]));
+        }
+    }
+    let q = invert4(&q)?;
+    Some(Dops {
+        gdop: sqrt_or_zero(q[0][0] + q[1][1] + q[2][2] + q[3][3]),
+        pdop: sqrt_or_zero(q[0][0] + q[1][1] + q[2][2]),
+        hdop: sqrt_or_zero(q[0][0] + q[1][1]),
+        vdop: sqrt_or_zero(q[2][2]),
+    })
 }
 
 #[cfg(test)]
@@ -187,5 +276,122 @@ mod tests {
             assert!(azimuth_elevation(&[0.0, 0.0, 0.0], &[a, a, a]).1.is_nan());
             assert!(azimuth_elevation(&[a, a, 0.0], &[1.0, 0.0, 0.0]).1.is_nan());
         }
+    }
+
+    /// Five satellites of a good geometry, `(azimuth, elevation)` in degrees. The
+    /// expected DOPs are the matrix formulas of `dops` (`src/rtkcmn.c:3642-3663`)
+    /// computed outside the code under test: exact rational arithmetic in a Python
+    /// script, rounded to f64. C has no unit test of `dops`.
+    fn five_satellites() -> Vec<(f64, f64)> {
+        [
+            (0.0, 60.0),
+            (90.0, 30.0),
+            (180.0, 45.0),
+            (270.0, 20.0),
+            (45.0, 80.0),
+        ]
+        .iter()
+        .map(|(az, el): &(f64, f64)| (az.to_radians(), el.to_radians()))
+        .collect()
+    }
+
+    fn assert_dops(d: Dops, expected: [f64; 4]) {
+        let got = [d.gdop, d.pdop, d.hdop, d.vdop];
+        for (g, e) in got.iter().zip(&expected) {
+            assert!((g - e).abs() < 1e-9, "{got:?} against {expected:?}");
+        }
+    }
+
+    /// Values of five satellites and of the first four (see `five_satellites`).
+    #[test]
+    fn dops_values() {
+        let azel = five_satellites();
+        let d = dops(&azel, 0.0).expect("five satellites");
+        assert_dops(
+            d,
+            [
+                2.913998203448527,
+                2.513442167522942,
+                1.4369259705482695,
+                2.0621918641693693,
+            ],
+        );
+        let d = dops(&azel[..4], 0.0).expect("four satellites");
+        assert_dops(
+            d,
+            [
+                3.4907293772363355,
+                3.043199770997237,
+                1.4409908103028135,
+                2.680412343431599,
+            ],
+        );
+    }
+
+    /// C: `n<4` returns zeros (`src/rtkcmn.c:3657`): `None` for 3 satellites, and for 4
+    /// satellites of which one is below the mask. A satellite below the mask is
+    /// placed where its use would change the result.
+    #[test]
+    fn dops_needs_four_satellites_above_the_mask() {
+        let azel = five_satellites();
+        assert_eq!(dops(&azel[..3], 0.0), None);
+        assert_eq!(dops(&[], 0.0), None);
+        // The fourth satellite (20 degrees) is below a mask of 25 degrees: 3 are left.
+        assert_eq!(dops(&azel[..4], 25.0_f64.to_radians()), None);
+        // A satellite below the mask is not used: the result of five satellites
+        // with a sixth at 10 degrees equals the result without it.
+        let mut six = azel.clone();
+        six.push((135.0_f64.to_radians(), 10.0_f64.to_radians()));
+        let with_mask = dops(&six, 15.0_f64.to_radians()).expect("five above the mask");
+        assert_eq!(Some(with_mask), dops(&azel, 15.0_f64.to_radians()));
+        assert_ne!(Some(with_mask), dops(&six, 0.0));
+        // Source of the last value: the same script (gdop 2.4525571520894798).
+        assert!((dops(&six, 0.0).expect("six").gdop - 2.4525571520894798).abs() < 1e-9);
+    }
+
+    /// C: `azel[1+i*2]<elmin||azel[1+i*2]<=0.0` (`src/rtkcmn.c:3649`). A satellite at
+    /// exactly the mask is used; a satellite with an elevation of 0 or below is not
+    /// used, also with a negative mask.
+    #[test]
+    fn dops_mask_boundaries() {
+        let azel = five_satellites();
+        let mask = azel[3].1; // the elevation of the fourth satellite
+        assert!(dops(&azel[..4], mask).is_some());
+        let above = f64::from_bits(mask.to_bits() + 1);
+        assert_eq!(dops(&azel[..4], above), None);
+        // A fifth satellite on the horizon is not used even with a mask of -1 rad.
+        let mut with_horizon = azel[..4].to_vec();
+        with_horizon.push((1.0, 0.0));
+        assert_eq!(dops(&with_horizon, -1.0), dops(&azel[..4], -1.0));
+        with_horizon[4] = (1.0, -0.1);
+        assert_eq!(dops(&with_horizon, -1.0), dops(&azel[..4], -1.0));
+    }
+
+    /// Four satellites at the same place give a matrix of rank 1: no inverse.
+    #[test]
+    fn dops_singular_matrix_gives_none() {
+        let azel = [(1.0, 0.7); 4];
+        assert_eq!(dops(&azel, 0.0), None);
+    }
+
+    /// C: macro `SQRT` (`src/rtkcmn.c:3640`): 0.0 for a negative number and for NaN.
+    #[test]
+    fn sqrt_or_zero_follows_the_c_macro() {
+        assert_eq!(sqrt_or_zero(4.0), 2.0);
+        assert_eq!(sqrt_or_zero(-4.0), 0.0);
+        assert_eq!(sqrt_or_zero(f64::NAN), 0.0);
+        assert_eq!(sqrt_or_zero(0.0), 0.0);
+        assert_eq!(sqrt_or_zero(f64::INFINITY), f64::INFINITY);
+    }
+
+    /// Input that is not finite does not panic.
+    #[test]
+    fn dops_not_finite_input_does_not_panic() {
+        let mut azel = five_satellites();
+        azel[0] = (f64::NAN, f64::NAN);
+        let _ = dops(&azel, 0.0);
+        azel[1] = (f64::INFINITY, f64::INFINITY);
+        let _ = dops(&azel, 0.0);
+        let _ = dops(&azel, f64::NAN);
     }
 }
