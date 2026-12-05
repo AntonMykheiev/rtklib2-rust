@@ -16,7 +16,8 @@ use crate::signal::Code;
 use crate::time::Time;
 use alloc::vec::Vec;
 
-/// The number of systems that a [`CodeSelection`] holds (all of [`System`]).
+/// The number of systems that a [`CodeSelection`] holds (all of [`System`]). The test
+/// `every_system_has_a_row_of_the_selection` checks that each system has a row below it.
 const SELECTION_SYSTEMS: usize = 7;
 
 /// For each system and frequency index, the one observation code whose values count as
@@ -24,23 +25,31 @@ const SELECTION_SYSTEMS: usize = 7;
 ///
 /// C: the code of the slot. `set_index` (`src/rinex.c:990-1063`) gives the slot `i` of
 /// each system to the code with the highest priority among the codes of the type list
-/// that have the frequency index `i` (`src/rinex.c:1026-1032`); the values of the other
-/// codes of that index are not put into a slot, so a satellite that has a value only in
-/// another code has no value at that index, and `satposs` and `prange` of C use only
-/// the slots (`src/ephemeris.c:797-802`, `src/pntpos.c:118-123`).
+/// that have the frequency index `i` (`src/rinex.c:1026-1032`; a code counts only with a
+/// priority above 0, `:1028`). The other codes with a priority go to extra slots in
+/// list order (`NFREQ+i`, `src/rinex.c:1039-1048`). C `satposs` reads only the slots
+/// below `NFREQ` (`src/ephemeris.c:797`) and `prange` only the slot 0
+/// (`src/pntpos.c:118`), so a satellite that has a value only in a code that is not
+/// selected has no pseudorange at that index. This type holds only the indexes 0 to 3,
+/// not the extra slots.
 ///
 /// The RINEX reader of `rtklib2-formats` makes one selection for each epoch of a file
-/// of version 2.12 or later, from the type list that is valid for that epoch (all
+/// of a version later than 2.11, from the type list that is valid for that epoch (all
 /// kinds of type count: pseudorange, phase, Doppler and strength). For a file of
 /// version 2.11 or earlier C uses the per-satellite rule of [`SatObs::best_pseudorange`]
 /// (`src/rinex.c:850`, `:858-910`), and the reader sets no selection.
 ///
+/// A selection that selects nothing (`CodeSelection::default()`, `Some` in
+/// [`ObsEpoch::code_selection`]) gives no pseudorange for any satellite.
+///
 /// What C does for a decoder of receiver data: it has no type list and no priority;
-/// `decode_rxmrawx` puts each signal into the slot of its frequency index
-/// (`sig_idx`, `src/rcv/ublox.c:485`, `:534-541`). With the default codes of C
-/// (`ubx_sig_combined`, `:231-282`) each system has one code for each index, so there
-/// is nothing to choose. A user who wants the best code of each satellite sets
-/// [`ObsEpoch::code_selection`] to `None`.
+/// `decode_rxmrawx` puts each signal into a slot with `sig_idx` (`src/rcv/ublox.c:284-300`,
+/// used at `:534-541`). `sig_idx` sends some codes to extra slots (GPS L2S, Galileo L1B
+/// and L7I, QZSS L2S and L1Z, `:289`, `:292-293`, `:296-297`) and drops a code whose
+/// index is 4 or more (`return (idx<NFREQ)?idx:-1;`, `:299`). Which codes a signal has
+/// depends on the option `-MULTICODE` (`:433`, `:476-479`): without it
+/// `ubx_sig_combined` gives one code for each frequency index. A user who wants the
+/// best code of each satellite sets [`ObsEpoch::code_selection`] to `None`.
 ///
 /// The selection covers the frequency indexes 0 to 3 ([`CodeSelection::FREQUENCY_INDEXES`]).
 ///
@@ -86,7 +95,7 @@ impl CodeSelection {
     /// that have this frequency index for the system ([`Code::frequency_index`]) and a
     /// priority ([`Code::priority`]), the highest priority wins; of two equal priorities
     /// the first in the list wins (C: `>`, `src/rinex.c:1028`). A code without a
-    /// priority is never selected (`src/rinex.c:1050-1053`).
+    /// priority is never selected (`ind->pri[j]` must be above 0, `src/rinex.c:1028`).
     pub fn select(&mut self, system: System, listed: &[Code]) {
         let mut chosen = [None; CodeSelection::FREQUENCY_INDEXES];
         for (index, slot) in chosen.iter_mut().enumerate() {
@@ -127,8 +136,10 @@ pub struct ObsEpoch {
     ///
     /// `None` means the best code of each satellite ([`SatObs::best_pseudorange`]). A
     /// decoder of receiver data sets `None`. The RINEX reader sets `Some` for each epoch
-    /// of a file of version 2.12 or later (C `set_index`, `src/rinex.c:990-1063`) and
-    /// `None` for version 2.11 or earlier. [`SatObs::pseudorange`] and
+    /// of a file of a version later than 2.11 (C `set_index`, `src/rinex.c:990-1063`; the
+    /// test is `ver<=2.11` for the old rule, `src/rinex.c:850`, `:858`) and `None` for
+    /// version 2.11 or earlier. `Some(CodeSelection::default())` selects nothing and so
+    /// gives no pseudorange for any satellite. [`SatObs::pseudorange`] and
     /// [`SatObs::transmission_pseudorange`] take the field as their argument.
     pub code_selection: Option<CodeSelection>,
 }
@@ -253,8 +264,12 @@ impl SatObs {
     /// frequency index that has one. Returns `None` when no signal has a
     /// pseudorange on a frequency of the system.
     ///
-    /// This is the search of `satposs` for the transmission time: the first
-    /// non-zero pseudorange over the slots 0, 1, 2, ... (`src/ephemeris.c:797`).
+    /// This is the search of `satposs` for the transmission time (the first non-zero
+    /// pseudorange over the slots 0, 1, 2, ..., `src/ephemeris.c:797`) only for data
+    /// without a selection. It can return a pseudorange of a frequency index of 4 or
+    /// more (for example Galileo 8X of a RINEX 2.11 file, `convcode`, `src/rinex.c:346-347`),
+    /// which C never searches (`j<NFREQ`). Use [`SatObs::transmission_pseudorange`] for
+    /// the rule of C.
     pub fn first_pseudorange(&self) -> Option<f64> {
         let system = self.satellite.system();
         let index = self
@@ -498,6 +513,24 @@ mod tests {
         // An empty list clears the system.
         s.select(System::Galileo, &[]);
         assert_eq!(s.code(System::Galileo, 0), None);
+    }
+
+    #[test]
+    fn every_system_has_a_row_of_the_selection() {
+        let systems = [
+            System::Gps,
+            System::Glonass,
+            System::Galileo,
+            System::Qzss,
+            System::BeiDou,
+            System::Navic,
+            System::Sbas,
+        ];
+        let mut rows: Vec<usize> = systems.iter().map(|s| CodeSelection::row(*s)).collect();
+        assert!(rows.iter().all(|row| *row < SELECTION_SYSTEMS));
+        rows.sort_unstable();
+        rows.dedup();
+        assert_eq!(rows.len(), systems.len());
     }
 
     #[test]
