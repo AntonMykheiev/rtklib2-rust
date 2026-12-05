@@ -443,6 +443,12 @@ impl Spp {
     ///   [`Error::SingularMatrix`].
     /// * The velocity estimate `estvel` (`src/pntpos.c:694`) is not ported.
     ///
+    /// The satellites are taken in the order of `epoch.satellites`. C sorts the
+    /// observations by time and satellite and removes duplicates before `pntpos`
+    /// (`sortobs`, `src/rtkcmn.c:3110`, called by `procpos` in `src/postpos.c:782`); the
+    /// RINEX reader of `rtklib2-formats` gives epochs in that order. The duplicate rule
+    /// of `rescode` only sees records that stand side by side.
+    ///
     /// Input that is not finite (NaN or infinity in a pseudorange or an ephemeris
     /// value) never panics; the epoch gives an error.
     pub fn solve(&mut self, epoch: &ObsEpoch, nav: &Navigation) -> Result<Solution, Error> {
@@ -539,7 +545,7 @@ mod tests {
     use super::*;
     use crate::coord::geodetic_to_ecef;
     use crate::obs::{SatObs, SignalObs};
-    use std::f64::consts::PI;
+    use core::f64::consts::PI;
 
     // Source of the rules: `src/pntpos.c` (functions `varerr`, `rescode`, `estpos`,
     // `valsol`, `prange`), `src/rtkcmn.c` (`satexclude`, `prcopt_default`) and
@@ -731,7 +737,7 @@ mod tests {
         assert_eq!(run(1.5, &[0.0; 4]), 1);
     }
 
-    /// C `satexclude` (`src/rtkcmn.c:548-553`): health not 0, or a variance above
+    /// C `satexclude` (`src/rtkcmn.c:548-554`): health not 0, or a variance above
     /// 300^2. A variance of exactly 300^2 is used.
     #[test]
     fn unhealthy_and_inaccurate_satellites_are_excluded() {

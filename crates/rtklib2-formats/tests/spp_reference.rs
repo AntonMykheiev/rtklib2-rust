@@ -13,7 +13,9 @@ mod common;
 
 use common::{PosDifference, compare_pos_line, read_pos_lines, read_trace_extract, testdata};
 use rtklib2_core::Error;
+use rtklib2_core::coord::{ecef_to_geodetic, geodetic_to_ecef};
 use rtklib2_core::ephemeris::Navigation;
+use rtklib2_core::geometry::{azimuth_elevation, geometric_distance};
 use rtklib2_core::obs::{ObsEpoch, SatObs, SignalObs};
 use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::signal::Code;
@@ -24,9 +26,15 @@ use rtklib2_formats::rinex::{read_nav_file, read_obs_file};
 /// (at most 0.0005); 1e-6 is a float margin. `untested`.
 const TIME_BOUND: f64 = 0.0005 + 1e-6;
 
-/// Start value of the bound of one position axis in local metres (design, section 7).
-/// `untested`.
-const POSITION_BOUND: f64 = 0.001;
+/// Bound of one position axis in local metres (m). The `.pos` file prints the latitude
+/// and longitude with 9 decimals and the height with 4 decimals, so a printed value is
+/// off by at most half a print step: 5e-10 deg of latitude is 5.57e-5 m (5e-10 *
+/// PI/180 * RE_WGS84), 5e-10 deg of longitude is 4.55e-5 m at the latitude 35.16 deg
+/// (times its cosine), and 5e-5 m of height. The measured largest differences of this
+/// head are 5.55e-5, 4.53e-5 and 4.98e-5 m (north, east, up), that is the print
+/// rounding. The bound is 1e-4 m, a little below twice the largest print rounding. The
+/// old start value of the record was 0.001 m. `untested`.
+const POSITION_BOUND: f64 = 1e-4;
 
 /// Start value of the bound of a standard deviation (m): the `.pos` file prints 4
 /// decimals (at most 0.00005); the margin covers the `float` storage of C (K10).
@@ -206,10 +214,13 @@ fn reference_run_agrees_with_the_c_program() {
 
 // The tests below take their inputs from the first epoch of the stored data (2005/04/02
 // 00:00:00 GPST). The C result of this epoch is the first line of the `.pos` file: ns
-// is 7. Dropping each satellite in turn, in a scratch run of this engine, gives 6
-// satellites for every PRN except G03, so G03 is the one satellite below the 15 degree
-// mask; the other seven are used (the same ns as C). The rule tests compare the engine
-// with itself on changed inputs; each test says which C line defines the rule.
+// is 7. G03 is the one satellite of the epoch below the 15 degree mask. Source: the
+// satellite positions `rs` of the epoch in the stored C trace
+// (`testdata/reference/spp_gps_0759_trace.txt`) and the C position of line 1 of
+// `testdata/reference/spp_gps_0759.pos`; the test `g03_is_below_the_mask_in_the_c_data`
+// computes the elevations (G03 about 9.7 degrees, the next lowest about 16.2 degrees).
+// The rule tests compare the engine with itself on changed inputs; each test says
+// which C line defines the rule.
 
 /// The satellite of the first epoch that is below the elevation mask.
 const MASKED_PRN: u8 = 3;
@@ -553,8 +564,47 @@ fn the_position_of_a_bad_geometry_epoch_is_the_next_start() {
     assert_ne!(after, fresh, "the start position must differ");
     assert!(distance(&after, &fresh) < POSITION_BOUND);
     // an epoch that fails before convergence does not move it: no ephemeris data
+    // (it fails at iteration 0)
     let mut spp = Spp::new(SppOptions::default());
     let empty = Navigation::new(Vec::new(), None);
     assert!(spp.solve(&epochs[0], &empty).is_err());
+    assert_eq!(spp.solve(&epochs[0], &nav), Ok(fresh.clone()));
+    // An epoch that fails at a later iteration does not move it either. Fact about this
+    // input (found with a print of the row count): the satellites G08, G11, G19 and G03
+    // give 4 rows at iteration 0 (every elevation is PI/2 at the start) and 1 row at
+    // iteration 1, so `solve` gives `TooFewSatellites { used: 1 }` after one update.
+    let mut spp = Spp::new(SppOptions::default());
+    let late = only(&epochs[0], &[8, 11, 19, MASKED_PRN]);
+    assert_eq!(
+        spp.solve(&late, &nav),
+        Err(Error::TooFewSatellites { used: 1 })
+    );
     assert_eq!(spp.solve(&epochs[0], &nav), Ok(fresh));
+}
+
+/// Elevation of each satellite of the first epoch, from the `rs` values of the stored C
+/// trace and the position of line 1 of the stored `.pos` file (both from the C run).
+/// G03 is below the 15 degree mask, the others are above it. The azimuth and elevation
+/// functions are the ones checked against C in RR-5/RR-6.
+#[test]
+fn g03_is_below_the_mask_in_the_c_data() {
+    let line = &read_pos_lines()[0];
+    let rr = geodetic_to_ecef(&[
+        line.latitude.to_radians(),
+        line.longitude.to_radians(),
+        line.height,
+    ]);
+    let pos = ecef_to_geodetic(&rr);
+    let trace = read_trace_extract();
+    let mask = SppOptions::default().elevation_mask;
+    let mut below = Vec::new();
+    for sat in &trace.epochs[0].satellites {
+        let (_, e) = geometric_distance(&sat.rs, &rr).expect("a satellite position");
+        let (_, el) = azimuth_elevation(&pos, &e);
+        println!("G{:02} elevation {:.1} deg", sat.sat, el.to_degrees());
+        if el < mask {
+            below.push(sat.sat);
+        }
+    }
+    assert_eq!(below, vec![MASKED_PRN]);
 }
