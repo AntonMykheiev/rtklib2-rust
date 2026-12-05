@@ -87,7 +87,7 @@ mod tests {
         assert_eq!(geometric_distance(&[0.0, 0.0, 0.0], &rr), None);
         // C: `norm(rs,3)<RE_WGS84` returns -1 (`src/rtkcmn.c:3604`), so a norm of
         // exactly `RE_WGS84` is valid (the square of 6378137 is exact in f64, so
-        // is its root) and the next smaller value is not.
+        // is its root) and `RE_WGS84 - 1e-6` (a smaller value) is not.
         assert!(geometric_distance(&[RE_WGS84, 0.0, 0.0], &[1.0, 0.0, 0.0]).is_some());
         assert_eq!(
             geometric_distance(&[RE_WGS84 - 1e-6, 0.0, 0.0], &[1.0, 0.0, 0.0]),

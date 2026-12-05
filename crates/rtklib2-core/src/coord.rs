@@ -24,12 +24,14 @@ const POLAR_AXIS_R2: f64 = 1e-12;
 /// loop has no limit (`src/rtkcmn.c:2126`); this is the known difference K6 (design,
 /// section 7). It keeps every input from looping without end.
 ///
-/// Why 100 is enough from 52 km outward: each round shrinks the step `z - zk` by a
+/// Why 100 is enough from about 52 km outward: each round shrinks the step `z - zk` by a
 /// factor of at most `e2 * RE_WGS84 / |r|` (the slope of the map of `z`), and the
-/// first step is at most about 42.9 km (`v * e2`, with `v` near `RE_WGS84`). For
-/// `|r|` of 52 km or more the factor is at most about 0.86, so the step is below
-/// `HEIGHT_ITER_TOL` after at most 100 rounds; at the surface the factor is about
-/// 0.0067 and 5 rounds are enough. Nearer to the centre of the Earth the C loop can
+/// first step is at most about 42.9 km (`v * e2` with `v` at most 6399594 m, the
+/// radius of curvature at the pole, gives 42.84 km). For `|r|` of 52.2 km or more
+/// the factor is at most 0.818 (`e2 * RE_WGS84` is 42697.7 m, divided by 52200 m),
+/// and 42.9 km * 0.818^99 is 0.098 mm, below `HEIGHT_ITER_TOL` (0.1 mm), so the C
+/// loop ends within 100 rounds (a derived, sufficient bound). At the surface the
+/// factor is about 0.0067 and 5 rounds are enough. Nearer to the centre of the Earth the C loop can
 /// need many more rounds (about 1300 for `[43000, 0, 1]`) and the result of this
 /// function can differ from C.
 const MAX_HEIGHT_ITER: usize = 100;
@@ -406,7 +408,7 @@ mod tests {
     fn k6_iteration_limit() {
         let same = [
             [-3.5173197701E+06, 4.1316679161E+06, 3.3412651227E+06], // t_coord.c:17
-            [4.5e6, 3.0e6, 4.5e6],   // 6.9e6 m from the centre, 5 rounds
+            [4.5e6, 3.0e6, 4.5e6],   // 7.04e6 m from the centre, 5 rounds
             [30000.0, 0.0, 51961.5], // 60.0 km from the centre
         ];
         for r in same {
