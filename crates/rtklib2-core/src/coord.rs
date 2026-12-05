@@ -20,10 +20,18 @@ const HEIGHT_ITER_TOL: f64 = 1e-4;
 /// C: `1E-12`, `src/rtkcmn.c:2132`.
 const POLAR_AXIS_R2: f64 = 1e-12;
 
-/// Largest number of iterations of `ecef_to_geodetic`. The C loop has no limit;
-/// it ends after about five rounds for any finite input of normal size. The limit
-/// only keeps a huge finite input (where the rounding error of the height is above
-/// `HEIGHT_ITER_TOL`) from looping for ever. Known difference to C.
+/// Largest number of rounds of the height iteration of `ecef_to_geodetic`. The C
+/// loop has no limit (`src/rtkcmn.c:2126`); this is the known difference K6 (design,
+/// section 7). It keeps every input from looping without end.
+///
+/// Why 100 is enough from 52 km outward: each round shrinks the step `z - zk` by a
+/// factor of at most `e2 * RE_WGS84 / |r|` (the slope of the map of `z`), and the
+/// first step is at most about 42.9 km (`v * e2`, with `v` near `RE_WGS84`). For
+/// `|r|` of 52 km or more the factor is at most about 0.86, so the step is below
+/// `HEIGHT_ITER_TOL` after at most 100 rounds; at the surface the factor is about
+/// 0.0067 and 5 rounds are enough. Nearer to the centre of the Earth the C loop can
+/// need many more rounds (about 1300 for `[43000, 0, 1]`) and the result of this
+/// function can differ from C.
 const MAX_HEIGHT_ITER: usize = 100;
 
 /// Eccentricity squared of the WGS84 ellipsoid. C: `e2=FE_WGS84*(2.0-FE_WGS84)`,
@@ -37,7 +45,7 @@ pub(crate) fn dot2(a: &[f64], b: &[f64]) -> f64 {
 
 /// Sum of products in the order of the C `matmul`: starts at 0.0 and adds the
 /// terms one by one. C: `d=0.0; d+=A[..]*B[..]`, `src/rtkcmn.c:1203-1215`.
-fn sum_products(terms: impl Iterator<Item = f64>) -> f64 {
+pub(crate) fn sum_products(terms: impl Iterator<Item = f64>) -> f64 {
     let mut d = 0.0;
     for t in terms {
         d += t;
@@ -46,7 +54,7 @@ fn sum_products(terms: impl Iterator<Item = f64>) -> f64 {
 }
 
 /// Euclidean norm. The sum runs from the last element to the first, as in C:
-/// `norm` and `dot`, `src/rtkcmn.c:1057` and `1071`.
+/// `dot` and `norm`, `src/rtkcmn.c:1057` and `1071`.
 pub(crate) fn norm(a: &[f64]) -> f64 {
     let mut c = 0.0;
     for x in a.iter().rev() {
@@ -65,10 +73,15 @@ pub(crate) fn norm(a: &[f64]) -> f64 {
 /// Input that is not finite gives a result that is not finite; the function does not
 /// panic and always ends.
 ///
+/// Known difference K6: the C loop (`src/rtkcmn.c:2126-2131`) has no limit on the
+/// number of rounds; this function stops after 100 rounds. The result can differ from
+/// C only for points nearer than about 52 km to the centre of the Earth, where no
+/// receiver is. For every other point the result is the one of C.
+///
 /// ```
 /// use rtklib2_core::coord::ecef_to_geodetic;
 ///
-/// // A point near Tokyo (t_coord.c:17 of RTKLIB).
+/// // A point at latitude 31.8 and longitude 130.4 degrees (t_coord.c:17 of RTKLIB).
 /// let pos = ecef_to_geodetic(&[-3.5173197701E+06, 4.1316679161E+06, 3.3412651227E+06]);
 /// assert!((pos[0].to_degrees() - 31.796021375).abs() < 1e-7);
 /// assert!((pos[1].to_degrees() - 130.40799917).abs() < 1e-7);
@@ -180,7 +193,7 @@ pub fn covariance_to_enu(pos: &[f64; 3], p: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::consts::RE_WGS84;
+    use crate::consts::{FE_WGS84, RE_WGS84};
     use std::f64::consts::{FRAC_PI_2, PI};
 
     /// C: `D2R`, `src/rtklib.h:87`.
@@ -357,5 +370,58 @@ mod tests {
         let r = geodetic_to_ecef(&[FRAC_PI_2, 0.0, 0.0]);
         // WGS84 semi-minor axis, NIMA TR8350.2: 6356752.3142 m
         assert!((r[2] - 6356752.3142).abs() < 1e-3);
+    }
+
+    /// The C loop of `ecef2pos` without a round limit (C: `src/rtkcmn.c:2124-2134`),
+    /// written here as a derivation. Returns the position and the number of rounds.
+    /// A cap of one million rounds only keeps the test itself from hanging.
+    fn c_ecef2pos(r: &[f64; 3]) -> ([f64; 3], usize) {
+        let e2 = FE_WGS84 * (2.0 - FE_WGS84);
+        let r2 = r[0] * r[0] + r[1] * r[1];
+        let (mut v, mut z, mut zk, mut rounds) = (RE_WGS84, r[2], 0.0_f64, 0);
+        while (z - zk).abs() >= 1e-4 && rounds < 1_000_000 {
+            zk = z;
+            let sinp = z / (r2 + z * z).sqrt();
+            v = RE_WGS84 / (1.0 - e2 * sinp * sinp).sqrt();
+            z = r[2] + v * e2 * sinp;
+            rounds += 1;
+        }
+        let lat = if r2 > 1e-12 {
+            (z / r2.sqrt()).atan()
+        } else if r[2] > 0.0 {
+            PI / 2.0
+        } else {
+            -PI / 2.0
+        };
+        let lon = if r2 > 1e-12 { r[1].atan2(r[0]) } else { 0.0 };
+        ([lat, lon, (r2 + z * z).sqrt() - v], rounds)
+    }
+
+    /// Known difference K6 (design, section 7): the limit `MAX_HEIGHT_ITER` of rounds.
+    /// Points at the surface and at 60 km from the centre need fewer rounds than the
+    /// limit, so the result is exactly the one of the C loop. The point
+    /// `[43000, 0, 1]` is near the centre; C needs more rounds than the limit there
+    /// and the result differs.
+    #[test]
+    fn k6_iteration_limit() {
+        let same = [
+            [-3.5173197701E+06, 4.1316679161E+06, 3.3412651227E+06], // t_coord.c:17
+            [4.5e6, 3.0e6, 4.5e6],   // 6.9e6 m from the centre, 5 rounds
+            [30000.0, 0.0, 51961.5], // 60.0 km from the centre
+        ];
+        for r in same {
+            let (c, rounds) = c_ecef2pos(&r);
+            assert!(
+                rounds > 0 && rounds < MAX_HEIGHT_ITER,
+                "{r:?}: {rounds} rounds"
+            );
+            assert_eq!(ecef_to_geodetic(&r), c, "{r:?}");
+        }
+        let r = [43000.0, 0.0, 1.0];
+        let (c, rounds) = c_ecef2pos(&r);
+        assert!(rounds > MAX_HEIGHT_ITER, "{rounds} rounds");
+        let rust = ecef_to_geodetic(&r);
+        assert!(rust.iter().all(|x| x.is_finite()));
+        assert_ne!(rust[0], c[0]);
     }
 }

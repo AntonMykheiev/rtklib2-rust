@@ -3,8 +3,8 @@
 //! Broadcast atmosphere models: the Klobuchar ionosphere model and the Saastamoinen
 //! troposphere model with a standard atmosphere.
 //!
-//! A value that is not finite (NaN or infinity) in the input gives a result that is
-//! not finite, or 0 where a guard of the model catches it first; no function panics.
+//! No function panics on input that is not finite (NaN or infinity); the rustdoc of
+//! each function says what such input gives.
 
 use crate::consts::CLIGHT;
 use crate::coord::norm;
@@ -170,9 +170,18 @@ impl Klobuchar {
 /// [`Klobuchar::DEFAULT`] is used.
 ///
 /// C: `ionmodel`, `src/rtkcmn.c:3675`. The result is 0.0 when the height is below
-/// -1000 m or the elevation is not above 0 (`elevation <= 0.0`). A value that is not
-/// finite gives a result that is not finite (an `elevation` of NaN passes the guard
-/// as in C); the function does not panic. The time of week comes from
+/// -1000 m or the elevation is not above 0 (`elevation <= 0.0`).
+///
+/// Input that is not finite, argument by argument (the comparisons with NaN are false
+/// as in C): a height of `-inf` or an elevation of `-inf` gives 0. The height has no
+/// other use, so a height of NaN or `+inf` changes nothing. An elevation of NaN or
+/// `+inf` gives a result that is not finite. A NaN or infinite azimuth, a NaN
+/// latitude or longitude, or a NaN in `beta` makes the phase `x` NaN, so the daytime
+/// test fails and the result is the finite night value `CLIGHT*f*5E-9`. A NaN in
+/// `alpha` makes the amplitude NaN: the result is NaN when the phase is inside the
+/// daytime branch (`|x| < 1.57`) and the night value otherwise. The function does
+/// not panic.
+/// The time of week comes from
 /// [`Time::to_gps_week`]; for a time before the GPS origin it differs from C by whole
 /// weeks, which does not change the local time of day.
 pub fn klobuchar_delay(
@@ -241,9 +250,12 @@ pub fn klobuchar_delay(
 ///
 /// C: `tropmodel`, `src/rtkcmn.c:3778`. The result is 0.0 when the height is below
 /// -100 m or above 10000 m, or the elevation is not above 0 (`elevation <= 0.0`).
-/// A height between -100 m and 0 m is treated as 0 m in the atmosphere. A value that
-/// is not finite gives a result that is not finite (an `elevation` of NaN passes the
-/// guard as in C); the function does not panic.
+/// A height between -100 m and 0 m is treated as 0 m in the atmosphere.
+///
+/// Input that is not finite: a height of `+inf` or `-inf` gives 0 (guard). An
+/// elevation of `-inf` gives 0. A height of NaN, an elevation of NaN or `+inf`, a
+/// latitude that is not finite and a humidity of NaN give NaN (the comparisons with
+/// NaN are false as in C). The function does not panic.
 pub fn saastamoinen_delay(pos: &[f64; 3], elevation: f64, humidity: f64) -> f64 {
     if pos[2] < TROP_MIN_HEIGHT || TROP_MAX_HEIGHT < pos[2] || elevation <= 0.0 {
         return 0.0;
@@ -285,7 +297,7 @@ mod tests {
         Time::from_calendar(ep).unwrap()
     }
 
-    /// t_atmos.c:9-63 utest1, `ionmodel`: 9 values, tolerance 1e-8.
+    /// t_atmos.c:9-58 utest1, `ionmodel`: 9 values, tolerance 1e-8.
     #[test]
     fn utest1_klobuchar_delay() {
         let t1 = cal([2007.0, 1.0, 16.0, 1.0, 0.0, 0.0]); // line 11
@@ -438,6 +450,78 @@ mod tests {
             let _ = saastamoinen_delay(&[a, a, a], a, a);
             let _ = saastamoinen_delay(&[0.5, 0.5, 0.0], 1.0, a);
         }
+        let (nan, inf) = (f64::NAN, f64::INFINITY);
+        let pos = [0.5, 0.5, 0.0];
+        let k = |p: Option<&Klobuchar>, pos: &[f64; 3], az: f64, el: f64| {
+            klobuchar_delay(t, p, pos, az, el)
+        };
+        // night value `CLIGHT * f * 5E-9` for el = 1 rad (C: `src/rtkcmn.c:3705`, `3714`)
+        let night = CLIGHT * (1.0 + 16.0 * (0.53 - 1.0 / PI).powi(3)) * 5e-9;
+        let normal = k(Some(&ion), &pos, 1.0, 1.0);
+        assert!(normal != night && normal.is_finite());
+        for az in [nan, inf, f64::NEG_INFINITY] {
+            assert!((k(Some(&ion), &pos, az, 1.0) - night).abs() < 1e-12);
+        }
+        assert!((k(Some(&ion), &[nan, 0.5, 0.0], 1.0, 1.0) - night).abs() < 1e-12);
+        assert!((k(Some(&ion), &[0.5, nan, 0.0], 1.0, 1.0) - night).abs() < 1e-12);
+        let nan_alpha = Klobuchar {
+            alpha: [nan; 4],
+            beta: ion.beta,
+        };
+        let nan_beta = Klobuchar {
+            alpha: ion.alpha,
+            beta: [nan; 4],
+        };
+        // a NaN amplitude is used by the daytime branch (`|x| < 1.57`): the result is NaN
+        assert!(k(Some(&nan_alpha), &pos, 1.0, 1.0).is_nan());
+        assert!((k(Some(&nan_beta), &pos, 1.0, 1.0) - night).abs() < 1e-12);
+        // height: only the guard uses it
+        assert_eq!(k(Some(&ion), &[0.5, 0.5, f64::NEG_INFINITY], 1.0, 1.0), 0.0);
+        assert_eq!(k(Some(&ion), &[0.5, 0.5, nan], 1.0, 1.0), normal);
+        assert_eq!(k(Some(&ion), &[0.5, 0.5, inf], 1.0, 1.0), normal);
+        // elevation
+        assert_eq!(k(Some(&ion), &pos, 1.0, f64::NEG_INFINITY), 0.0);
+        assert!(!k(Some(&ion), &pos, 1.0, nan).is_finite());
+        assert!(!k(Some(&ion), &pos, 1.0, inf).is_finite());
+        // Saastamoinen
+        let s = |pos: &[f64; 3], el: f64, h: f64| saastamoinen_delay(pos, el, h);
+        assert_eq!(s(&[0.5, 0.5, inf], 1.0, 0.7), 0.0);
+        assert_eq!(s(&[0.5, 0.5, f64::NEG_INFINITY], 1.0, 0.7), 0.0);
+        assert_eq!(s(&pos, f64::NEG_INFINITY, 0.7), 0.0);
+        assert!(s(&[0.5, 0.5, nan], 1.0, 0.7).is_nan());
+        assert!(s(&pos, nan, 0.7).is_nan());
+        assert!(s(&pos, inf, 0.7).is_nan());
+        assert!(s(&[inf, 0.5, 0.0], 1.0, 0.7).is_nan());
+        assert!(s(&pos, 1.0, nan).is_nan());
+    }
+
+    /// The period floor (C: `src/rtkcmn.c:3711`): a period below 72000 s is raised to
+    /// 72000 s. The alpha values are not zero, so the default set is not used (the
+    /// default is chosen only when all eight values are 0, C: `3686`).
+    #[test]
+    fn klobuchar_period_floor() {
+        let t = cal([2007.0, 1.0, 16.0, 1.0, 0.0, 0.0]);
+        let pos = [35.0 * D2R, 140.0 * D2R, 100.0];
+        let alpha = sample_ion().alpha;
+        let delay = |beta: [f64; 4]| {
+            klobuchar_delay(
+                t,
+                Some(&Klobuchar { alpha, beta }),
+                &pos,
+                60.0 * D2R,
+                75.0 * D2R,
+            )
+        };
+        let at_floor = delay([72000.0, 0.0, 0.0, 0.0]);
+        assert_eq!(delay([0.0; 4]), at_floor);
+        assert_eq!(delay([50000.0, 0.0, 0.0, 0.0]), at_floor);
+        // a period above the floor is used as it is
+        assert_ne!(delay([100000.0, 0.0, 0.0, 0.0]), at_floor);
+        // the default set would give another value
+        assert_ne!(
+            klobuchar_delay(t, None, &pos, 60.0 * D2R, 75.0 * D2R),
+            at_floor
+        );
     }
 
     /// Outcome rule 3 (C: `src/rtkcmn.c:3785`): 0 for height -101 m, 10001 m and

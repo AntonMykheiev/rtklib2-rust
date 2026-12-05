@@ -43,8 +43,13 @@ pub fn geometric_distance(rs: &[f64; 3], rr: &[f64; 3]) -> Option<(f64, [f64; 3]
 /// C: `satazel`, `src/rtkcmn.c:3618`. When the height is not above `-RE_WGS84`
 /// the result is `(0.0, PI/2)` for any `e`; the first iteration of the positioning
 /// from the origin depends on it. When the horizontal part of `e` is almost zero
-/// (squared length below `1E-12`) the azimuth is 0. Input that is not finite gives
-/// values that are not finite.
+/// (squared length below `1E-12`) the azimuth is 0.
+///
+/// Input that is not finite: a height of NaN or `-inf` fails the test `height >
+/// -RE_WGS84`, so the result is `(0.0, PI/2)`; such a satellite passes any elevation
+/// mask (as in C). The height has no other use, so a height of `+inf` changes
+/// nothing. A latitude, longitude or vector `e` with a NaN or infinite element gives
+/// an elevation of NaN.
 pub fn azimuth_elevation(pos: &[f64; 3], e: &[f64; 3]) -> (f64, f64) {
     let mut az = 0.0;
     let mut el = FRAC_PI_2;
@@ -80,7 +85,14 @@ mod tests {
         let rr = [RE_WGS84, 0.0, 0.0];
         assert_eq!(geometric_distance(&[1.0e6, 0.0, 0.0], &rr), None);
         assert_eq!(geometric_distance(&[0.0, 0.0, 0.0], &rr), None);
-        assert!(geometric_distance(&[RE_WGS84, 0.0, 1.0], &[1.0, 0.0, 0.0]).is_some());
+        // C: `norm(rs,3)<RE_WGS84` returns -1 (`src/rtkcmn.c:3604`), so a norm of
+        // exactly `RE_WGS84` is valid (the square of 6378137 is exact in f64, so
+        // is its root) and the next smaller value is not.
+        assert!(geometric_distance(&[RE_WGS84, 0.0, 0.0], &[1.0, 0.0, 0.0]).is_some());
+        assert_eq!(
+            geometric_distance(&[RE_WGS84 - 1e-6, 0.0, 0.0], &[1.0, 0.0, 0.0]),
+            None
+        );
         // receiver near the centre is allowed when the satellite is high
         assert!(geometric_distance(&[2.6e7, 0.0, 0.0], &[0.0, 0.0, 0.0]).is_some());
     }
@@ -150,14 +162,30 @@ mod tests {
         assert_eq!(azimuth_elevation(&pos, &[1.0, 0.0, 0.0]), (0.0, FRAC_PI_2));
     }
 
-    /// Bad input must not panic.
+    /// Bad input must not panic. A NaN or `-inf` height gives `(0.0, PI/2)` (C:
+    /// `src/rtkcmn.c:3622`), the height `+inf` is not used further.
     #[test]
     fn not_finite_input_does_not_panic() {
+        let e = [0.0, 1.0, 0.0];
+        assert_eq!(
+            azimuth_elevation(&[0.0, 0.0, f64::NAN], &e),
+            (0.0, FRAC_PI_2)
+        );
+        assert_eq!(
+            azimuth_elevation(&[0.0, 0.0, f64::NEG_INFINITY], &e),
+            (0.0, FRAC_PI_2)
+        );
+        assert_eq!(
+            azimuth_elevation(&[0.0, 0.0, f64::INFINITY], &e),
+            azimuth_elevation(&[0.0, 0.0, 0.0], &e)
+        );
         for a in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let _ = geometric_distance(&[a, a, a], &[a, a, a]);
             let _ = geometric_distance(&[2.6e7, 0.0, 0.0], &[a, a, a]);
             let _ = azimuth_elevation(&[a, a, a], &[a, a, a]);
             let _ = azimuth_elevation(&[0.0, 0.0, 0.0], &[a, a, a]);
+            assert!(azimuth_elevation(&[0.0, 0.0, 0.0], &[a, a, a]).1.is_nan());
+            assert!(azimuth_elevation(&[a, a, 0.0], &[1.0, 0.0, 0.0]).1.is_nan());
         }
     }
 }
