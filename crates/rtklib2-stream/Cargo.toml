@@ -1,0 +1,14 @@
+[package]
+name = "rtklib2-stream"
+description = "Serial ports and other streams for a Rust rewrite of RTKLIB."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serial2 = "0.2.39"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+serial2 = { version = "0.2.39", features = ["unix"] }
