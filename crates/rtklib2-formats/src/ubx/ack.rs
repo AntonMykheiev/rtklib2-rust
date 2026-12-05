@@ -15,6 +15,12 @@ const ID_NAK: u8 = 0x00;
 /// Id of UBX-ACK-ACK (3.9.1).
 const ID_ACK: u8 = 0x01;
 
+/// Byte offset of `clsID` in the payload (3.9.1, 3.9.2).
+const CLS_ID_AT: usize = 0;
+
+/// Byte offset of `msgID` in the payload (3.9.1, 3.9.2).
+const MSG_ID_AT: usize = 1;
+
 /// Size of the payload of both messages: `clsID` and `msgID` (3.9.1, 3.9.2).
 const PAYLOAD_LEN: usize = 2;
 
@@ -40,7 +46,7 @@ pub struct AckNak {
 fn read(id: u8, payload: &[u8]) -> Result<(u8, u8), Error> {
     let fields = Fields::new(CLASS_ACK, id, payload);
     fields.expect_len(PAYLOAD_LEN)?;
-    Ok((fields.u1(0)?, fields.u1(1)?))
+    Ok((fields.u1(CLS_ID_AT)?, fields.u1(MSG_ID_AT)?))
 }
 
 impl Message for AckAck {

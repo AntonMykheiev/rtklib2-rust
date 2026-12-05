@@ -15,7 +15,7 @@ use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::signal::Code;
 
 /// Number that is added to the `svId` of a QZSS satellite to get the C PRN.
-/// C: `prn=svid+(sys==SYS_QZS?192:0)`, `src/rcv/ublox.c:461`.
+/// C: `prn=svid+(sys==SYS_QZS?192:0)`, `src/rcv/ublox.c:464`.
 const QZSS_PRN_OFFSET: u8 = 192;
 
 /// The system of a `gnssId` (1.5.2, table 1). C: `ubx_sys`, `src/rcv/ublox.c:164`.
@@ -37,9 +37,9 @@ pub fn system(gnss_id: u8) -> Option<System> {
 
 /// The satellite of a `gnssId` and an `svId` (1.5.3, table 2).
 ///
-/// QZSS `svId` 1 to 10 is PRN 193 to 202 (`svId` + 192, C `src/rcv/ublox.c:461`). The
+/// QZSS `svId` 1 to 10 is PRN 193 to 202 (`svId` + 192, C `src/rcv/ublox.c:464`). The
 /// PRN of every other system is the `svId`. Returns `None` for an unknown system, for
-/// the unknown GLONASS satellite `svId` 255 (`src/rcv/ublox.c:463`) and for an `svId`
+/// the unknown GLONASS satellite `svId` 255 (`src/rcv/ublox.c:466`) and for an `svId`
 /// outside the PRN range of the system in this library, which is the C range
 /// (`src/rtklib.h:167-245`): GLONASS 28 to 32 and BeiDou 51 to 63 are in table 2 but
 /// not in the C range.
@@ -245,7 +245,7 @@ mod tests {
         }
     }
 
-    /// Rows of C `ubx_sig` (`src/rcv/ublox.c:178-240`) that table 4 does not have.
+    /// Rows of C `ubx_sig` (`src/rcv/ublox.c:178-229`) that table 4 does not have.
     #[test]
     fn signals_only_in_the_c_table() {
         let rows = [

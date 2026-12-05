@@ -15,6 +15,21 @@ const SYNC1: u8 = 0xb5;
 /// Second sync byte of a frame (3.2).
 const SYNC2: u8 = 0x62;
 
+/// Length of the two sync bytes (3.2).
+const SYNC_LEN: usize = 2;
+
+/// Byte offset of the second sync byte in a frame (3.2).
+const SYNC2_AT: usize = 1;
+
+/// Byte offset of the class in a frame (3.2).
+const CLASS_AT: usize = 2;
+
+/// Byte offset of the id in a frame (3.2).
+const ID_AT: usize = 3;
+
+/// Byte offset of the U2 payload length in a frame (3.2).
+const LENGTH_AT: usize = 4;
+
 /// Length of the header: two sync bytes, class, id and the U2 length (3.2).
 const HEADER_LEN: usize = 6;
 
@@ -124,7 +139,7 @@ impl Frame {
         let length = u16::try_from(self.payload.len()).unwrap_or(u16::MAX);
         bytes.extend_from_slice(&length.to_le_bytes());
         bytes.extend_from_slice(&self.payload);
-        let ck = checksum(&bytes[2..]);
+        let ck = checksum(&bytes[CLASS_AT..]);
         bytes.extend_from_slice(&ck);
         bytes
     }
@@ -170,7 +185,9 @@ pub struct ReaderStats {
 ///
 /// A frame starts at 0xb5 0x62. After a length above [`MAX_PAYLOAD`] or a wrong
 /// checksum the reader searches again from the byte after the 0xb5. The C reader
-/// drops the whole frame (`input_ubx`, `src/rcv/ublox.c:1436`). This is a deliberate
+/// drops the 6 header bytes after a length error (`input_ubx`, `src/rcv/ublox.c:1447-1451`,
+/// then `sync_ubx`, 1397-1401, needs a new 0xb5 0x62) and the whole frame after a
+/// checksum error (`decode_ubx`, `src/rcv/ublox.c:1374-1377`). This is a deliberate
 /// difference: a good frame inside the bytes of a false start is not lost.
 ///
 /// A false start with a length that is not above [`MAX_PAYLOAD`] holds the reader
@@ -212,17 +229,20 @@ impl FrameReader {
             };
             self.skip(offset);
             let pending = &self.buf[self.start..];
-            if pending.len() < 2 {
+            if pending.len() < SYNC_LEN {
                 return None;
             }
-            if pending[1] != SYNC2 {
+            if pending[SYNC2_AT] != SYNC2 {
                 self.skip(1);
                 continue;
             }
             if pending.len() < HEADER_LEN {
                 return None;
             }
-            let length = usize::from(u16::from_le_bytes([pending[4], pending[5]]));
+            let length = usize::from(u16::from_le_bytes([
+                pending[LENGTH_AT],
+                pending[LENGTH_AT + 1],
+            ]));
             if length > MAX_PAYLOAD {
                 self.stats.too_long += 1;
                 self.skip(1);
@@ -233,14 +253,14 @@ impl FrameReader {
                 return None;
             }
             let ck_at = total - CHECKSUM_LEN;
-            if checksum(&pending[2..ck_at]) != pending[ck_at..total] {
+            if checksum(&pending[CLASS_AT..ck_at]) != pending[ck_at..total] {
                 self.stats.bad_checksums += 1;
                 self.skip(1);
                 continue;
             }
             let frame = Frame {
-                class: pending[2],
-                id: pending[3],
+                class: pending[CLASS_AT],
+                id: pending[ID_AT],
                 payload: pending[HEADER_LEN..ck_at].to_vec(),
             };
             self.start += total;
@@ -266,8 +286,6 @@ impl FrameReader {
 /// size and gives [`Error::Ubx`] when the field is outside the payload.
 ///
 /// X fields (bit fields) are read as unsigned integers of the same size.
-// Used by the tasks of the later UBX messages (see `ubx/mod.rs`).
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Fields<'a> {
     class: u8,
@@ -275,7 +293,11 @@ pub(crate) struct Fields<'a> {
     data: &'a [u8],
 }
 
-#[allow(dead_code)]
+// Some methods are used only by the tasks of the later UBX messages (see `ubx/mod.rs`).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by the later UBX message tasks")
+)]
 impl<'a> Fields<'a> {
     /// Reader of the payload of message `class`, `id`.
     pub(crate) fn new(class: u8, id: u8, data: &'a [u8]) -> Fields<'a> {
@@ -390,14 +412,19 @@ impl<'a> Fields<'a> {
 }
 
 /// Writer of a payload: little-endian fields one after the other (3.3).
-// Used by the tasks of the later UBX messages (see `ubx/mod.rs`).
-#[allow(dead_code)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by the later UBX message tasks")
+)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PayloadWriter {
     data: Vec<u8>,
 }
 
-#[allow(dead_code)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by the later UBX message tasks")
+)]
 impl PayloadWriter {
     /// A writer with no bytes.
     pub(crate) fn new() -> PayloadWriter {
@@ -520,6 +547,7 @@ mod tests {
         assert_eq!(long.len(), 0x0102 + FRAME_OVERHEAD);
     }
 
+    // Source: 3.2 frame layout and the limit `MAX_PAYLOAD` (C `MAXRAWLEN`, `rtklib.h:289`, minus 8).
     #[test]
     fn new_checks_the_payload_size() {
         assert!(Frame::new(1, 2, vec![0; MAX_PAYLOAD]).is_ok());
@@ -531,6 +559,7 @@ mod tests {
         );
     }
 
+    // Source: C `MAXRAWLEN` 16384 (`src/rtklib.h:289`) minus the 8 frame bytes of 3.2.
     #[test]
     fn max_payload_is_the_c_limit_minus_the_frame() {
         assert_eq!(MAX_PAYLOAD, 16384 - 8);
@@ -546,6 +575,7 @@ mod tests {
         }
     }
 
+    // Source: ticket decision 2 (`decode` gives `None` when class or id differ).
     #[test]
     fn decode_checks_class_and_id() {
         let frame = Frame::new(1, 2, vec![7]).unwrap();
@@ -580,6 +610,7 @@ mod tests {
         (a, b, bytes)
     }
 
+    // Source: ticket decision 4 and acceptance 3 (the result does not depend on the split).
     #[test]
     fn two_frames_one_byte_at_a_time() {
         let (a, b, bytes) = two_frames();
@@ -595,6 +626,7 @@ mod tests {
         assert_eq!(reader.buf.len() - reader.start, 0);
     }
 
+    // Source: ticket decision 4 and acceptance 3 (every split gives the same frames).
     #[test]
     fn two_frames_in_every_split() {
         let (a, b, bytes) = two_frames();
@@ -616,10 +648,16 @@ mod tests {
     const NMEA_LINE: &[u8] = b"$GNGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M*47\r\n";
 
     /// Bytes of the shape of an RTCM 3 frame: 0xD3, 6 bits reserved and a 10-bit
-    /// length (here 4), 4 payload bytes and 3 bytes for the CRC. The reader does not
-    /// read RTCM 3, so the bytes only have to hold no 0xb5.
-    const RTCM_SHAPED: [u8; 10] = [0xd3, 0x00, 0x04, 0x3e, 0xd7, 0xd3, 0x02, 0x11, 0x22, 0x33];
+    /// length (here 4), then bytes that stand for payload and CRC. The reader does
+    /// not read RTCM 3. The bytes hold a lone 0xb5 (index 3, followed by 0x3e) and a
+    /// false start `b5 62 01 02 ff ff` (indexes 6 to 11, length 0xffff above the limit).
+    /// By hand: no byte is part of a frame, so all 15 bytes are skipped, and the false
+    /// start counts `too_long` once; the lone 0xb5 counts nothing but its own byte.
+    const RTCM_SHAPED: [u8; 15] = [
+        0xd3, 0x00, 0x04, 0xb5, 0x3e, 0xd7, 0xb5, 0x62, 0x01, 0x02, 0xff, 0xff, 0x11, 0x22, 0x33,
+    ];
 
+    // Source: ticket decision 4 (bytes outside frames count as `skipped_bytes`).
     #[test]
     fn other_data_between_frames_is_skipped_and_counted() {
         let (a, b, _) = two_frames();
@@ -641,7 +679,7 @@ mod tests {
             assert_eq!(frames, [a.clone(), b.clone()]);
             let stats = reader.stats();
             assert_eq!(stats.skipped_bytes, expected, "chunk {chunk}");
-            assert_eq!((stats.bad_checksums, stats.too_long), (0, 0));
+            assert_eq!((stats.bad_checksums, stats.too_long), (0, 1));
         }
     }
 
@@ -669,6 +707,22 @@ mod tests {
         }
     }
 
+    // Source: C `input_ubx` accepts `U2 + 8 == MAXRAWLEN` (`ublox.c:1448` rejects only `>`),
+    // `MAXRAWLEN` 16384 (`rtklib.h:289`); so a payload of `MAX_PAYLOAD` is a good frame.
+    #[test]
+    fn frame_with_the_largest_payload_is_accepted() {
+        let frame = Frame::new(1, 2, vec![0; MAX_PAYLOAD]).unwrap();
+        let mut reader = FrameReader::new();
+        reader.push(&frame.to_bytes());
+        assert_eq!(reader.next_frame(), Some(frame));
+        let stats = reader.stats();
+        assert_eq!(
+            (stats.frames, stats.too_long, stats.skipped_bytes),
+            (1, 0, 0)
+        );
+    }
+
+    // Source: ticket decision 4 (`too_long`, search again after the 0xb5); C `ublox.c:1448`.
     #[test]
     fn false_start_with_a_length_above_the_limit() {
         let good = Frame::new(0x01, 0x07, vec![9]).unwrap();
@@ -683,6 +737,7 @@ mod tests {
         assert_eq!(stats.bad_checksums, 0);
     }
 
+    // Source: 3.2 and 3.5.2 (a poll has an empty payload); ticket acceptance 3.
     #[test]
     fn empty_push_and_zero_length_payload() {
         let mut reader = FrameReader::new();
@@ -752,6 +807,7 @@ mod tests {
         }
     }
 
+    // Source: 3.3.5 (little-endian field types U1, I1, U2, I2, U4, I4, X); ticket decision 2 (offset checks).
     #[test]
     fn fields_read_little_endian_with_offset_checks() {
         let data = [
@@ -764,7 +820,9 @@ mod tests {
         assert_eq!(f.i2(4).unwrap(), i16::MIN);
         assert_eq!(f.u4(6).unwrap(), 0x1234_5678);
         assert_eq!(f.i4(10).unwrap(), i32::MIN);
+        assert_eq!(f.x1(0).unwrap(), 1);
         assert_eq!(f.x2(2).unwrap(), 0x1234);
+        assert_eq!(f.x4(6).unwrap(), 0x1234_5678);
         assert_eq!(f.bytes(2, 2).unwrap(), [0x34, 0x12]);
         assert!(f.u2(13).is_err());
         assert!(f.u4(usize::MAX).is_err());
@@ -775,6 +833,7 @@ mod tests {
         assert!(f.expect_min_len(15).is_err());
     }
 
+    // Source: 3.3.5 (little-endian field types, IEEE 754 R4 and R8); ticket decision 2.
     #[test]
     fn writer_and_reader_agree() {
         let mut w = PayloadWriter::new();
