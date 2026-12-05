@@ -136,7 +136,10 @@ impl Ephemeris {
     /// without TGD. `time` is the time by the satellite clock (GPS time).
     ///
     /// C: `eph2clk`, `src/ephemeris.c:191`. The order of the operations is the one of
-    /// C. A value that is not finite in `time` or in the clock terms gives a result
+    /// C. The function uses the GPS formula for a record of any system, as C
+    /// `eph2clk` does (it has no test of the system, `src/ephemeris.c:191-207`);
+    /// slice S3 adds the other systems to [`Navigation`], which selects GPS only.
+    /// A value that is not finite in `time` or in the clock terms gives a result
     /// that is not finite; the function does not panic.
     pub fn clock_bias(&self, time: Time) -> f64 {
         let ts = time - self.toc;
@@ -154,11 +157,12 @@ impl Ephemeris {
     /// The clock bias includes the relativity correction and no TGD. The variance
     /// is [`ura_variance`] of `sva`.
     ///
-    /// Gives `None` when `a <= 0` (C writes zeros to the outputs) and for a satellite
-    /// that is not GPS (C uses other constants or other equations there; they are
-    /// not ported yet). When `a` is NaN, C goes on and so does this function: the
-    /// result then holds NaN. The Kepler iteration stops after `MAX_ITER_KEPLER` (30)
-    /// steps, as in C, and goes on with the last value without an error. A NaN or
+    /// Gives `None` when `a <= 0` (C writes zeros to the outputs, `src/ephemeris.c:232`)
+    /// and for a record of a satellite that is not GPS (C uses other constants or
+    /// other equations there): slice S3 adds the other systems here. When `a` is NaN,
+    /// C goes on and so does this function: the result then holds NaN. When the Kepler
+    /// iteration does not converge in `MAX_ITER_KEPLER` (30) steps, the function goes
+    /// on with the last value, as C does (`src/ephemeris.c:245-250`). A NaN or
     /// infinite input gives a result with NaN or infinite values; the function never
     /// panics and always ends.
     pub fn position(&self, time: Time) -> Option<SatPosition> {
@@ -358,14 +362,17 @@ impl Navigation {
     /// the record that was kept before it. Another `iode` keeps the record.
     ///
     /// The Galileo rule of C `cmpeph` and `uniqeph` (the `code` bits as an extra key)
-    /// is not ported, because only GPS is supported in this version. An empty list is
-    /// allowed.
+    /// is not ported (see below). An empty list is allowed.
     ///
-    /// Two small differences from C. C compares `(int)(a.time - b.time)`
-    /// (`src/rtkcmn.c:2961-2962`), which wraps for a time difference of more than
-    /// 2^31 s (about 68 years); this code compares the seconds exactly. C `qsort` is
-    /// not stable; this sort is, so records with equal `ttr`, `toe` and satellite keep
-    /// the order of the input.
+    /// Known difference K9 from C. C `cmpeph` casts the difference of the seconds to
+    /// `int` (`src/rtkcmn.c:2961-2962`), which wraps for a difference of more than
+    /// 2^31 s (about 68 years); this code compares the seconds exactly. C `uniqeph`
+    /// sorts with `qsort` (`src/rtkcmn.c:2978`), which is not stable; this sort is,
+    /// so records with equal `ttr`, `toe` and satellite keep the order of the input.
+    ///
+    /// The Galileo rule of C (the `code` bits as an extra key in `cmpeph`,
+    /// `src/rtkcmn.c:2964-2968`, and in `uniqeph`, `src/rtkcmn.c:2987-2991`) is not
+    /// ported: slice S3 adds the other systems here.
     pub fn new(mut ephemerides: Vec<Ephemeris>, klobuchar: Option<Klobuchar>) -> Navigation {
         ephemerides.sort_by(compare_ephemeris);
         let mut kept: Vec<Ephemeris> = Vec::with_capacity(ephemerides.len());
@@ -1300,8 +1307,9 @@ mod tests {
     /// Selection with real records where the nearest record is not the first record of
     /// the satellite in the file: G03 of `07590920.05n` has `toe` 518400 (file lines
     /// 21 to 28) and 525600 (lines 29 to 36). At tow 523800 the distances are 5400 s
-    /// and 1800 s, so the second record wins (rule of `seleph`,
-    /// `src/ephemeris.c:460-462`; the trace has no such line).
+    /// and 1800 s, so the second record wins. The expected value comes from the rule
+    /// of `seleph` (`src/ephemeris.c:460-462`, the smallest `|toe - time|`), worked out
+    /// by hand; the stored trace ends at 00:59:30 and has no such case.
     #[test]
     fn select_picks_a_later_record_of_the_file() {
         let nav = trace_navigation();
@@ -1309,6 +1317,30 @@ mod tests {
         assert_eq!(eph.toe.to_gps_week().1, 525_600.0);
         let eph = nav.select(gps(3), week_time(520_000.0)).unwrap();
         assert_eq!(eph.toe.to_gps_week().1, 518_400.0);
+    }
+
+    /// Known difference K9, source `cmpeph`, `src/rtkcmn.c:2961-2962`: C returns
+    /// `(int)(q1->ttr.time - q2->ttr.time)`. Record B has `ttr` 4000 weeks after the
+    /// `ttr` of record A: the difference is 4000 * 604800 = 2_419_200_000 s. C
+    /// `cmpeph(B, A)` casts it to `int` and gets 2_419_200_000 - 2^32 =
+    /// -1_875_767_296, so C sorts B before A (and `cmpeph(A, B)` is positive). This
+    /// code compares exactly and sorts A before B. Records C and D have the same
+    /// `ttr`, `toe` and satellite and another `iode`; C `qsort` may swap them (not
+    /// stable), this code keeps the input order (D, then C).
+    #[test]
+    fn k9_sort_is_stable_and_exact() {
+        let toe = week_time(100.0);
+        let far = Time::from_gps_week(1316 + 4000, 0.0).unwrap();
+        let a = plain(5, 1, toe, week_time(0.0));
+        let b = plain(5, 2, toe, far);
+        assert!(far - week_time(0.0) > f64::from(i32::MAX));
+        let nav = Navigation::new(vec![b, a], None);
+        assert_eq!(ids(&nav), vec![1, 2]);
+
+        let c = plain(6, 3, toe, week_time(50.0));
+        let d = plain(6, 4, toe, week_time(50.0));
+        let nav = Navigation::new(vec![d, c], None);
+        assert_eq!(ids(&nav), vec![4, 3]);
     }
 
     /// Source: decision 3 of RR-7: S2 supports GPS only.
