@@ -8,17 +8,69 @@ on:
 permissions:
   contents: read
 
+# Every step runs under bash, also on Windows (the default there is PowerShell).
+defaults:
+  run:
+    shell: bash
+
 jobs:
   check:
-    runs-on: ubuntu-latest
+    name: check (${{ matrix.os }}, ${{ matrix.toolchain }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        # Linux, macOS and Windows, each on x86-64 and on ARM64.
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - macos-latest
+          - macos-15-intel
+          - windows-latest
+          - windows-11-arm
         toolchain: [stable, "1.89"]
+        include:
+          # Android and iOS: a build check only. See the step "Build for Android
+          # or iOS". The targets are a list that the step reads word by word.
+          - os: ubuntu-latest
+            targets: aarch64-linux-android armv7-linux-androideabi
+          - os: macos-latest
+            targets: aarch64-apple-ios
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      # Why: the tests read stored files byte by byte. This step proves that every
+      # tracked file has the same bytes on the runner as in the commit. Without
+      # the file .gitattributes, Git for Windows may turn LF into CR LF on checkout.
+      # The list comes from Git objects, so new test data needs no update here.
+      - name: Check the bytes of the tracked files
+        run: |
+          list=$(git ls-files --format='%(objectname) %(path)')
+          test -n "$list"
+          bad=0
+          while read -r want file; do
+            got=$(git hash-object --no-filters -- "$file")
+            if [ "$got" != "$want" ]; then echo "bytes differ: $file"; bad=1; fi
+          done <<< "$list"
+          exit "$bad"
       - run: rustup toolchain install ${{ matrix.toolchain }} --profile minimal --component rustfmt --component clippy
       - run: rustup default ${{ matrix.toolchain }}
+      # Why: the lines "host:" and "release:" show the system, the CPU type and the
+      # Rust version that this job really used.
+      - run: rustc -vV
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # Why --lib and not "cargo check": "cargo check" stops before code
+      # generation, so it does not prove that the code compiles to machine code of
+      # the target. "cargo build --lib" does, and it does not link, so it needs no
+      # NDK and no Xcode SDK. Tests and binaries are left out, they need a linker.
+      # "Builds for" does NOT prove that an app links with the library, that the
+      # code runs on a device, or that the results are right there. Tests do not
+      # run on Android or iOS.
+      - name: Build for Android or iOS
+        if: matrix.targets
+        run: |
+          for t in ${{ matrix.targets }}; do
+            rustup target add "$t"
+            cargo build --workspace --lib --target "$t"
+          done
