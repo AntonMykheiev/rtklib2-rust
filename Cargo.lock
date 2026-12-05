@@ -164,6 +164,7 @@ dependencies = [
 name = "rtklib2-stream"
 version = "0.1.0"
 dependencies = [
+ "rtklib2-formats",
  "serial2",
 ]
 

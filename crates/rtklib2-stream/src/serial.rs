@@ -10,15 +10,19 @@ use serial2::{CharSize, FlowControl, Parity, StopBits};
 use crate::Error;
 
 /// Default baud rate: the factory value of UART1 of a u-blox F9 receiver
-/// (UBX-22008968 R01, section 6.9.31, CFG-UART1-BAUDRATE and the default table).
-pub const DEFAULT_BAUD_RATE: u32 = 38_400;
+/// (UBX-22008968 R01, section 6.9.31, CFG-UART1-BAUDRATE and Table 107).
+const DEFAULT_BAUD_RATE: u32 = 38_400;
 
 /// Default read timeout. This is a start value that is not tested on a receiver.
-pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_millis(50);
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// Settings of a serial port.
 ///
 /// The frame is fixed: 8 data bits, no parity, 1 stop bit, no flow control.
+///
+/// The default is 38400 baud (the factory value of UART1 of a u-blox F9 receiver,
+/// UBX-22008968 R01, section 6.9.31 and Table 107) and a read timeout of 50 ms (a
+/// start value that is not tested on a receiver).
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct SerialSettings {
@@ -29,6 +33,8 @@ pub struct SerialSettings {
 }
 
 impl Default for SerialSettings {
+    /// 38400 baud (UBX-22008968 R01, section 6.9.31 and Table 107) and a read
+    /// timeout of 50 ms (a start value that is not tested on a receiver).
     fn default() -> Self {
         SerialSettings {
             baud_rate: DEFAULT_BAUD_RATE,
@@ -113,27 +119,31 @@ impl SerialPort {
 
     /// Reads bytes into `buffer` and returns how many were read.
     ///
-    /// Returns `Ok(0)` when the read timeout ends with no data (also when `buffer` is
-    /// empty). Any other error means that the port is gone, for example because the
-    /// USB cable was pulled; the port cannot be used again, and the caller opens it anew.
+    /// - `Ok(n)` with `n > 0`: data.
+    /// - `Ok(0)`: the read timeout ended with no data, or `buffer` is empty, or the
+    ///   wait was interrupted (`ErrorKind::Interrupted`). The caller reads again.
+    /// - End of file (device removed, other end closed; on Windows a broken pipe)
+    ///   is an error of kind `ErrorKind::UnexpectedEof`, never `Ok(0)`.
+    ///
+    /// After any `Err` the port is gone: drop it and open it again.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] when the read fails for a reason other than the timeout.
+    /// Returns [`Error::Io`] for end of file and for every other failure of the read
+    /// except the timeout and the interruption.
     pub fn read(&self, buffer: &mut [u8]) -> Result<usize, Error> {
-        match self.inner.read(buffer) {
-            Ok(count) => Ok(count),
-            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => Ok(0),
-            Err(error) => Err(Error::Io(error)),
-        }
+        map_read_result(buffer.len(), self.inner.read(buffer))
     }
 
     /// Writes all of `bytes`. Writing 0 bytes is `Ok`.
     ///
+    /// The write has a timeout of 3 s (serial2 0.2.39, `src/sys/mod.rs` line 13).
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] when the write fails; then the port is gone, as for
-    /// [`SerialPort::read`].
+    /// Returns [`Error::Io`] when the write fails. A part of the bytes may have been
+    /// sent already (serial2 0.2.39, `src/serial_port.rs` line 225). After an error
+    /// the port is gone, as for [`SerialPort::read`].
     pub fn write_all(&self, bytes: &[u8]) -> Result<(), Error> {
         Ok(self.inner.write_all(bytes)?)
     }
@@ -144,15 +154,71 @@ impl SerialPort {
     }
 }
 
+/// Maps the result of the read of serial2 to the contract of [`SerialPort::read`].
+///
+/// Source (serial2 0.2.39): on unix `read` returns the result of `read(2)` after
+/// `poll`, and a timeout is `ErrorKind::TimedOut` (`src/sys/unix/mod.rs` lines
+/// 246-263), so `Ok(0)` for a non-empty buffer is end of file; on Windows a
+/// `BrokenPipe` of a read is mapped to `Ok(0)` (`src/sys/windows/mod.rs` lines
+/// 235-236 and 385-391). `poll` does not retry EINTR, so `Interrupted` may come.
+fn map_read_result(buffer_len: usize, result: std::io::Result<usize>) -> Result<usize, Error> {
+    use std::io::ErrorKind;
+    match result {
+        Ok(0) if buffer_len > 0 => Err(Error::Io(std::io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "end of file on the serial port",
+        ))),
+        Ok(count) => Ok(count),
+        Err(error) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::Interrupted) => Ok(0),
+        Err(error) => Err(Error::Io(error)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // Source: UBX-22008968 R01, section 6.9.31 and Table 107 (UART1 default 38400
+    // baud); 50 ms is the start value of the task RR-16 and is untested on a receiver.
     #[test]
     fn default_settings() {
         let settings = SerialSettings::default();
         assert_eq!(settings.baud_rate, 38_400);
         assert_eq!(settings.read_timeout, Duration::from_millis(50));
+    }
+
+    // The rustdoc of `SerialPort` claims `Send + Sync` (serial2 0.2.39 `SerialPort`).
+    #[test]
+    fn serial_port_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<SerialPort>();
+    }
+
+    // Hand-made results; source of the cases: serial2 0.2.39
+    // `src/sys/unix/mod.rs` 246-263 and `src/sys/windows/mod.rs` 235-236.
+    #[test]
+    fn map_read_result_cases() {
+        use std::io::{Error as IoError, ErrorKind};
+        // Data.
+        assert!(matches!(map_read_result(8, Ok(5)), Ok(5)));
+        // End of file with a non-empty buffer.
+        match map_read_result(8, Ok(0)) {
+            Err(Error::Io(error)) => assert_eq!(error.kind(), ErrorKind::UnexpectedEof),
+            other => panic!("unexpected {other:?}"),
+        }
+        // Empty buffer.
+        assert!(matches!(map_read_result(0, Ok(0)), Ok(0)));
+        // Timeout and interruption.
+        let timed_out = Err(IoError::from(ErrorKind::TimedOut));
+        assert!(matches!(map_read_result(8, timed_out), Ok(0)));
+        let interrupted = Err(IoError::from(ErrorKind::Interrupted));
+        assert!(matches!(map_read_result(8, interrupted), Ok(0)));
+        // Any other error.
+        let other = Err(IoError::from(ErrorKind::BrokenPipe));
+        match map_read_result(8, other) {
+            Err(Error::Io(error)) => assert_eq!(error.kind(), ErrorKind::BrokenPipe),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]
@@ -182,8 +248,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod pty {
         use std::os::unix::io::AsRawFd;
+        use std::time::Instant;
 
         use super::*;
+
+        /// How long a pty test waits for data or for the error.
+        const DEADLINE: Duration = Duration::from_secs(2);
 
         /// The raw end `a` of a pair, the second end `b` (kept open so that the pair
         /// stays connected), and our port opened on the path of `b`.
@@ -208,18 +278,24 @@ mod tests {
             a.write_all(&sent).unwrap();
             let mut received = Vec::new();
             let mut buffer = [0u8; 64];
+            let start = Instant::now();
             while received.len() < sent.len() {
+                assert!(start.elapsed() < DEADLINE, "data is missing");
                 let count = ours.read(&mut buffer).unwrap();
-                assert!(count > 0, "data is missing");
                 received.extend_from_slice(&buffer[..count]);
             }
             assert_eq!(received, sent);
             // Bytes written by our port are read on the other end.
             ours.write_all(&sent).unwrap();
             let mut received = Vec::new();
+            let start = Instant::now();
             while received.len() < sent.len() {
-                let count = a.read(&mut buffer).unwrap();
-                received.extend_from_slice(&buffer[..count]);
+                assert!(start.elapsed() < DEADLINE, "data is missing");
+                match a.read(&mut buffer) {
+                    Ok(count) => received.extend_from_slice(&buffer[..count]),
+                    Err(error) if error.kind() == std::io::ErrorKind::TimedOut => (),
+                    Err(error) => panic!("read failed: {error}"),
+                }
             }
             assert_eq!(received, sent);
         }
@@ -229,6 +305,30 @@ mod tests {
             let (_a, _b, ours) = open_pair();
             let mut buffer = [0u8; 16];
             assert_eq!(ours.read(&mut buffer).unwrap(), 0);
+        }
+
+        // Source: serial2 0.2.39 `src/sys/unix/mod.rs` 246-263: a hang-up gives
+        // `Ok(0)` from `read(2)` or an OS error such as EIO. Either must reach the
+        // caller as `Err`, never as `Ok(0)` for ever.
+        #[test]
+        fn pty_hang_up_gives_an_error() {
+            let (a, b, ours) = open_pair();
+            drop(a);
+            drop(b);
+            let mut buffer = [0u8; 16];
+            let start = Instant::now();
+            loop {
+                match ours.read(&mut buffer) {
+                    Err(Error::Io(error)) => {
+                        println!("hang-up result: kind {:?}, {error}", error.kind());
+                        break;
+                    }
+                    Ok(count) => {
+                        assert!(start.elapsed() < DEADLINE, "no error after the hang-up");
+                        assert_eq!(count, 0, "no data was sent");
+                    }
+                }
+            }
         }
 
         #[test]

@@ -5,31 +5,25 @@
 
 use std::time::{Duration, Instant};
 
+use rtklib2_formats::ubx::{Frame, FrameReader};
 use rtklib2_stream::serial::{SerialPort, SerialSettings};
 
 /// Name of the environment variable with the path of the receiver port.
 const PORT_VARIABLE: &str = "RTKLIB2_RECEIVER_PORT";
 
-/// UBX-MON-VER poll: sync chars B5 62, class 0A, id 04, length 0, checksum 0E 34
-/// (UBX-22008968 R01, UBX-MON-VER; the bytes got a valid answer on 2026-12-05).
-const MON_VER_POLL: [u8; 8] = [0xB5, 0x62, 0x0A, 0x04, 0x00, 0x00, 0x0E, 0x34];
+/// Class of UBX-MON-VER (UBX-22008968 R01, section 3.14.15).
+const MON_VER_CLASS: u8 = 0x0a;
 
-/// Start of a UBX-MON-VER frame: sync chars, class, id.
-const MON_VER_HEADER: [u8; 4] = [0xB5, 0x62, 0x0A, 0x04];
+/// Message id of UBX-MON-VER (UBX-22008968 R01, section 3.14.15).
+const MON_VER_ID: u8 = 0x04;
 
-/// Bytes of a UBX frame before the payload: 2 sync chars, class, id, 2 length bytes.
-const FRAME_HEAD_LEN: usize = 6;
-
-/// Bytes of the checksum at the end of a UBX frame.
-const FRAME_CHECKSUM_LEN: usize = 2;
-
-/// Size of `swVersion` in UBX-MON-VER (UBX-22008968 R01).
+/// Size of `swVersion` in UBX-MON-VER (UBX-22008968 R01, section 3.14.15.1).
 const SW_VERSION_LEN: usize = 30;
 
-/// Size of `hwVersion` in UBX-MON-VER (UBX-22008968 R01).
+/// Size of `hwVersion` in UBX-MON-VER (UBX-22008968 R01, section 3.14.15.1).
 const HW_VERSION_LEN: usize = 10;
 
-/// Size of one `extension` entry in UBX-MON-VER (UBX-22008968 R01).
+/// Size of one `extension` entry in UBX-MON-VER (UBX-22008968 R01, section 3.14.15.1).
 const EXTENSION_LEN: usize = 30;
 
 /// Hardware version of the ZED-F9P of the operator (epic fact of 2026-12-05).
@@ -50,29 +44,26 @@ fn receiver_mon_ver_poll() {
     let path = std::env::var(PORT_VARIABLE)
         .unwrap_or_else(|_| panic!("set the variable {PORT_VARIABLE} to the receiver port"));
     let port = SerialPort::open(&path, &SerialSettings::default()).expect("open the port");
-    port.write_all(&MON_VER_POLL).expect("write the poll");
+    // The poll is a frame with an empty payload; the codec adds sync chars and checksum.
+    let poll = Frame::poll(MON_VER_CLASS, MON_VER_ID).to_bytes();
+    port.write_all(&poll).expect("write the poll");
 
     let start = Instant::now();
-    let mut data: Vec<u8> = Vec::new();
+    let mut reader = FrameReader::new();
     let mut buffer = [0u8; 512];
-    let mut frame: Option<Vec<u8>> = None;
-    while start.elapsed() < READ_WINDOW && frame.is_none() {
+    let mut answer: Option<Frame> = None;
+    while start.elapsed() < READ_WINDOW && answer.is_none() {
         let count = port.read(&mut buffer).expect("read the port");
-        data.extend_from_slice(&buffer[..count]);
-        if let Some(at) = data
-            .windows(MON_VER_HEADER.len())
-            .position(|w| w == MON_VER_HEADER)
-            && data.len() >= at + FRAME_HEAD_LEN
-        {
-            let length = usize::from(u16::from_le_bytes([data[at + 4], data[at + 5]]));
-            let total = FRAME_HEAD_LEN + length + FRAME_CHECKSUM_LEN;
-            if data.len() >= at + total {
-                frame = Some(data[at..at + total].to_vec());
+        reader.push(&buffer[..count]);
+        while let Some(frame) = reader.next_frame() {
+            if frame.class() == MON_VER_CLASS && frame.id() == MON_VER_ID {
+                answer = Some(frame);
+                break;
             }
         }
     }
-    let frame = frame.expect("no complete MON-VER frame in the read window");
-    let payload = &frame[FRAME_HEAD_LEN..frame.len() - FRAME_CHECKSUM_LEN];
+    let frame = answer.expect("no MON-VER frame in the read window");
+    let payload = frame.payload();
     let fixed = SW_VERSION_LEN + HW_VERSION_LEN;
     assert!(payload.len() >= fixed, "payload length {}", payload.len());
     assert_eq!((payload.len() - fixed) % EXTENSION_LEN, 0);

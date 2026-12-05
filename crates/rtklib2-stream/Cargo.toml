@@ -10,5 +10,8 @@ repository.workspace = true
 [dependencies]
 serial2 = "0.2.39"
 
+[dev-dependencies]
+rtklib2-formats = { path = "../rtklib2-formats", version = "0.1.0" }
+
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 serial2 = { version = "0.2.39", features = ["unix"] }
