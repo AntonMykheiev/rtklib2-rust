@@ -42,6 +42,9 @@ pub const ZEDF9P_20261205_COUNTS: [(&str, usize); 16] = [
     ("N16", 3),
 ];
 
+/// The folder name that every path of the record starts with.
+pub const LOCAL_FOLDER_PREFIX: &str = "testdata-local/";
+
 /// The first and last byte of the printable ASCII range (rule P1).
 const PRINTABLE_FIRST: u8 = 0x20;
 const PRINTABLE_LAST: u8 = 0x7E;
@@ -181,7 +184,11 @@ pub fn parse_local_record(
                     return Err(fail("P7", number, "file needs 4 fields"));
                 }
                 let Some(size) = parse_u64(fields[2]) else {
-                    return Err(fail("P7", number, "size is not a whole number of u64"));
+                    return Err(fail(
+                        "P7",
+                        number,
+                        "size is not a whole number that fits u64",
+                    ));
                 };
                 if !is_sha256_hex(fields[3]) {
                     return Err(fail("P7", number, "hash is not 64 lower case hex digits"));
@@ -206,7 +213,11 @@ pub fn parse_local_record(
                 let mut values = Vec::with_capacity(fields.len() - 2);
                 for field in &fields[2..] {
                     let Some(value) = parse_u64(field) else {
-                        return Err(fail("P9", number, "value is not a whole number of u64"));
+                        return Err(fail(
+                            "P9",
+                            number,
+                            "value is not a whole number that fits u64",
+                        ));
                     };
                     values.push(value);
                 }
@@ -236,8 +247,35 @@ pub fn parse_local_record(
     found.ok_or_else(|| "P10 the text has no block of the wanted set".to_string())
 }
 
+/// The files of a local data set, as the record script of section 10 of
+/// `testdata/reference/commands.txt` writes them: 9 paths from the repository root, in
+/// byte order (the order the record keeps, rule P8). The names come from the set name.
+pub fn data_set_files(set: &str) -> Vec<String> {
+    let reference = format!("{LOCAL_FOLDER_PREFIX}reference/{set}");
+    vec![
+        format!("{reference}.gnav"),
+        format!("{reference}.nav"),
+        format!("{reference}.obs"),
+        format!("{reference}_304.nav"),
+        format!("{reference}_304.obs"),
+        format!("{reference}_304_spp_all.pos"),
+        format!("{reference}_304_spp_gre.pos"),
+        format!("{reference}_spp_gps.pos"),
+        format!("{LOCAL_FOLDER_PREFIX}ubx/{set}.ubx"),
+    ]
+}
+
+/// Panics with the path, the set and the error text. Each caller line is its own
+/// location, so the location that the hook of a local test prints names the rule.
+#[track_caller]
+fn rule_panic(path: &Path, set: &str, error: &str) -> ! {
+    panic!("record {} set {set}: {error}", path.display())
+}
+
 /// Reads and parses the record file. Panics with a text that names the path, the set
-/// and the error text.
+/// and the error text. Each rule id (P1 to P11) panics on a line of its own below, and
+/// a read error and a byte error have lines of their own, so the location of the panic
+/// names the cause.
 pub fn read_local_record(path: &Path, set: &str, counts: &[(&str, usize)]) -> LocalRecord {
     let bytes = std::fs::read(path)
         .unwrap_or_else(|error| panic!("cannot read the record {}: {error}", path.display()));
@@ -247,8 +285,23 @@ pub fn read_local_record(path: &Path, set: &str, counts: &[(&str, usize)]) -> Lo
             path.display()
         )
     });
-    parse_local_record(&text, set, counts)
-        .unwrap_or_else(|error| panic!("record {} set {set}: {error}", path.display()))
+    match parse_local_record(&text, set, counts) {
+        Ok(record) => record,
+        // The rule id is the first word of the error text.
+        Err(error) => match error.split(' ').next().unwrap_or_default() {
+            "P1" => rule_panic(path, set, &error),
+            "P2" => rule_panic(path, set, &error),
+            "P4" => rule_panic(path, set, &error),
+            "P5" => rule_panic(path, set, &error),
+            "P6" => rule_panic(path, set, &error),
+            "P7" => rule_panic(path, set, &error),
+            "P8" => rule_panic(path, set, &error),
+            "P9" => rule_panic(path, set, &error),
+            "P10" => rule_panic(path, set, &error),
+            "P11" => rule_panic(path, set, &error),
+            _ => rule_panic(path, set, &error),
+        },
+    }
 }
 
 impl LocalRecord {

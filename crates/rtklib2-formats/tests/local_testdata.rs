@@ -3,6 +3,8 @@
 //! The helpers are in `tests/common/mod.rs`. The tests give the value of the variable
 //! to `local_testdata_dir_from`, so they change no environment variable and race with
 //! no other test.
+//!
+//! It also tests the reader of the local record file (`tests/local_record/mod.rs`).
 
 mod common;
 mod local_record;
@@ -107,16 +109,15 @@ fn record_error(text: &str) -> String {
         .expect("the text must give an error")
 }
 
-/// The text of a panic of any result.
+/// The text of a panic of any result (`panic_text` is the one owner of the downcasts).
 fn any_panic_text<T>(result: std::thread::Result<T>) -> String {
-    let payload = result.err().expect("the call must panic");
-    if let Some(text) = payload.downcast_ref::<String>() {
-        text.clone()
-    } else if let Some(text) = payload.downcast_ref::<&str>() {
-        (*text).to_string()
-    } else {
-        String::new()
-    }
+    panic_text(result.map(|_| std::path::PathBuf::new()))
+}
+
+/// A path in the temp folder for a made-up record file. The name holds the process id,
+/// so two runs on one machine never use the same file.
+fn temp_record_path(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("rtklib2-made-up-{name}-{}.txt", std::process::id()))
 }
 
 /// Rule R1: a text with comment lines and a block of another set before and after the
@@ -152,6 +153,9 @@ fn record_reader_gives_the_values_of_the_wanted_block() {
     assert_eq!(record.count("A2"), &[7]);
     assert_eq!(record.file_size("p/a"), 12);
     assert_eq!(record.file_size("p/b"), 14);
+    // The values of another block are not in the record.
+    let other = any_panic_text(catch_unwind(|| record.count("Z9").len()));
+    assert!(other.contains("Z9"), "{other}");
     let files: Vec<(&str, u64)> = record.files().collect();
     assert_eq!(files, vec![("p/a", 12), ("p/b", 14)]);
 }
@@ -351,7 +355,7 @@ fn record_reader_missing_id_and_path_panic_with_their_names() {
 /// `read_local_record` panics with the path, the set and the error text.
 #[test]
 fn record_reader_read_panics_with_path_set_and_rule() {
-    let path = std::env::temp_dir().join("rtklib2-made-up-local-record-p2.txt");
+    let path = temp_record_path("rule-p2");
     std::fs::write(&path, "set  w\nend\n").expect("write a temp file");
     let result = catch_unwind(|| {
         local_record::read_local_record(&path, "w", &MADE_UP_TABLE)
@@ -360,12 +364,90 @@ fn record_reader_read_panics_with_path_set_and_rule() {
     });
     std::fs::remove_file(&path).expect("remove the temp file");
     let text = any_panic_text(result);
-    assert!(
-        text.contains("rtklib2-made-up-local-record-p2.txt"),
-        "{text}"
-    );
+    assert!(text.contains("rtklib2-made-up-rule-p2-"), "{text}");
     assert!(text.contains("set w"), "{text}");
     assert!(text.contains("P2 line 1"), "{text}");
+}
+
+/// Each rule id that a parse can give reaches the panic text of `read_local_record`.
+/// (The rule P3 is no error: a comment is skipped.)
+#[test]
+fn record_reader_read_names_each_rule_in_its_panic_text() {
+    let cases = [
+        ("P1", "set w\r\nend\n"),
+        ("P2", "set  w\nend\n"),
+        ("P4", "bogus w\n"),
+        ("P5", "end\n"),
+        ("P6", "set v\nend\nset v\nend\n"),
+        ("P7", "set w\nfile p/a 12\nend\n"),
+        ("P8", "set v\nfile p/b 1 HASH\nfile p/a 1 HASH\nend\n"),
+        ("P9", "set w\ncount A1\nend\n"),
+        ("P10", "set v\nend\n"),
+        ("P11", "set w\nend\n"),
+    ];
+    let hash = made_up_hash();
+    for (rule, text) in cases {
+        let text = text.replace("HASH", &hash);
+        let path = temp_record_path(&format!("each-{rule}"));
+        std::fs::write(&path, text).expect("write a temp file");
+        let result = catch_unwind(|| {
+            local_record::read_local_record(&path, "w", &MADE_UP_TABLE)
+                .count("A1")
+                .len()
+        });
+        std::fs::remove_file(&path).expect("remove the temp file");
+        let panic = any_panic_text(result);
+        assert!(panic.contains(&format!("{rule} ")), "{rule}: {panic}");
+    }
+}
+
+/// A record file that is not ASCII (not even UTF-8) panics with P1 and the path, and
+/// the panic text holds none of its bytes.
+#[test]
+fn record_reader_read_panics_with_p1_for_bytes_that_are_not_utf8() {
+    let path = temp_record_path("not-utf8");
+    std::fs::write(&path, b"set w\n\xff\xfe\nend\n").expect("write a temp file");
+    let result = catch_unwind(|| {
+        local_record::read_local_record(&path, "w", &MADE_UP_TABLE)
+            .count("A1")
+            .len()
+    });
+    std::fs::remove_file(&path).expect("remove the temp file");
+    let text = any_panic_text(result);
+    assert!(text.contains("rtklib2-made-up-not-utf8-"), "{text}");
+    assert!(text.contains("P1 the bytes are not ASCII"), "{text}");
+}
+
+/// The files of a data set: 9 paths from the repository root, named from the set name,
+/// in strictly rising byte order (rule P8), as section 10 of
+/// `testdata/reference/commands.txt` lists them.
+#[test]
+fn record_reader_data_set_files_are_nine_paths_in_byte_order() {
+    let files = local_record::data_set_files("s1");
+    assert_eq!(
+        files,
+        [
+            "testdata-local/reference/s1.gnav",
+            "testdata-local/reference/s1.nav",
+            "testdata-local/reference/s1.obs",
+            "testdata-local/reference/s1_304.nav",
+            "testdata-local/reference/s1_304.obs",
+            "testdata-local/reference/s1_304_spp_all.pos",
+            "testdata-local/reference/s1_304_spp_gre.pos",
+            "testdata-local/reference/s1_spp_gps.pos",
+            "testdata-local/ubx/s1.ubx",
+        ]
+    );
+    assert!(
+        files
+            .windows(2)
+            .all(|pair| pair[0].as_bytes() < pair[1].as_bytes())
+    );
+    assert!(
+        files
+            .iter()
+            .all(|path| path.starts_with(local_record::LOCAL_FOLDER_PREFIX))
+    );
 }
 
 /// The table of the data set `zedf9p_20261205` has the 16 ids with the number of
