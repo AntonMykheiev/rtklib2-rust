@@ -294,9 +294,11 @@ pub(crate) struct Fields<'a> {
 }
 
 // Some methods are used only by the tasks of the later UBX messages (see `ubx/mod.rs`).
+// `allow`, not `expect`: this lint fires on stable 1.100 but not on Rust 1.89 (CI run
+// 47534946401), and an unfulfilled `expect` is an error with `-D warnings`.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "used by the later UBX message tasks")
+    allow(dead_code, reason = "used by the later UBX message tasks")
 )]
 impl<'a> Fields<'a> {
     /// Reader of the payload of message `class`, `id`.
@@ -412,18 +414,22 @@ impl<'a> Fields<'a> {
 }
 
 /// Writer of a payload: little-endian fields one after the other (3.3).
+// `allow`, not `expect`: this lint fires on stable 1.100 but not on Rust 1.89 (CI run
+// 47534946401), and an unfulfilled `expect` is an error with `-D warnings`.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "used by the later UBX message tasks")
+    allow(dead_code, reason = "used by the later UBX message tasks")
 )]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PayloadWriter {
     data: Vec<u8>,
 }
 
+// `allow`, not `expect`: this lint fires on stable 1.100 but not on Rust 1.89 (CI run
+// 47534946401), and an unfulfilled `expect` is an error with `-D warnings`.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "used by the later UBX message tasks")
+    allow(dead_code, reason = "used by the later UBX message tasks")
 )]
 impl PayloadWriter {
     /// A writer with no bytes.
