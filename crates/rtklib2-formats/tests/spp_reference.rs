@@ -12,7 +12,8 @@
 mod common;
 
 use common::{
-    DEVIATION_BOUND, PosDifference, compare_pos_line, read_pos_lines, read_trace_extract, testdata,
+    DEVIATION_BOUND, GDOP_BOUND, POSITION_BOUND, PosDifference, TIME_BOUND, TRACE_TIME_BOUND,
+    compare_pos_line, read_pos_lines, read_trace_extract, testdata,
 };
 use rtklib2_core::Error;
 use rtklib2_core::coord::{ecef_to_geodetic, geodetic_to_ecef};
@@ -23,29 +24,6 @@ use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::signal::Code;
 use rtklib2_core::spp::{Solution, Spp, SppOptions};
 use rtklib2_formats::rinex::{read_nav_file, read_obs_file};
-
-/// Start value of the bound of the time of week (s): the `.pos` file prints 3 decimals
-/// (at most 0.0005); 1e-6 is a float margin. `untested`.
-const TIME_BOUND: f64 = 0.0005 + 1e-6;
-
-/// Bound of one position axis in local metres (m). The `.pos` file prints the latitude
-/// and longitude with 9 decimals and the height with 4 decimals, so a printed value is
-/// off by at most half a print step: 5e-10 deg of latitude is 5.57e-5 m (5e-10 *
-/// PI/180 * RE_WGS84), 5e-10 deg of longitude is 4.55e-5 m at the latitude 35.16 deg
-/// (times its cosine), and 5e-5 m of height. The measured largest differences of this
-/// head are 5.55e-5, 4.53e-5 and 4.98e-5 m (north, east, up), that is the print
-/// rounding. The bound is 1e-4 m, a little below twice the largest print rounding. The
-/// old start value of the record was 0.001 m. `untested`.
-const POSITION_BOUND: f64 = 1e-4;
-
-/// Start value of the bound of the GDOP of a rejected epoch: the trace prints 1
-/// decimal (at most 0.05). `untested`.
-const GDOP_BOUND: f64 = 0.05 + 1e-6;
-
-/// Start value of the bound of the time of day of a rejected epoch (s): the trace
-/// prints the time of the solution with 2 decimals; the receiver clock bias of this
-/// data set is about 5 ms. `untested`.
-const TRACE_TIME_BOUND: f64 = 0.02;
 
 /// Number of epochs of the observation file (trace: 120 `satposs` blocks).
 const EPOCHS: usize = 120;
@@ -430,7 +408,7 @@ fn three_usable_satellites_are_too_few() {
 }
 
 /// Outcome rule 3: a Galileo satellite in the epoch changes nothing (C: `navsys`
-/// removes it before `pntpos`, and the design keeps GPS only in S2). It stands at the
+/// removes it before `pntpos`; the options are the `-sys G` of the S2 run). It stands at the
 /// start, in the middle and at the end, with the PRN of a used GPS satellite (so a
 /// test of the PRN alone would see a duplicate) and with the PRN of the satellite
 /// next to it.
@@ -439,7 +417,12 @@ fn a_galileo_satellite_changes_nothing() {
     let epochs = stored_epochs();
     let nav = stored_nav();
     let epoch = &epochs[0];
-    let reference = solve_first(epoch, &nav).expect("first epoch");
+    let solve_gps_only = |epoch: &ObsEpoch| {
+        let mut options = SppOptions::default();
+        options.systems = vec![System::Gps];
+        Spp::new(options).solve(epoch, &nav)
+    };
+    let reference = solve_gps_only(epoch).expect("first epoch");
     for position in [0, 3, epoch.satellites.len()] {
         for prn in [7, 8, 30] {
             let mut with_galileo = epoch.clone();
@@ -451,7 +434,7 @@ fn a_galileo_satellite_changes_nothing() {
                 },
             );
             assert_eq!(
-                solve_first(&with_galileo, &nav),
+                solve_gps_only(&with_galileo),
                 Ok(reference.clone()),
                 "position {position}, E{prn}"
             );
@@ -463,7 +446,7 @@ fn a_galileo_satellite_changes_nothing() {
         satellite: Satellite::new(System::Galileo, 7).unwrap(),
         signals: vec![signal(Some(21_000_000.0))],
     }];
-    assert_eq!(solve_first(&galileo_only, &nav), Err(Error::NoObservations));
+    assert_eq!(solve_gps_only(&galileo_only), Err(Error::NoObservations));
 }
 
 /// A GPS record without a signal, or without a pseudorange, is not used (C:

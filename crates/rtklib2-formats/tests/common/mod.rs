@@ -517,3 +517,55 @@ pub fn read_uniqgeph_count(relative: &str) -> usize {
         .unwrap_or_else(|| panic!("no uniqgeph line in {}", path.display()));
     uniqgeph_of_line(line)
 }
+
+/// Start value of the bound of the time of week (s): the `.pos` file prints 3 decimals
+/// (at most 0.0005); 1e-6 is a float margin. `untested`.
+pub const TIME_BOUND: f64 = 0.0005 + 1e-6;
+
+/// Bound of one position axis in local metres (m). The `.pos` file prints the latitude
+/// and longitude with 9 decimals and the height with 4 decimals, so a printed value is
+/// off by at most half a print step: 5e-10 deg of latitude is 5.57e-5 m (5e-10 *
+/// PI/180 * RE_WGS84), 5e-10 deg of longitude is 4.55e-5 m at the latitude 35.16 deg
+/// (times its cosine), and 5e-5 m of height. The measured largest differences of this
+/// head are 5.55e-5, 4.53e-5 and 4.98e-5 m (north, east, up), that is the print
+/// rounding. The bound is 1e-4 m, a little below twice the largest print rounding. The
+/// old start value of the record was 0.001 m. `untested`.
+pub const POSITION_BOUND: f64 = 1e-4;
+
+/// Start value of the bound of the GDOP of a rejected epoch: the trace prints 1
+/// decimal (at most 0.05). `untested`.
+pub const GDOP_BOUND: f64 = 0.05 + 1e-6;
+
+/// Start value of the bound of the time of day of a rejected epoch (s): the trace
+/// prints the time of the solution with 2 decimals; the receiver clock bias of this
+/// data set is about 5 ms. `untested`.
+pub const TRACE_TIME_BOUND: f64 = 0.02;
+
+/// Start value of the bound of the transmit time fraction of a line `4 satposs` (s): the
+/// trace prints 9 decimals, so the rounding error is at most 5e-10; 1e-12 is a float margin.
+/// `untested`: the measured difference is printed by the reference test.
+pub const SATPOSS_TIME_BOUND: f64 = 5e-10 + 1e-12;
+
+/// Start value of the bound of a satellite position axis of a line `4 satposs` (m): the
+/// trace prints 3 decimals (at most 0.0005); 1e-6 is a float margin. `untested`.
+pub const SATPOSS_POSITION_BOUND: f64 = 0.0005 + 1e-6;
+
+/// Start value of the bound of the clock bias times 1e9 of a line `4 satposs` (ns): 3
+/// decimals. `untested`.
+pub const SATPOSS_CLOCK_BOUND: f64 = 0.0005 + 1e-6;
+
+/// Start value of the bound of the variance of a line `4 satposs` (m2): 3 decimals.
+/// `untested`.
+pub const SATPOSS_VARIANCE_BOUND: f64 = 0.0005 + 1e-9;
+
+/// Start value of the bound of the clock correction `dt` of a line `4 satposs` (s): 9
+/// decimals. `untested`.
+pub const SATPOSS_DT_BOUND: f64 = 5e-10 + 1e-15;
+
+/// Seconds to nanoseconds (the trace prints `dts` in ns).
+pub const NANO: f64 = 1e9;
+
+/// Bound of the pseudorange difference of a line `4 satposs` (m): the trace prints 3
+/// decimals, so the rounding error is at most 0.0005; 1e-9 is a float margin. `untested`:
+/// the measured difference is printed by the test.
+pub const SATPOSS_PSEUDORANGE_BOUND: f64 = 0.0005 + 1e-9;
