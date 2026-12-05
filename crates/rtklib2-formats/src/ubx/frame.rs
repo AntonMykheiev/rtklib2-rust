@@ -76,6 +76,9 @@ pub trait Message: Sized {
     const CLASS: u8;
     /// Message id (3.2).
     const ID: u8;
+    /// The name of the message in UBX-22008968 R01 without the prefix `UBX-`, for
+    /// example `NAV-PVT`.
+    const NAME: &'static str;
     /// Reads the message from the payload of a frame of this class and id.
     ///
     /// Returns [`Error::Ubx`] when the payload has the wrong size or a field is not
@@ -575,6 +578,7 @@ mod tests {
     impl Message for Probe {
         const CLASS: u8 = 0x01;
         const ID: u8 = 0x02;
+        const NAME: &'static str = "PROBE";
         fn from_payload(payload: &[u8]) -> Result<Probe, Error> {
             Ok(Probe(payload.to_vec()))
         }

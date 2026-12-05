@@ -736,6 +736,7 @@ pub struct ValGet {
 impl Message for ValGet {
     const CLASS: u8 = CLASS_CFG;
     const ID: u8 = ID_VALGET;
+    const NAME: &'static str = "CFG-VALGET";
 
     fn from_payload(payload: &[u8]) -> Result<ValGet, Error> {
         let fields = Fields::new(CLASS_CFG, ID_VALGET, payload);
