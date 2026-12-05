@@ -1,5 +1,72 @@
 //! The main crate of `rtklib2`, a Rust rewrite of RTKLIB.
 //!
-//! This is the crate that users add to their projects. It has no API yet.
+//! This is the crate that users add to their projects. It re-exports the modules of
+//! `rtklib2-core` and `rtklib2-formats`, so one dependency is enough.
+//!
+//! # What it can do now (slice S2)
+//!
+//! - Read a RINEX 2 observation file and a RINEX 2 GPS navigation file
+//!   ([`rinex::read_obs_file`], [`rinex::read_nav_file`]).
+//! - Compute a single point position of each epoch with GPS pseudoranges
+//!   ([`spp::Spp`]).
+//! - Write the solutions as a `.pos` file in the format of RTKLIB
+//!   ([`pos::PosWriter`]).
+//!
+//! The solutions of the stored GPS data set agree with the C program RTKLIB-EX
+//! epoch by epoch within the tolerances of the tests. Other systems, RTK and the other
+//! file formats come in later slices.
+//!
+//! # Errors
+//!
+//! The readers return an error for a line or a field that C skips or reads as 0.0
+//! (known difference K7); use `?` to pass it on. [`CoreError`] is the error of the
+//! engine and [`FormatsError`] is the error of the readers and the writer. An epoch
+//! that has no solution gives an `Err` from [`spp::Spp::solve`]; it is not a failure of
+//! the run, the epoch gets no line in the `.pos` file (as in the C program).
+//!
+//! # Example
+//!
+//! Read the two files, solve every epoch and write a `.pos` file:
+//!
+//! ```no_run
+//! use rtklib2::pos::{PosHeader, PosWriter};
+//! use rtklib2::rinex::{read_nav_file, read_obs_file};
+//! use rtklib2::spp::{Spp, SppOptions};
+//! use std::io::BufWriter;
+//!
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let obs = read_obs_file("rover.05o")?;
+//!     let nav = read_nav_file("brdc.05n")?;
+//!     let (Some(first), Some(last)) = (obs.epochs.first(), obs.epochs.last()) else {
+//!         return Ok(()); // no epoch, nothing to write
+//!     };
+//!
+//!     let header = PosHeader {
+//!         program: "my program".to_string(),
+//!         inputs: vec!["rover.05o".to_string(), "brdc.05n".to_string()],
+//!         first_epoch: first.time,
+//!         last_epoch: last.time,
+//!     };
+//!     let file = BufWriter::new(std::fs::File::create("solution.pos")?);
+//!     let mut writer = PosWriter::new(file, &header)?;
+//!
+//!     // One solver for the whole run: it keeps the last position as the start of the
+//!     // next epoch.
+//!     let mut spp = Spp::new(SppOptions::default());
+//!     for epoch in &obs.epochs {
+//!         match spp.solve(epoch, &nav) {
+//!             Ok(solution) => writer.write(&solution)?,
+//!             Err(_) => {} // this epoch has no solution
+//!         }
+//!     }
+//!     Ok(())
+//! }
+//! ```
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+pub use rtklib2_core::Error as CoreError;
+pub use rtklib2_core::{atmos, consts, coord, ephemeris, geometry, obs, sat, signal, spp, time};
+pub use rtklib2_formats::Error as FormatsError;
+pub use rtklib2_formats::{pos, rinex};
