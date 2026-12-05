@@ -15,4 +15,6 @@ pub mod rinex;
 
 pub mod ubx;
 
+pub mod navmsg;
+
 pub use error::Error;
