@@ -105,7 +105,8 @@ Run spp_gps_0759_trace
   Kept line kinds. Template, unit of each field, and the C source:
   (a) 4 readrnxobs: nobs=<int> stat=<int>
               nobs: the number of satellite records (obsd_t) read from the whole
-              observation file. stat: the return value of the read, a negative value is an error.
+              observation file. stat: the return value of the read, a negative value
+              is an error.
               Source: readrnxobs in src/rinex.c.
   (b) 4 uniqeph: n=<int>
               n: the number of broadcast ephemerides after sort and removal of
@@ -132,19 +133,27 @@ Run spp_gps_0759_trace
               decimals.
               var: the variance of the satellite position and clock, in m2, 3
               decimals.
+              Width of the fields: sat, time, dt and pr have no fixed width. Each of
+              x, y, z of rs has width 13, dts has width 12 and var has width 7, so
+              spaces can stand between "=" and the number, for example
+              "dts=   96721.355". A parser splits on the field names and skips
+              spaces.
               Source: satposs in src/ephemeris.c.
   (e) 2 <hh:mm:ss.ss>: point pos error (<message>)
               The time has no date and 2 decimals. It is the time of the solution
-              (rtk->sol.time), that is the time of the first observation minus the
-              receiver clock bias. So it can differ from teph of the same block.
+              (rtk->sol.time). For a gdop error line (all five lines of this file) it
+              is the time of the first observation minus the receiver clock bias,
+              because the check runs after the estimate converged (sol->time is set
+              in estpos, then valsol is called, src/pntpos.c). So it can differ from
+              teph of the same block.
               Message here: gdop error nv=<int> gdop=<f>. nv: the number of rows of
               the least squares system, that is the used pseudoranges plus one
               constraint row for each system time offset that is not used. gdop: the
               GDOP, 1 decimal; the epoch is rejected when it is above the limit.
               Source: errmsg in src/rtkpos.c, valsol in src/pntpos.c.
   Not stored: <out>/spp_gps_0759.pos.trace, the full trace. It is large and has lines
-              that begin with the seconds since the trace was opened, with 3 decimals,
-              so two runs differ.
+              that have, after the level, the seconds since the trace was opened, with
+              3 decimals, so two runs differ.
               <out>/spp_gps_0759.pos. It is byte equal to the stored spp_gps_0759.pos.
               <out>/spp_gps_0759_events.pos. It has only header lines, as for the
               first run.
