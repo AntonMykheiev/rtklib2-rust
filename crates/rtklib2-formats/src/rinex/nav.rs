@@ -297,20 +297,18 @@ enum Decoded {
 ///
 /// # Records
 ///
-/// A RINEX 2 record starts with the PRN (columns 0 and 1) and the time of clock `toc`
-/// (columns 3 to 21). A RINEX 3 record starts with the satellite id of 3 characters (for
-/// example `E14`) and `toc` in the columns 4 to 22. A RINEX 2 file of type `J` or `L`, and a
-/// RINEX 2 `N` file with the system letter `E` or `J`, has the id too, as C reads it
-/// (`ver>=3.0||sys==SYS_GAL||sys==SYS_QZS`, `src/rinex.c:1421`). Then follow 3 values of 19
-/// columns, and lines of 4 values of 19 columns from the column of `toc` (the exponent letter may
-/// be
-/// `D`). A Kepler record (GPS, Galileo, BeiDou, QZSS, NavIC) has 7 lines of 4 values after
-/// the first line (31 values), a GLONASS record 3 lines (15 values) and, for RINEX 3.05, 4
-/// lines (19 values), an SBAS record 3 lines. A value that is blank, or that starts at or
-/// after the end of its line, is 0.0 (RINEX leaves spare fields and the last values blank,
-/// so a missing fit interval is 0.0). C agrees for a blank value inside the line and for a
-/// value that starts exactly at the end of the line (C reads the line end, `str2num`,
-/// `src/rtkcmn.c:1576`); it differs for a value that starts behind the end of the line
+/// A RINEX 2 record starts with the PRN (columns 0 and 1) and the time of clock `toc` (columns 3 to
+/// 21). A RINEX 3 record starts with the satellite id of 3 characters (for example `E14`) and `toc`
+/// in the columns 4 to 22. A RINEX 2 file of type `J` or `L`, and a RINEX 2 `N` file with the
+/// system letter `E` or `J`, has the id too, as C reads it (`ver>=3.0||sys==SYS_GAL||sys==SYS_QZS`,
+/// `src/rinex.c:1421`). Then follow 3 values of 19 columns, and lines of 4 values of 19 columns
+/// from the column of `toc` (the exponent letter may be `D`). A Kepler record (GPS, Galileo,
+/// BeiDou, QZSS, NavIC) has 7 lines of 4 values after the first line (31 values), a GLONASS record
+/// 3 lines (15 values) and, for RINEX 3.05, 4 lines (19 values), an SBAS record 3 lines. A value
+/// that is blank, or that starts at or after the end of its line, is 0.0 (RINEX leaves spare fields
+/// and the last values blank, so a missing fit interval is 0.0). C agrees for a blank value inside
+/// the line and for a value that starts exactly at the end of the line (C reads the line end,
+/// `str2num`, `src/rtkcmn.c:1576`); it differs for a value that starts behind the end of the line
 /// (known difference K7, below). Lines that are blank between records are skipped.
 ///
 /// The system of a record is the one of its satellite (RINEX 3), or the one of the file
@@ -371,14 +369,14 @@ enum Decoded {
 /// - D10: SBAS records are not kept.
 /// - D11: see [`Navigation::new`]. On the mixed RINEX 3.04 file of one day in `testdata/rinex` of
 ///   the repository C keeps 3010 Kepler records and this reader 3002.
-/// - K5: the satellite id of a record is read with [`Satellite`]'s `FromStr`, which is
-///   stricter than C `satid2no` (`src/rtkcmn.c:475`): an id with a sign or with text after
-///   the number is not a satellite here, and the record is read over; C reads such an id.
-///   `FromStr` is also wider than C: blanks before the system letter are skipped. A RINEX
-///   3 record with the id ` G5` is G05 here. In C `satid2no` gives 0 (`sscanf(id,"%c%d",
-///   &code,&prn)` reads the blank with `%c`, `src/rtkcmn.c:487`) and the record is dropped.
-///   For ` R5` C reads 31 values (`id[0]==' '` selects `SYS_GPS`, `src/rinex.c:1428`)
-///   where this reader reads the GLONASS length. A valid file has no such id.
+/// - K5: the satellite id of a record is read with [`Satellite`]'s `FromStr`, which is stricter
+///   than C `satid2no` (`src/rtkcmn.c:475`): an id with a sign or with text after the number is not
+///   a satellite here, and the record is read over; C reads such an id. `FromStr` is also wider
+///   than C: blanks before the system letter are skipped. A RINEX 3 record with the id ` G5` is G05
+///   here. In C `satid2no` gives 0 (`sscanf(id,"%c%d",&code,&prn)` reads the blank with `%c`,
+///   `src/rtkcmn.c:487`) and the record is dropped. For ` R5` C reads 31 values (`id[0]` is neither
+///   `'S'` nor `'R'`, so `SYS_GPS`, `src/rinex.c:1428`) where this reader reads the GLONASS length.
+///   A valid file has no such id.
 /// - K7: the reader gives an error with the line number where C skips, drops or reads
 ///   0.0:
 ///   - A field that does not parse gives [`Error::Record`] (or [`Error::Header`] in the
@@ -391,16 +389,15 @@ enum Decoded {
 ///     record. A PRN of a RINEX 2 record that is not a number is the same case (C: 0, and
 ///     the record is dropped: `decode_eph` does it for a Kepler record, `src/rinex.c:1207`,
 ///     and `decode_geph` for a GLONASS record, `src/rinex.c:1317-1319`).
-///   - A value that does not fit its type gives [`Error::Record`]: `iode`, `iodc`, `week`,
-///     `code` and `flag` of a Kepler record, the channel, the age and the integer values
-///     of a GLONASS record outside the range of `i32`, a negative or too large `svh`, and
-///     a time (of week or of day) of more than 1e9 s in absolute value (exactly 1e9 s is
-///     accepted, as in C). C casts a double that is out of range to `int`, which is
-///     undefined behavior (`src/rinex.c:1225-1245`, `:1348-1356`), stores a negative `svh`
-///     as it is, and replaces such a time by 0.0 (`gpst2time`, `src/rtkcmn.c:1676`, and
-///     `bdt2time` for BeiDou, `src/rtkcmn.c:1736`). This reader does not clamp or wrap a value of
-///     the file. Only the values that a system
-///     uses are checked: for Galileo value 26 is a group delay and is not an integer.
+///   - A value that does not fit its type gives [`Error::Record`]: `iode`, `iodc`, `week`, `code`
+///     and `flag` of a Kepler record, the channel, the age and the integer values of a GLONASS
+///     record outside the range of `i32`, a negative or too large `svh`, and a time (of week or of
+///     day) of more than 1e9 s in absolute value (exactly 1e9 s is accepted, as in C). C casts a
+///     double that is out of range to `int`, which is undefined behavior (`src/rinex.c:1225-1245`,
+///     `:1348-1356`), stores a negative `svh` as it is, and replaces such a time by 0.0
+///     (`gpst2time`, `src/rtkcmn.c:1676`, and `bdt2time` for BeiDou, `src/rtkcmn.c:1736`). This
+///     reader does not clamp or wrap a value of the file. Only the values that a system uses are
+///     checked: for Galileo value 26 is a group delay and is not an integer.
 ///   - A file that ends inside a record gives [`Error::Record`] with the line number of
 ///     the first line of the record, also for a record that is read over. C drops that
 ///     record without a message: `fgets` fails and `readrnxnavb` returns -1
