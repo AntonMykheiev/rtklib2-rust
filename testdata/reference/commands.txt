@@ -700,3 +700,295 @@ Run glo2_count
               SHA-256 2b21e3738ab95bcb0b66f64e58e954c887b68802ff7ca04790d84b5c96947c29
   Not stored: <out>/glo2.pos (header lines only, no solution line), its events file,
               the full trace and rnx2rtkp.trace in the working folder (delete it).
+
+
+10. Local data set zedf9p_20261205 (local only, Q3)
+
+The files of this section are only in testdata-local/ of the operator's machine. They
+are not in Git (operator decision Q3), and no CI test needs them. This section holds
+only tool data: the build and run commands, the tool versions and hashes, the line
+formats and the commands that count. It holds no number that comes from a local file:
+no size, no hash and no count of the log or of its C output. These numbers are only in
+the local record file (see "Local record file") and in the task record (Jira RR-26).
+This section also holds no position, no line of a local file, no observation,
+ephemeris or ION value, no epoch time and no satellite id.
+
+<name> is zedf9p_20261205.
+
+Input
+  testdata-local/ubx/<name>.ubx, made by the coordinator check of task RR-44 on
+  2026-12-05 with the test receiver_record_raw_log of
+  crates/rtklib2-stream/tests/receiver.rs, for 1200 s. Receiver: u-blox ZED-F9P,
+  firmware HPG 1.32, USB. Only UBX-RXM-RAWX and UBX-RXM-SFRBX frames.
+
+Build of convbin
+  The working folder is the repository root. <ref> and <bin> are as in section 2.
+
+  cc -O2 -ffp-contract=off -w -std=c99 -I<ref>/src -DTRACE -DENAGLO -DENAQZS -DENAGAL -DENACMP -DENAIRN -DNFREQ=4 -DNEXOBS=3 -o <bin>/convbin <ref>/app/consapp/convbin/convbin.c <ref>/src/rtkcmn.c <ref>/src/trace.c <ref>/src/rinex.c <ref>/src/sbas.c <ref>/src/preceph.c <ref>/src/rcvraw.c <ref>/src/convrnx.c <ref>/src/rtcm.c <ref>/src/rtcm2.c <ref>/src/rtcm3.c <ref>/src/rtcm3e.c <ref>/src/pntpos.c <ref>/src/ephemeris.c <ref>/src/ionex.c <ref>/src/rcv/novatel.c <ref>/src/rcv/ublox.c <ref>/src/rcv/crescent.c <ref>/src/rcv/skytraq.c <ref>/src/rcv/javad.c <ref>/src/rcv/nvs.c <ref>/src/rcv/binex.c <ref>/src/rcv/rt17.c <ref>/src/rcv/septentrio.c <ref>/src/rcv/swiftnav.c <ref>/src/rcv/unicore.c <ref>/src/sofa.c -lm
+
+  Sources: the objects of app/consapp/convbin/gcc/makefile, lines 17 to 21, in that
+  order. Defines: line 10 of that makefile. Flags: the same as the build of rnx2rtkp in
+  section 2, not the flags of the makefile (one rule for both programs; the reason of
+  -ffp-contract=off is in section 2). NFREQ=4 and NEXOBS=3 give the slots of a
+  satellite (a signal is kept only when it has a slot, sig_idx in src/rcv/ublox.c).
+  ENAGLO, ENAQZS, ENAGAL, ENACMP and ENAIRN give satellite numbers to these systems.
+  TRACE changes no output file; it stays so that both builds are equal.
+  <bin>/convbin --version prints "convbin RTKLIB EX 2.5.1".
+  Platform: as section 3.
+
+Hashes of the programs
+  SHA-256 of the builds on the platform of section 3, made in the repository root with
+  <ref> written as reference/RTKLIB-EX (any <bin>):
+    convbin   f3f8a280f3ecf7a3c03437656858af64691b9863b7a3c9f53e27286284a46863
+    rnx2rtkp  37730bf756642f3b5dd18504f337b98e60e1fe36113eb1b030f36b27dfa26140
+  rnx2rtkp is the build of section 2. The text of <ref> matters for rnx2rtkp:
+  src/lambda.c lines 42 and 163 put __FILE__, the source path as it is given to cc,
+  into two error messages, so another text of <ref> (for example an absolute path)
+  gives a program with another hash. The messages go to stderr and change no output
+  file, and a run with -p 0 does not reach them (the only caller of lambda is
+  src/rtkpos.c line 1750, in the carrier phase modes). No source file of convbin uses
+  __FILE__.
+
+Runs
+  Date of the runs: 2026-12-05. Platform: as section 3. The working folder is the
+  repository root, and the programs are called by absolute path. <out> is a new empty
+  folder outside the repository. After runs 1 and 2 the 5 RINEX files are copied to
+  testdata-local/reference/. Runs 3 to 5 read these copies by the relative path, so the
+  input paths in the header of the .pos files are the same for every run. Then the 3
+  .pos files are copied. -ro -MULTICODE makes the C decoder take the signal codes of
+  ubx_sig, as ubx::ids::signal of the Rust decoder (src/rcv/ublox.c, decode_rxmrawx).
+
+  1  <bin>/convbin -r ubx -ro -MULTICODE -v 2.11 -od -os -oi -o <out>/<name>.obs -n <out>/<name>.nav -g <out>/<name>.gnav testdata-local/ubx/<name>.ubx
+  2  <bin>/convbin -r ubx -ro -MULTICODE -v 3.04 -od -os -oi -o <out>/<name>_304.obs -n <out>/<name>_304.nav testdata-local/ubx/<name>.ubx
+  3  <bin>/rnx2rtkp -p 0 -sys G -o <out>/<name>_spp_gps.pos testdata-local/reference/<name>.obs testdata-local/reference/<name>.nav
+  4  <bin>/rnx2rtkp -p 0 -sys G,R,E -o <out>/<name>_304_spp_gre.pos testdata-local/reference/<name>_304.obs testdata-local/reference/<name>_304.nav
+  5  <bin>/rnx2rtkp -p 0 -sys G,R,E,J,C -o <out>/<name>_304_spp_all.pos testdata-local/reference/<name>_304.obs testdata-local/reference/<name>_304.nav
+
+  Run 1 writes no SBAS and no Galileo navigation file. Options not used: -trace and -x
+  (a trace file would land in the working folder), -k, -halfc (src/convrnx.c lines
+  1079 to 1081 would change phases), -sortsats (src/convrnx.c lines 1083 to 1085 would
+  change the order of the satellites), and every convbin option for time, frequency,
+  mask and header data.
+  Not stored: <out>/<name>_spp_gps_events.pos, <out>/<name>_304_spp_gre_events.pos and
+  <out>/<name>_304_spp_all_events.pos. rnx2rtkp always writes the header of such a file
+  (src/postpos.c lines 1150 to 1153) and a line only for an epoch with an event time
+  (lines 468 to 474 and 490 to 496). convbin writes an event only after a UBX-TIM-TM2
+  frame (src/rcv/ublox.c line 1351; src/rinex.c lines 2509 to 2511 and 2588 to 2590),
+  and the log has none, so these files hold only header lines.
+
+  Run time in the RINEX files. Every RINEX file of convbin has the time of the run in
+  columns 41 to 60 of its header line "PGM / RUN BY / DATE": the text of timestr_rnx,
+  which takes timeget() (src/rinex.c lines 177 to 186), written with "%-20.20s" at
+  lines 2301 to 2302 (observation file), 2763 to 2764 (navigation file of GPS or of
+  all systems) and 2920 to 2921 (GLONASS navigation file). Two runs give other bytes
+  only there. This command prints a file without these 20 columns of that one line; a
+  check runs it on both files and compares the two outputs with cmp:
+    sed -E '/PGM \/ RUN BY \/ DATE *$/s/^(.{40}).{20}/\1/' <file>
+  The .pos files have no run time and are compared with cmp as they are.
+
+  GPS week. convbin sets the week of a GPS ephemeris with adjgpsweek (src/rcvraw.c line
+  1084; src/rtkcmn.c lines 2029 to 2035), which uses the clock of the computer. The day
+  in the name, 2026-12-05, is in GPS week 2447. A run gives week 2447 when the clock of
+  the computer is in GPS week 2446 to 3469 (2026-11-22 to 2046-07-07; computed with the
+  formula of adjgpsweek). A run outside this window can give other bytes.
+
+Local record file
+  testdata-local/reference/local-record.txt holds the numbers of the local files: the
+  size and the SHA-256 of each file and the result of each count. It is ignored by Git
+  (/testdata-local/ in .gitignore) and is only on the operator's machine. Only the
+  script below writes the block of this data set; nobody types it. The file is a list
+  of blocks; a later local data set appends its own block (>>) with its own script.
+
+  Format: ASCII, LF line ends, one blank between fields, no empty line.
+    # <text>                     a comment line
+    set <name>                   starts the block of a data set; each name once
+    file <path> <size> <sha256>  one local file: the path from the repository root,
+                                 the size in bytes, the SHA-256 in 64 lower case hex
+                                 digits; sorted by path in byte order
+    count <id> <n> ...           the result of count <id>: one or more whole numbers
+    end                          ends the block
+
+  Counts of this data set (the systems always in the order G R E S J C I):
+    N01  epoch lines of the 2.11 and of the 3.04 observation file ((a), (c))
+    N02  satellite codes in the epoch lines of the 2.11 observation file, per system;
+         one code is one satellite record, because the data lines have only digits,
+         ".", "-" and blanks ((b)) and no event record is written (see "Not stored")
+    N03  satellite record lines of the 3.04 observation file, per system ((d))
+    N04  observation types of the 2.11 header (one list for all systems)
+    N05  observation types of the 3.04 header, per system
+    N06  whole 8-line records and lines left over in the 2.11 GPS navigation file ((f))
+    N07  whole 4-line records and lines left over in the 2.11 GLONASS file ((g))
+    N08  records of the 3.04 navigation file, per system ((h))
+    N09  lines "ION ALPHA" and "ION BETA" of the 2.11 GPS navigation file ((e))
+    N10  lines "IONOSPHERIC CORR" of the 3.04 navigation file with GPSA, GPSB, GAL,
+         QZSA, QZSB, BDSA, BDSB, IRNA and IRNB in columns 1 to 4 ((e))
+    N11  solution lines of runs 3, 4 and 5
+    N12  epochs of the input of runs 3, 4 and 5 without a solution line
+    N13  solution lines of run 3 with Q = 1, 2, 3, 4, 5, 6 and 7 (src/rtklib.h lines
+         409 to 415); Q is field 6 ((i))
+    N14  the same for run 4
+    N15  the same for run 5
+    N16  all satellite codes of the 2.11 observation file, all record lines of the
+         3.04 observation file and all records of the 3.04 navigation file; they
+         equal the sums of N02, N03 and N08
+
+  Run the script in the root of the main checkout (the only checkout with
+  testdata-local/) in a POSIX shell on the platform of section 3:
+    sh <script> > testdata-local/reference/local-record.txt
+  The script is the text between the two marker lines. No tool of the repository is
+  used. The ION lines are counted, not read. The .pos solution lines end with CR LF;
+  '^[^%]' takes every line that does not start with %.
+
+  --- begin of the record script ---
+  N=zedf9p_20261205
+  F=testdata-local/reference/$N
+  P3=${F}_spp_gps.pos; P4=${F}_304_spp_gre.pos; P5=${F}_304_spp_all.pos
+  SYS="G R E S J C I"
+  ION="GPSA GPSB GAL QZSA QZSB BDSA BDSB IRNA IRNB"
+  body() { awk '/END OF HEADER/{b=1;next} b' "$1"; }
+  lines() { wc -l | tr -d ' '; }
+  each() { fn=$1; shift; for s in "$@"; do printf ' %s' "$($fn $s)"; done; }
+  codes2() { body $F.obs | grep -o "$1[0-9][0-9]" | lines; }
+  recs3() { body ${F}_304.obs | grep -c "^$1"; }
+  types3() { awk -v s="$1" '/SYS \/ # \/ OBS TYPES/&&substr($0,1,1)==s{n=$2} END{print n+0}' ${F}_304.obs; }
+  navs3() { body ${F}_304.nav | grep -c "^$1"; }
+  ion3() { grep -c "^$1 .*IONOSPHERIC CORR" ${F}_304.nav; }
+  e2() { body $F.obs | grep -cE '^( [ 0-9][0-9]){6}\.[0-9]{7} '; }
+  e3() { body ${F}_304.obs | grep -c '^>'; }
+  sol() { grep -c '^[^%]' "$1"; }
+  q() { awk '!/^%/{n[$6]++} END{for(k=1;k<=7;k++) printf " %d",n[k]+0}' "$1"; }
+  echo "set $N"
+  for f in $F.gnav $F.nav $F.obs ${F}_304.nav ${F}_304.obs $P5 $P4 $P3 \
+      testdata-local/ubx/$N.ubx; do
+    echo "file $f $(wc -c < $f | tr -d ' ') $(shasum -a 256 $f | cut -c1-64)"
+  done
+  echo "count N01 $(e2) $(e3)"
+  echo "count N02$(each codes2 $SYS)"
+  echo "count N03$(each recs3 $SYS)"
+  echo "count N04 $(awk '/# \/ TYPES OF OBSERV/{n=$1; exit} END{print n+0}' $F.obs)"
+  echo "count N05$(each types3 $SYS)"
+  echo "count N06 $(( $(body $F.nav | lines) / 8 )) $(( $(body $F.nav | lines) % 8 ))"
+  echo "count N07 $(( $(body $F.gnav | lines) / 4 )) $(( $(body $F.gnav | lines) % 4 ))"
+  echo "count N08$(each navs3 $SYS)"
+  echo "count N09 $(grep -c 'ION ALPHA' $F.nav) $(grep -c 'ION BETA' $F.nav)"
+  echo "count N10$(each ion3 $ION)"
+  echo "count N11 $(sol $P3) $(sol $P4) $(sol $P5)"
+  echo "count N12 $(( $(e2) - $(sol $P3) )) $(( $(e3) - $(sol $P4) )) $(( $(e3) - $(sol $P5) ))"
+  echo "count N13$(q $P3)"
+  echo "count N14$(q $P4)"
+  echo "count N15$(q $P5)"
+  echo "count N16 $(body $F.obs | grep -oE '[A-Z][0-9][0-9]' | lines) $(body ${F}_304.obs | grep -vc '^>') $(body ${F}_304.nav | grep -c '^[A-Z]')"
+  echo "end"
+  --- end of the record script ---
+
+Parse templates (line kinds that tests read)
+  All C lines are in src/rinex.c at the reference commit unless said otherwise. A
+  column is a character position in the line, counted from 1. The time of the
+  observation epochs is GPS time (obs[0].time, line 2481, rounded to 7 decimals).
+
+  (a) 2.11 observation epoch line (lines 2512 to 2518). Format " %02d %02.0f %02.0f
+      %02.0f %02.0f %010.7f  %d%3d" in columns 1 to 32: year of the century, month,
+      day, hour, minute, second with 7 decimals (columns 17 to 26), the event flag in
+      column 29 (always 0: line 2514 writes the constant 0), the number of satellites
+      in columns 30 to 32. Then the satellite codes from column 33, 3 columns each
+      ("%-3s": the system letter and 2 digits), 12 on a line; after 12 codes a new
+      line starts with 32 blanks (line 2516). There is no receiver clock offset.
+  (b) 2.11 observation data lines (lines 2538 to 2571 and 2593; outrnxobsf, lines 2357
+      to 2372). For each satellite, in the order of the codes, the observation types
+      of the header line "# / TYPES OF OBSERV" in that order, 5 fields on a line: a new
+      line starts before the types 1, 6, 11 and so on (line 2541), so a satellite has
+      ceil(n/5) lines for n types. A field has 16 columns. Columns 1 to 14: "%14.3f"
+      of fmod(value, 1e9), or 14 blanks when the value is 0 (line 2360) or the
+      satellite has no value of the type (line 2546). Column 15: the LLI digit
+      lli & 7 (LLI_SLIP 1, LLI_HALFC 2, LLI_BOCTRK 4; src/rtklib.h lines 528 to 530),
+      or a blank for 0 (lines 2365 to 2369); only a phase (L) field passes the LLI
+      (line 2565); C, D and S fields pass -1 (lines 2559, 2568 and 2569), so a blank.
+      Column 16: the standard deviation digit, a blank when it is 0 (line 2371); in
+      these runs it is always 0 (lines 2558 and 2564 give 0, because the decoder sets
+      the deviations to 0 without the receiver option -RCVSTDS, src/rcv/ublox.c lines
+      536 to 537). Units: C is the pseudorange in m, L the phase in cycles, D the
+      Doppler in Hz, S the signal strength in dBHz.
+  (c) 3.04 observation epoch line (lines 2521 to 2522). Format "> %04.0f %02.0f %02.0f
+      %02.0f %02.0f %010.7f  %d%3d%21s": year in columns 3 to 6, month, day, hour,
+      minute, second with 7 decimals in columns 20 to 29, the event flag in column 32
+      (always 0), the number of satellites in columns 33 to 35, then 21 blanks. There
+      is no receiver clock offset.
+  (d) 3.04 observation record lines (lines 2534 and 2585). One line per satellite: the
+      code "%-3s" in columns 1 to 3, with no blank after it, then one field of (b) for
+      each type of its system in the header lines "SYS / # / OBS TYPES", in that
+      order: field k is in columns 4+16(k-1) to 19+16(k-1). A type without a value is
+      16 blanks.
+  (e) ION lines (out_iono_sys, lines 2608 to 2625; outnavf_n, lines 2596 to 2602). A
+      value is a blank, the sign (a blank or "-"), ".", n digits, the letter D (NAVEXP,
+      line 126) and the exponent with its sign and 2 digits ("%+03.0f"); it means 0.d
+      to d times 10 to the exponent. ION values have n = 4: 4 significant digits, not
+      the form %12.4E. Each ION value has one more blank before it (line 2620), so it
+      takes 12 columns.
+      2.11 GPS navigation file (called at line 2632): the line "ION ALPHA" with the 4
+      alpha values and the line "ION BETA" with the 4 beta values. Columns 1 and 2 are
+      blank, value k is in columns 3+12(k-1) to 14+12(k-1), and the label starts at
+      column 61. Both lines are left out only when all 8 values are 0 (line 2614 with
+      n = 8 from line 2632); else both are written.
+      3.04 navigation file: lines with the label "IONOSPHERIC CORR" from column 61.
+      Columns 1 to 4 hold "GPSA", "GPSB", "GAL ", "QZSA", "QZSB", "BDSA", "BDSB",
+      "IRNA" or "IRNB", and column 5 is blank (lines 2617 to 2618); value k is in
+      columns 6+12(k-1) to 17+12(k-1); GAL has 3 values (line 2636). The lines of a
+      system are left out when all its values are 0 (line 2614).
+      When the rounded digits of a value are 10 to the power n, "%0*.0f" (line 2600)
+      prints n+1 digits, and every later column of that line moves 1 to the right. So a
+      reader splits a value line at blanks, not at fixed columns; values never touch,
+      because each value starts with a blank.
+  (f) 2.11 GPS navigation record (outrnxnavb, lines 2807 to 2894). 8 lines. Line 1:
+      "%2d %02d %02.0f %02.0f %02.0f %02.0f %04.1f" in columns 1 to 22 (PRN; year of
+      the century, month, day, hour, minute and second of toc in GPS time), then 3
+      values. Lines 2 to 8 start with 3 blanks (line 2810) and hold 4 values; line 8
+      holds 2. A value has the form of (e) with n = 12 (outnavf, lines 2603 to 2606)
+      and takes 19 columns: value k is in columns 23+19(k-1) to 41+19(k-1) on line 1
+      and in columns 4+19(k-1) to 22+19(k-1) on lines 2 to 8, unless an earlier value
+      of the line has 13 digits (see (e)). The values (fields of eph_t, src/rtklib.h
+      lines 653 to 677, with their units there; lines 2815 to 2893):
+        line 1: f0, f1, f2;
+        line 2: iode, crs, deln, M0;
+        line 3: cuc, e, cus, sqrt(A);
+        line 4: toes, cic, OMG0, cis;
+        line 5: i0, crc, omg, OMGd;
+        line 6: idot, code, week, flag;
+        line 7: the URA in m (uravalue of sva), svh, tgd[0], iodc;
+        line 8: the transmission time in s of the week of week (line 2880), fit.
+  (g) 2.11 GLONASS navigation record (outrnxgnavb, lines 2948 to 2988). 4 lines. Line
+      1 as line 1 of (f), with the slot number and the time toe in UTC (line 2953; not
+      GPS time), then -taun (s), gamn and the time of frame tof as the second of the
+      day in UTC (lines 2950 to 2951). Lines 2 to 4 start with 3 blanks and hold 4
+      values (fields of geph_t, src/rtklib.h lines 679 to 693):
+        line 2: x position (km), x velocity (km/s), x acceleration (km/s2), and the
+          health svh & 1, only the bit Bn (line 2975);
+        line 3: the same for y, then the frequency number frq;
+        line 4: the same for z, then the age of operation age.
+  (h) 3.04 navigation file (one file for all systems). Line 1 of a record: the code
+      "%-3s" in columns 1 to 3, a blank, the time "%04.0f %02.0f %02.0f %02.0f %02.0f
+      %02.0f" (year, month, day, hour, minute, second) in columns 5 to 23, then 3
+      values in columns 24+19(k-1) to 42+19(k-1). The next lines start with 4 blanks
+      and hold 4 values in columns 5+19(k-1) to 23+19(k-1). The form of a value and
+      the note on 13 digits are as in (f). The writers:
+        GPS, Galileo, QZSS, BeiDou and NavIC (outrnxnavb, lines 2799 to 2894): 8
+          lines with the values of (f), with these differences (lines 2847 to 2893):
+          Galileo has 0 in place of flag, the SISA in m (sisa_value of sva) in place
+          of the URA, tgd[1] in place of iodc and 0 in place of fit; BeiDou has 0 in
+          place of flag, tgd[1] in place of iodc and iodc (AODC) in place of fit;
+          QZSS has 1 in place of fit when fit is above 2, else 0 (line 2886); NavIC
+          has 0 in place of flag, iodc and fit. The time of line 1 is GPS time, for
+          BeiDou BDT (line 2797); the BeiDou transmission time is in BDT (line 2878).
+        GLONASS (outrnxgnavb, lines 2961 to 2988): 4 lines (5 for version 3.05 and
+          later, line 2989) with the values of (g), but the time of frame is the
+          second of the week in UTC (line 2950). The time of line 1 is UTC (line 2953).
+        SBAS (outrnxhnavb, lines 3058 to 3086): 4 lines. Line 1: the time t0 in GPS
+          time (line 3051; src/rtklib.h line 715), af0 (s), af1 (s/s) and the time of
+          message tof as the second of the GPS week (line 3066). Lines 2 to 4:
+          position (km), velocity (km/s) and acceleration (km/s2) of x, y and z, then
+          svh on line 2, the URA in m (uravalue of sva) on line 3 and 0 on line 4
+          (lines 3069 to 3084).
+  (i) The .pos files. The lines that start with % are the header; it has two
+      "% inp file" lines with the paths of the run command. Each solution line has the
+      15 fields of the list in section 9 (week, tow, latitude, longitude, height, Q,
+      ns, sdn, sde, sdu, sdne, sdeu, sdun, age, ratio), as the runs of sections 6 and
+      9. The time is GPS time.
