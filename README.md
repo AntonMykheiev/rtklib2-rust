@@ -43,9 +43,10 @@ Start it with `cargo run -p rtklib2-gui --release`. It needs Rust 1.95 or newer.
 The program is built and its tests run on Linux, macOS and Windows, each on x86-64
 and ARM64. It was tried with a u-blox ZED-F9P (HPG 1.32) over USB on macOS: the
 connection, the fix and sky views, the dashboard and device views, and the
-recording of the bytes. The configuration screen has been checked by unit tests
-only so far; it has not been tried on a receiver. No other receiver and no other
-system with a receiver was checked.
+recording of the bytes. The configuration screen is checked by unit tests. Its
+writes to the BBR and Flash layers, the return to defaults and the resets have not
+been tried on a receiver. No other receiver and no other system with a receiver was
+checked.
 
 ## License
 
