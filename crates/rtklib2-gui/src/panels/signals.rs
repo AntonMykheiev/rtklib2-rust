@@ -4,14 +4,14 @@
 use std::time::Instant;
 
 use eframe::egui;
-use egui_plot::{Bar, BarChart, Plot};
+use egui_plot::{Bar, BarChart};
 use rtklib2_core::sat::System;
 use rtklib2_formats::ubx::Message;
 use rtklib2_formats::ubx::nav_sat::{CorrectionSource, IonoModel, NavSig, SignalInfo};
 
 use super::{
-    STALE_COLOR, health_text, not_listed_text, quality_text, satellite_label, system_color,
-    system_of, value_label, yes_no,
+    STALE_COLOR, fixed_plot, health_text, not_listed_text, quality_text, satellite_label,
+    system_color, system_of, value_label, yes_no,
 };
 use crate::message::Latest;
 
@@ -153,12 +153,8 @@ fn chart(ui: &mut egui::Ui, specs: &[BarSpec], stale: bool) {
         })
         .collect();
     let labels = specs.to_vec();
-    Plot::new("signal_chart")
+    fixed_plot("signal_chart")
         .height(CHART_HEIGHT)
-        .allow_zoom(false)
-        .allow_drag(false)
-        .allow_scroll(false)
-        .allow_boxed_zoom(false)
         .show_grid([false, true])
         .include_y(0.0)
         .include_y(CHART_TOP_DBHZ)

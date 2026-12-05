@@ -11,10 +11,13 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use rtklib2_formats::ubx::Frame;
 use rtklib2_formats::ubx::cfg::{AckOutcome, DEFAULT_ACK_TIMEOUT};
+use rtklib2_formats::ubx::mon::MonVer;
 
+use crate::history::{History, Reference};
 use crate::message::{Decoded, LiveData, MessageCounts, version_text};
 use crate::panels::connection::{Action, ConnectionPanel, ConnectionView};
-use crate::panels::{fix, messages, signals, sky};
+use crate::panels::dashboard::{self, START_REFERENCE};
+use crate::panels::{device, fix, messages, signals, sky};
 use crate::session::{
     AckReport, Command, Event, SessionHandle, StreamStats, gui_messages_frame,
     raw_measurements_frame,
@@ -45,8 +48,8 @@ pub(crate) struct Model {
     pub(crate) connected: bool,
     /// Text of the status bar.
     pub(crate) status: String,
-    /// Module, firmware and protocol version, after the answer to the poll.
-    pub(crate) version: Option<String>,
+    /// The answer to the version poll.
+    pub(crate) mon_ver: Option<MonVer>,
     /// Counts of the messages.
     pub(crate) counts: MessageCounts,
     /// The last counters of the stream.
@@ -55,8 +58,13 @@ pub(crate) struct Model {
     pub(crate) recording: Option<PathBuf>,
     /// Bytes written to the recording file.
     pub(crate) recorded_bytes: u64,
-    /// The newest messages that the fix, sky and signal panels show.
+    /// The newest messages that the fix, sky, signal and device panels show; the
+    /// dashboard reads the history, which `apply` fills from them.
     pub(crate) live: LiveData,
+    /// The samples that the dashboard plots; one history for each connection.
+    pub(crate) history: History,
+    /// When the connection ended; `None` while it lives or before the first one.
+    ended_at: Option<Instant>,
     /// What each queued CFG frame is for, in the order of the send queue. Every CFG
     /// frame of the program gets one answer, so each `Event::Ack` takes the first.
     queued_writes: VecDeque<&'static str>,
@@ -68,12 +76,14 @@ impl Model {
         Model {
             connected: false,
             status: STATUS_NOT_CONNECTED.to_owned(),
-            version: None,
+            mon_ver: None,
             counts: MessageCounts::default(),
             stats: None,
             recording: None,
             recorded_bytes: 0,
             live: LiveData::default(),
+            history: History::default(),
+            ended_at: None,
             queued_writes: VecDeque::new(),
         }
     }
@@ -113,6 +123,22 @@ impl Model {
         self.status = format!("Opening {path} ...");
     }
 
+    /// Notes that the connection ended at `at`.
+    pub(crate) fn mark_ended(&mut self, at: Instant) {
+        self.ended_at = Some(at);
+    }
+
+    /// True after the connection has ended.
+    pub(crate) fn has_ended(&self) -> bool {
+        self.ended_at.is_some()
+    }
+
+    /// The time that the panels show: the time of the disconnect after a disconnect, so
+    /// that the values stop there, else `now`.
+    pub(crate) fn view_time(&self, now: Instant) -> Instant {
+        self.ended_at.unwrap_or(now)
+    }
+
     /// The connection thread ended without a last event.
     pub(crate) fn thread_ended(&mut self) {
         self.connected = false;
@@ -128,10 +154,11 @@ impl Model {
                 let (class, id) = decoded.class_id();
                 self.counts.record(class, id, at);
                 let Some(decoded) = self.live.take(decoded, at) else {
+                    self.history.observe(&self.live);
                     return false;
                 };
                 match decoded {
-                    Decoded::MonVer(ver) => self.version = Some(version_text(&ver)),
+                    Decoded::MonVer(ver) => self.mon_ver = Some(ver),
                     Decoded::AckNak(nak) => {
                         self.status = format!(
                             "The receiver rejected message 0x{:02x} 0x{:02x}",
@@ -222,14 +249,20 @@ enum View {
     Receiver,
     /// The signal panel.
     Signals,
+    /// The plots over time.
+    Dashboard,
+    /// The version and the RF part.
+    Device,
     /// The message table.
     Messages,
 }
 
 impl View {
-    const ALL: [(View, &'static str); 3] = [
+    const ALL: [(View, &'static str); 5] = [
         (View::Receiver, "Fix and sky"),
         (View::Signals, "Signals"),
+        (View::Dashboard, "Dashboard"),
+        (View::Device, "Device"),
         (View::Messages, "Messages"),
     ];
 }
@@ -240,6 +273,7 @@ pub(crate) struct App {
     connection: ConnectionPanel,
     options: DeviceOptions,
     view: View,
+    reference: Reference,
     session: Option<SessionHandle>,
     model: Model,
 }
@@ -252,6 +286,7 @@ impl App {
             connection: ConnectionPanel::new(),
             options: DeviceOptions::default(),
             view: View::Receiver,
+            reference: START_REFERENCE,
             session: None,
             model: Model::new(),
         }
@@ -360,6 +395,7 @@ impl eframe::App for App {
             ended = true;
         }
         if ended {
+            self.model.mark_ended(Instant::now());
             self.session = None;
         }
         if wants_idle_repaint(self.session.is_some(), &self.model.live, Instant::now()) {
@@ -372,9 +408,9 @@ impl eframe::App for App {
         egui::Panel::bottom("status_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(&self.model.status);
-                if let Some(version) = &self.model.version {
+                if let Some(ver) = &self.model.mon_ver {
                     ui.separator();
-                    ui.label(version);
+                    ui.label(version_text(ver));
                 }
                 if let Some(error) = &self.connection.list_error {
                     ui.separator();
@@ -405,6 +441,8 @@ impl eframe::App for App {
             .on_hover_text(format!("Used when a recording starts. {OUTPUTS_STAY_TEXT}"));
         });
         let now = Instant::now();
+        let view_time = self.model.view_time(now);
+        let ended = self.model.has_ended();
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
                 for (view, title) in View::ALL {
@@ -421,8 +459,24 @@ impl eframe::App for App {
                     });
                 }
                 View::Signals => signals::show(ui, live.sig.as_ref(), now),
+                View::Dashboard => {
+                    dashboard::show(ui, &self.model.history, &mut self.reference, view_time, now);
+                }
+                View::Device => device::show(
+                    ui,
+                    self.model.mon_ver.as_ref(),
+                    live.rf.as_ref(),
+                    ended,
+                    now,
+                ),
                 View::Messages => {
-                    messages::show(ui, &self.model.counts, self.model.stats.as_ref(), now);
+                    messages::show(
+                        ui,
+                        &self.model.counts,
+                        self.model.stats.as_ref(),
+                        view_time,
+                        ended,
+                    );
                 }
             }
         });
@@ -463,7 +517,10 @@ mod tests {
         assert_eq!(model.status, "Connected");
         let now = Instant::now();
         model.apply(Event::Message(ver_decoded(), now));
-        assert_eq!(model.version.as_deref(), Some("ZED-F9P, HPG 1.32"));
+        assert_eq!(
+            model.mon_ver.as_ref().map(version_text).as_deref(),
+            Some("ZED-F9P, HPG 1.32")
+        );
         assert_eq!(model.counts.total(), 1);
         model.apply(Event::Message(
             Decoded::AckNak(AckNak { class: 6, id: 0x8a }),
@@ -672,6 +729,86 @@ mod tests {
         );
         assert!(!wants_idle_repaint(false, &live, at(4)), "all stale");
         assert!(wants_idle_repaint(true, &live, at(4)), "a session lives");
+    }
+
+    // The view time is the time of the disconnect once the connection has ended.
+    #[test]
+    fn the_view_time_stops_at_the_disconnect() {
+        let t0 = Instant::now();
+        let mut model = Model::new();
+        assert_eq!(model.view_time(t0), t0, "no disconnect: now");
+        assert!(!model.has_ended());
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        model.apply(Event::Message(
+            Decoded::from_frame(&Frame::new(0x01, 0x04, vec![0u8; 18]).unwrap()),
+            t0 - Duration::from_secs(1),
+        ));
+        let rows_before = model.counts.rows(t0);
+        model.mark_ended(t0);
+        assert!(model.has_ended());
+        assert_eq!(model.view_time(at(10)), t0);
+        // A message at t0 - 1 s shows "since last" 1.0 s also at t0 + 10 s.
+        let rows_later = model.counts.rows(model.view_time(at(10)));
+        assert_eq!(rows_later, rows_before);
+        assert_eq!(rows_later[0].since_last, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_new_connection_clears_the_end_the_history_and_the_version() {
+        let now = Instant::now();
+        let mut model = Model::new();
+        model.apply(Event::Message(ver_decoded(), now));
+        model.apply(Event::Message(pvt_decoded(1000), now));
+        model.mark_ended(now);
+        assert!(model.mon_ver.is_some());
+        assert_eq!(model.history.epochs(now).count(), 1);
+        model.begin_connect("/dev/x");
+        assert!(!model.has_ended());
+        assert!(model.mon_ver.is_none());
+        assert_eq!(model.history.epochs(now).count(), 0);
+    }
+
+    /// A NAV-PVT with this `iTOW` (3.15.13: 92 bytes, `iTOW` is the first U4).
+    fn pvt_decoded(itow: u32) -> Decoded {
+        let mut payload = vec![0u8; 92];
+        payload[..4].copy_from_slice(&itow.to_le_bytes());
+        Decoded::from_frame(&Frame::new(0x01, 0x07, payload).unwrap())
+    }
+
+    // Two different `iTOW` values give two epoch samples; the same one twice gives one.
+    #[test]
+    fn nav_pvt_events_fill_the_history_once_for_each_itow() {
+        let now = Instant::now();
+        let mut model = Model::new();
+        model.apply(Event::Message(pvt_decoded(1000), now));
+        assert_eq!(model.history.epochs(now).count(), 1);
+        model.apply(Event::Message(pvt_decoded(1000), now));
+        assert_eq!(model.history.epochs(now).count(), 1);
+        model.apply(Event::Message(pvt_decoded(2000), now));
+        assert_eq!(model.history.epochs(now).count(), 2);
+    }
+
+    // The status text of the old test: the version comes from the kept MON-VER.
+    #[test]
+    fn the_status_bar_text_comes_from_the_kept_version() {
+        let mut model = Model::new();
+        model.apply(Event::Message(ver_decoded(), Instant::now()));
+        let ver = model.mon_ver.as_ref().unwrap();
+        assert_eq!(version_text(ver), "ZED-F9P, HPG 1.32");
+    }
+
+    // Only MON-RF is fresh: the window still asks for a repaint (3.14.9, MON-RF).
+    #[test]
+    fn idle_repaint_when_only_rf_is_fresh() {
+        let base = Instant::now();
+        let at = |s: u64| base + Duration::from_secs(s);
+        let mut live = LiveData::default();
+        live.take(
+            Decoded::from_frame(&Frame::new(0x0a, 0x38, vec![0u8; 4]).unwrap()),
+            at(0),
+        );
+        assert!(wants_idle_repaint(false, &live, at(3)));
+        assert!(!wants_idle_repaint(false, &live, at(4)));
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use rtklib2_formats::ubx::ack::{AckAck, AckNak};
-use rtklib2_formats::ubx::mon::MonVer;
+use rtklib2_formats::ubx::mon::{MonRf, MonVer};
 use rtklib2_formats::ubx::nav::{NavDop, NavHpPosLlh, NavPvt};
 use rtklib2_formats::ubx::nav_sat::{NavSat, NavSig};
 use rtklib2_formats::ubx::{Frame, Message};
@@ -24,6 +24,8 @@ pub(crate) enum Decoded {
     AckAck(AckAck),
     /// UBX-ACK-NAK.
     AckNak(AckNak),
+    /// UBX-MON-RF.
+    MonRf(MonRf),
     /// UBX-MON-VER.
     MonVer(MonVer),
     /// UBX-NAV-PVT. Boxed: it is much larger than the other arms.
@@ -58,6 +60,9 @@ impl Decoded {
         if let Some(Ok(ver)) = frame.decode::<MonVer>() {
             return Decoded::MonVer(ver);
         }
+        if let Some(Ok(rf)) = frame.decode::<MonRf>() {
+            return Decoded::MonRf(rf);
+        }
         if let Some(Ok(pvt)) = frame.decode::<NavPvt>() {
             return Decoded::NavPvt(Box::new(pvt));
         }
@@ -84,6 +89,7 @@ impl Decoded {
         match self {
             Decoded::AckAck(_) => (AckAck::CLASS, AckAck::ID),
             Decoded::AckNak(_) => (AckNak::CLASS, AckNak::ID),
+            Decoded::MonRf(_) => (MonRf::CLASS, MonRf::ID),
             Decoded::MonVer(_) => (MonVer::CLASS, MonVer::ID),
             Decoded::NavPvt(_) => (NavPvt::CLASS, NavPvt::ID),
             Decoded::NavHpPosLlh(_) => (NavHpPosLlh::CLASS, NavHpPosLlh::ID),
@@ -131,10 +137,12 @@ pub(crate) struct LiveData {
     pub(crate) sat: Option<Latest<NavSat>>,
     /// The last UBX-NAV-SIG.
     pub(crate) sig: Option<Latest<NavSig>>,
+    /// The last UBX-MON-RF.
+    pub(crate) rf: Option<Latest<MonRf>>,
 }
 
 impl LiveData {
-    /// True when at least one of the five messages is not stale at `now`. Only then can
+    /// True when at least one of the six messages is not stale at `now`. Only then can
     /// the window change by itself (a value turns grey).
     pub(crate) fn any_fresh(&self, now: Instant) -> bool {
         let ages = [
@@ -143,13 +151,14 @@ impl LiveData {
             self.dop.as_ref().map(|l| l.at),
             self.sat.as_ref().map(|l| l.at),
             self.sig.as_ref().map(|l| l.at),
+            self.rf.as_ref().map(|l| l.at),
         ];
         ages.into_iter()
             .flatten()
             .any(|at| !is_stale(at, now, STALE_LIMIT))
     }
 
-    /// Keeps `decoded` when it is one of the five messages and returns `None`; gives
+    /// Keeps `decoded` when it is one of the six messages and returns `None`; gives
     /// any other message back.
     pub(crate) fn take(&mut self, decoded: Decoded, at: Instant) -> Option<Decoded> {
         match decoded {
@@ -158,6 +167,7 @@ impl LiveData {
             Decoded::NavDop(value) => self.dop = Some(Latest { value, at }),
             Decoded::NavSat(value) => self.sat = Some(Latest { value, at }),
             Decoded::NavSig(value) => self.sig = Some(Latest { value, at }),
+            Decoded::MonRf(value) => self.rf = Some(Latest { value, at }),
             other => return Some(other),
         }
         None
@@ -433,8 +443,48 @@ mod tests {
         assert!(live.dop.as_ref().unwrap().is_stale(at(8)));
     }
 
+    // Source: UBX-22008968 R01, 3.14.9.1: a MON-RF payload is 4 bytes (version 0,
+    // nBlocks, 2 reserved) and 24 bytes per block; class 0x0a, id 0x38.
     #[test]
-    fn any_fresh_looks_at_all_five_messages() {
+    fn mon_rf_decodes_and_is_kept() {
+        let frame = frame_with_payload(0x0a, 0x38, &[0, 0, 0, 0]);
+        let decoded = Decoded::from_frame(&frame);
+        assert!(matches!(decoded, Decoded::MonRf(_)));
+        assert_eq!(decoded.class_id(), (0x0a, 0x38));
+        let mut live = LiveData::default();
+        let at = Instant::now();
+        assert!(live.take(decoded, at).is_none());
+        assert_eq!(live.rf.as_ref().map(|l| l.at), Some(at));
+    }
+
+    // Version 1 is not known to the library: the frame is counted, nothing more.
+    #[test]
+    fn mon_rf_with_version_one_is_other() {
+        let frame = frame_with_payload(0x0a, 0x38, &[1, 0, 0, 0]);
+        assert_eq!(
+            Decoded::from_frame(&frame),
+            Decoded::Other {
+                class: 0x0a,
+                id: 0x38
+            }
+        );
+    }
+
+    #[test]
+    fn any_fresh_with_only_rf() {
+        let base = Instant::now();
+        let at = |s: u64| base + Duration::from_secs(s);
+        let mut live = LiveData::default();
+        live.take(
+            Decoded::from_frame(&frame_with_payload(0x0a, 0x38, &[0, 0, 0, 0])),
+            at(0),
+        );
+        assert!(live.any_fresh(at(3)));
+        assert!(!live.any_fresh(at(4)));
+    }
+
+    #[test]
+    fn any_fresh_looks_at_all_five_nav_messages() {
         let base = Instant::now();
         let at = |s: u64| base + Duration::from_secs(s);
         let frames = [
