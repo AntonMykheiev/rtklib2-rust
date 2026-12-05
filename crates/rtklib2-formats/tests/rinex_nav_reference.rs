@@ -359,6 +359,11 @@ fn letter_in_an_ionosphere_value_gives_header_error() {
     assert!(matches!(parse(&text), Err(Error::Header { line: 2, .. })));
 }
 
+// Source: C `decode_navh` writes `ion_gps[0..4]` for `ION ALPHA` (`src/rinex.c:532`)
+// and `ion_gps[4..8]` for `ION BETA` (`src/rinex.c:537`). `nav` starts as a static,
+// zeroed variable (`navs={0}`, `src/postpos.c:61`), so a missing line leaves four 0.0
+// values. With eight zeros `ionmodel` uses its default parameters (`norm(ion,8)<=0.0`,
+// `src/rtkcmn.c:3686`), so both lines missing is `None` here (no parameters).
 #[test]
 fn klobuchar_missing_lines() {
     // Both lines missing: None.
@@ -573,4 +578,94 @@ fn navigation_new_does_the_sorting_and_the_dedup() {
 fn missing_file_gives_io_error() {
     let path = testdata("rinex/no_such_file.05n");
     assert!(matches!(read_nav_file(path), Err(Error::Io(_))));
+}
+
+// Source: C `adjweek` (`src/rinex.c:161`): `tt=toe-toc`; `tt < -302400` adds 604800 s,
+// `tt > 302400` subtracts 604800 s. `decode_eph` (`src/rinex.c:1225-1245`) applies it
+// to `toe` (value 11) and to `ttr` (value 27) with `toc` as the reference, after
+// `gpst2time(week, value)`. The week is value 21. The calendar dates below are
+// computed by hand: GPS week 1316 starts on Sunday 2005-03-27 00:00:00 (the stored
+// file: week 1316 and toes 525600 s is Saturday 2005-04-02 02:00:00, 6 days and 2 hours
+// after the start).
+//
+// Case A: toc = 2005-03-27 00:00:00 (week 1316, 0 s). toes = 604000 s, ttr = 603000 s,
+// week 1316. toe - toc = 604000 > 302400, so toe = 604000 - 604800 = -800 s of week
+// 1316 = 2005-03-26 23:46:40. ttr = 603000 - 604800 = -1800 s = 2005-03-26 23:30:00.
+// Without the adjustment toe is 2005-04-02 23:46:40 and ttr 2005-04-02 23:30:00, one
+// week later, so the assertions fail.
+//
+// Case B: toc = 2005-04-02 23:59:00 (week 1316, 604740 s). toes = 100 s, ttr = 50 s,
+// week 1316. toe - toc = 100 - 604740 = -604640 < -302400, so toe = 100 + 604800 = 604900
+// s = 2005-04-03 00:01:40. ttr = 50 + 604800 = 604850 s = 2005-04-03 00:00:50. The
+// reference is `toc`, not the other time: ttr - toe is 50 - 100, no adjustment, so a
+// reader that used toe as the reference would keep ttr = 2005-04-02 00:00:50.
+#[test]
+fn week_handover_moves_toe_and_ttr_by_one_week() {
+    let calendar = |ep: [f64; 6]| Time::from_calendar(ep).unwrap();
+    // Case A.
+    let mut lines = g03_with_line(
+        0,
+        &G03_RECORD[0].replacen("05  4  2  0  0  0.0", "05  3 27  0  0  0.0", 1),
+    );
+    lines[3] = G03_RECORD[3].replacen("5.184000000000D+05", "6.040000000000D+05", 1);
+    lines[7] = G03_RECORD[7].replacen("5.112180000000D+05", "6.030000000000D+05", 1);
+    let nav = parse_lines(&lines).unwrap();
+    let eph = &nav.ephemerides()[0];
+    assert_eq!(eph.week, 1316);
+    assert_eq!(eph.toc, calendar([2005.0, 3.0, 27.0, 0.0, 0.0, 0.0]));
+    assert_eq!(eph.toe, calendar([2005.0, 3.0, 26.0, 23.0, 46.0, 40.0]));
+    assert_eq!(eph.ttr, calendar([2005.0, 3.0, 26.0, 23.0, 30.0, 0.0]));
+    assert_eq!(eph.toes, 604000.0);
+
+    // Case B.
+    let mut lines = g03_with_line(
+        0,
+        &G03_RECORD[0].replacen("05  4  2  0  0  0.0", "05  4  2 23 59  0.0", 1),
+    );
+    lines[3] = G03_RECORD[3].replacen("5.184000000000D+05", "1.000000000000D+02", 1);
+    lines[7] = G03_RECORD[7].replacen("5.112180000000D+05", "5.000000000000D+01", 1);
+    let nav = parse_lines(&lines).unwrap();
+    let eph = &nav.ephemerides()[0];
+    assert_eq!(eph.toc, calendar([2005.0, 4.0, 2.0, 23.0, 59.0, 0.0]));
+    assert_eq!(eph.toe, calendar([2005.0, 4.0, 3.0, 0.0, 1.0, 40.0]));
+    assert_eq!(eph.ttr, calendar([2005.0, 4.0, 3.0, 0.0, 0.0, 50.0]));
+}
+
+// Source: C `str2num` reads a blank field as 0.0 (`src/rtkcmn.c:1576`; the loop of
+// `readrnxnavb` stores it, `src/rinex.c:1452-1459`). The blank fields here are inside
+// the record, not only the last value: f2 (value 2, line 1), the second value of
+// line 2 (`crs`, value 4, columns 22 to 40), the TGD (value 25, line 7) and a whole
+// short line (line 4 cut to 3 columns: values 11 to 14 are 0.0). The other values stay
+// as in the file lines 21 to 28.
+#[test]
+fn blank_values_inside_a_record_are_zero() {
+    let blank = |line: &str, from: usize, to: usize| {
+        let mut text = line.to_string();
+        text.replace_range(from..to, &" ".repeat(to - from));
+        text
+    };
+    let mut lines: Vec<String> = G03_RECORD.iter().map(|l| l.to_string()).collect();
+    lines[0] = blank(&lines[0], 60, 79);
+    lines[1] = blank(&lines[1], 22, 41);
+    lines[6] = blank(&lines[6], 41, 60);
+    lines[3] = "   \n".to_string();
+    let nav = parse_lines(&lines).unwrap();
+    let eph = &nav.ephemerides()[0];
+    assert_eq!(eph.f2, 0.0);
+    assert_eq!(eph.crs, 0.0);
+    assert_eq!(eph.deln, 5.376652456590E-09);
+    assert_eq!(eph.tgd, 0.0);
+    // Line 4 holds toes, cic, OMG0 and cis: all 0.0, so toe is the start of the week.
+    assert_eq!(eph.toes, 0.0);
+    assert_eq!(eph.cic, 0.0);
+    assert_eq!(eph.omg0, 0.0);
+    assert_eq!(eph.cis, 0.0);
+    // The values next to the blank ones are read from their own columns.
+    assert_eq!(eph.f0, 9.673088788990E-05);
+    assert_eq!(eph.f1, 3.069544618480E-12);
+    assert_eq!(eph.iode, 83);
+    assert_eq!(eph.m0, 2.471116819930E+00);
+    assert_eq!(eph.iodc, 595);
+    assert_eq!(eph.sva, 0);
+    assert_eq!(eph.svh, 0);
 }
