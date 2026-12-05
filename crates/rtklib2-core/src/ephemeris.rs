@@ -109,7 +109,7 @@ const SISA_UNKNOWN: u8 = 255;
 const ROUND_HALF: f64 = 0.5;
 
 /// Bits of the Galileo data source (`code`) that mark the F/NAV set of a record. C:
-/// `(1<<8)|(1<<1)`, `src/rtkcmn.c:2965`.
+/// `((1 << 8) | (1 << 1))`, `src/rtkcmn.c:2965`.
 const GALILEO_FNAV_BITS: i32 = (1 << 8) | (1 << 1);
 
 /// Largest time difference between `toe` and the time for a QZSS ephemeris (s). C:
@@ -637,7 +637,7 @@ impl Navigation {
     ///
     /// C: `cmpeph` and `uniqeph`, `src/rtkcmn.c:2958-3006`. The records are sorted
     /// (stable sort) by the whole seconds of `ttr`, then of `toe`, then by satellite,
-    /// then, for Galileo, by the set (`code & ((1<<8)|(1<<1))` is the F/NAV set 1,
+    /// then, for Galileo, by the set (a `code` with bit 1 or bit 8 set is the F/NAV set 1,
     /// else the I/NAV set 0). A record is a duplicate of another when both have the
     /// same satellite, the same whole seconds of `toe`, the same `iode` and, for
     /// Galileo, the same set. Of two duplicates the one that sorts first stays: the one
@@ -733,9 +733,10 @@ impl Navigation {
     ///
     /// C: `seleph` with `iode=-1`, `src/ephemeris.c:432`. A record is a candidate
     /// when `|toe - time|` is at most the limit of the system: GPS 7201 s, QZSS 7201 s,
-    /// BeiDou 21601 s and NavIC 7201 s (`MAXDTOE...+1.0`), and Galileo 14400 s
+    /// BeiDou 21601 s and NavIC 7201 s (the limit of the system plus 1 s), and Galileo 14400 s
     /// (`MAXDTOE_GAL`, no `+1.0`). A Galileo record is only a candidate when its `toe`
-    /// is before `time` (C: `timediff(toe,time)>=0.0` skips it, `src/ephemeris.c:458`).
+    /// is before `time` (C skips a record with `timediff(nav->eph[i].toe,time)>=0.0`,
+    /// `src/ephemeris.c:458`).
     /// The candidate with the smallest difference wins; on a tie the later record of the
     /// sorted list wins. C `seleph` can choose between Galileo I/NAV and F/NAV records
     /// (`getseleph`); `rnx2rtkp` never sets this choice, and here it is fixed to "any
@@ -2172,7 +2173,7 @@ mod tests {
     }
 
     /// Source: `var_uraeph`, `src/ephemeris.c:120-125`: `SQR(ura*0.01)`,
-    /// `SQR(0.5+(ura-50)*0.02)`, `SQR(1.0+(ura-75)*0.04)`, `SQR(2.0+(ura-100)*0.16)` and
+    /// `SQR(0.5+(ura- 50)*0.02)`, `SQR(1.0+(ura- 75)*0.04)`, `SQR(2.0+(ura-100)*0.16)` and
     /// `SQR(STD_GAL_NAPA)` (500 m) above 125. Expected values worked out by hand.
     #[test]
     fn sisa_variance_follows_the_c_ranges() {
@@ -2361,6 +2362,12 @@ mod tests {
             .collect();
         assert_eq!(twins.len(), 2);
         assert_eq!(twins[1].ttr - twins[0].ttr, 1.0);
+        // the twins differ only in `ttr` and the group delay (file data fields 25 to 27)
+        let mut same = twins[1].clone();
+        same.ttr = twins[0].ttr;
+        same.group_delay = twins[0].group_delay;
+        assert_eq!(&same, twins[0]);
+        assert_ne!(twins[1].group_delay, twins[0].group_delay);
         let nav = Navigation::new(all.clone(), None);
         let kept: Vec<&Ephemeris> = nav
             .ephemerides()
