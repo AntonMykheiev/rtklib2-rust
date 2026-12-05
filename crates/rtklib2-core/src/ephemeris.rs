@@ -971,10 +971,11 @@ impl Navigation {
     /// `sat2freq` takes it (`src/rtkcmn.c:772-779`). It is not the channel of the record
     /// that [`Navigation::select_glonass`] chooses for a time.
     ///
-    /// Gives `None` for a satellite that has no GLONASS record and for a satellite of
-    /// another system, also when a record with that satellite was inserted (C tests the
-    /// system, `src/rtkcmn.c:772`). C then uses the channel of the header line
-    /// `GLONASS SLOT / FRQ #` (`src/rtkcmn.c:780-782`); the container does not hold it.
+    /// Gives `None` for a satellite of another system, also when a record with that
+    /// satellite was inserted (C tests the system, `src/rtkcmn.c:772`): it has no channel.
+    /// Gives `None` for a GLONASS satellite that has no record. C then uses the channel of
+    /// the header line `GLONASS SLOT / FRQ #` (`src/rtkcmn.c:780-782`); the container does
+    /// not hold it.
     pub fn glonass_channel(&self, satellite: Satellite) -> Option<i32> {
         if satellite.system() != System::Glonass {
             return None;
@@ -1005,7 +1006,7 @@ impl Navigation {
     /// [`GlonassEphemeris::position`] for the position (C `ephclk` and `ephpos`,
     /// `src/ephemeris.c:534-538` and `571-577`); its `variance` is 25 m^2. A GLONASS record
     /// whose absolute `taun` is above 1 gives no state (`src/ephemeris.c:536`). The GLONASS
-    /// lists are searched for a GLONASS satellite only; a [`GlonassEphemeris`] that holds
+    /// list is searched for a GLONASS satellite only; a [`GlonassEphemeris`] that holds
     /// another satellite is never used, and the Kepler list is not searched for GLONASS.
     ///
     /// Gives `None` when [`Navigation::select`] (for a GLONASS satellite
