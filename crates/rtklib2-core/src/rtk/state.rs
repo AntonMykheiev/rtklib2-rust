@@ -64,7 +64,7 @@ impl States {
         &self.keys
     }
 
-    #[cfg(test)]
+    /// Whether the key is held (see [`States::init`]).
     pub(crate) fn contains(&self, key: StateKey) -> bool {
         self.keys.binary_search(&key).is_ok()
     }
@@ -247,15 +247,17 @@ impl States {
 /// (`src/rtkcmn.c:848-877`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SatTrack {
-    pub(crate) system: System,                                   // C `sys`
+    pub(crate) system: System,  // C `sys`
     pub(crate) spp_valid: bool, // C `vs`: used by the single point position
-    pub(crate) azel: [f64; 2],  // C `azel`: azimuth and elevation (rad)
+    /// C `azel`: azimuth and elevation (rad). `None` where C holds 0, 0: `pntpos` did not
+    /// compute the angles (`src/pntpos.c:702`).
+    pub(crate) azel: Option<[f64; 2]>,
     pub(crate) code_residual: [Option<f64>; MAX_FREQUENCIES], // C `resp` (m); `None` is 0.0
     pub(crate) phase_residual: [Option<f64>; MAX_FREQUENCIES], // C `resc` (m); `None` is 0.0
-    pub(crate) valid: [bool; MAX_FREQUENCIES], // C `vsat`: used in the last update
-    pub(crate) snr_rover: [f32; MAX_FREQUENCIES], // C `snr_rover` (dB-Hz), a C `float`
-    pub(crate) snr_base: [f32; MAX_FREQUENCIES], // C `snr_base` (dB-Hz), a C `float`
-    pub(crate) fix: [u8; MAX_FREQUENCIES], // C `fix`: 0 in the float engine
+    pub(crate) valid: [bool; MAX_FREQUENCIES],                // C `vsat`: used in the last update
+    pub(crate) snr_rover: [f32; MAX_FREQUENCIES],             // C `snr_rover` (dB-Hz), a C `float`
+    pub(crate) snr_base: [f32; MAX_FREQUENCIES],              // C `snr_base` (dB-Hz), a C `float`
+    pub(crate) fix: [u8; MAX_FREQUENCIES],                    // C `fix`: 0 in the float engine
     pub(crate) slip: [u8; MAX_FREQUENCIES], // C `slip`, with the saved LLI in bits 7-6 and 5-4
     pub(crate) half: [bool; MAX_FREQUENCIES], // C `half`: the half-cycle flag is valid
     pub(crate) lock: [i32; MAX_FREQUENCIES], // C `lock`: lock count of the phase
@@ -274,7 +276,7 @@ impl SatTrack {
         SatTrack {
             system,
             spp_valid: false,
-            azel: [0.0; 2],
+            azel: None,
             code_residual: [None; MAX_FREQUENCIES],
             phase_residual: [None; MAX_FREQUENCIES],
             valid: [false; MAX_FREQUENCIES],
@@ -328,7 +330,6 @@ impl Tracks {
     }
 
     /// The tracks in satellite order.
-    #[allow(dead_code, reason = "read by RR-75 (Rtk::satellites)")]
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&Satellite, &SatTrack)> {
         self.tracks.iter()
     }

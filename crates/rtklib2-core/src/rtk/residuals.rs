@@ -31,7 +31,7 @@ use super::filter::Measurement;
 use super::slip::{LLI_HALFC, LLI_SLIP, slot_frequency, track_for, used_frequencies};
 use super::state::{MAX_FREQUENCIES, ObsRecord, StateKey, States, Tracks};
 use super::update::{MIN_POSITION_NORM, position};
-use super::{Receiver, ResidualKind, RtkEvent, RtkOptions};
+use super::{DoubleDifference, DoubleDifferencePass, Receiver, ResidualKind, RtkEvent, RtkOptions};
 use crate::atmos::{niell_mapping, saastamoinen_delay};
 use crate::consts::CLIGHT;
 use crate::coord::{ecef_to_geodetic, norm};
@@ -409,32 +409,6 @@ pub(crate) struct DoubleDifferenceInput<'a> {
     pub(crate) options: &'a RtkOptions,
 }
 
-/// One double difference as C prints it in the trace line, `src/rtkpos.c:1418-1420`. The
-/// post-fit check (`valpos`) reads the residual and the variances of it.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct DoubleDifferenceRow {
-    /// The reference satellite. C: `sat[i]`.
-    pub(crate) reference: Satellite,
-    /// The other satellite. C: `sat[j]`.
-    pub(crate) satellite: Satellite,
-    /// Phase or code. C: `code?"P":"L"`.
-    pub(crate) kind: ResidualKind,
-    /// The frequency index from 0. C: `frq` (printed from 1).
-    pub(crate) frequency: usize,
-    /// The double difference residual (m). C: `v[nv]`.
-    pub(crate) residual: f64,
-    /// The variance of the reference satellite (m^2). C: `Ri[nv]`.
-    pub(crate) reference_variance: f64,
-    /// The variance of the other satellite (m^2). C: `Rj[nv]`.
-    pub(crate) satellite_variance: f64,
-    /// The lock count of the other satellite. C: `ssat[sat[j]-1].lock[frq]`.
-    pub(crate) lock: i32,
-    /// The value of the phase bias state of the other satellite. C: `xjj`.
-    pub(crate) bias: f64,
-    /// The variance of that state. C: `Pjj`.
-    pub(crate) bias_variance: f64,
-}
-
 /// The result of [`double_differences`]. C: `v`, `H`, `R`, `Ri`, `Rj`, `nb` and `nv` of
 /// `ddres`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -451,7 +425,7 @@ pub(crate) struct DoubleDifferences {
     pub(crate) satellite_variances: Vec<f64>,
     /// One entry for each double difference, also in a pass without rows (the trace line
     /// of C and the input of `valpos`).
-    pub(crate) trace: Vec<DoubleDifferenceRow>,
+    pub(crate) trace: Vec<DoubleDifference>,
 }
 
 /// The double differences of the residuals. C: `ddres`, `src/rtkpos.c:1213-1444`, without
@@ -463,8 +437,9 @@ pub(crate) struct DoubleDifferences {
 /// the outlier test and the valid flags of C (1375-1403). `valid` is not cleared here: C
 /// clears `vsat` in `relpos` (2003). An outlier pushes [`RtkEvent::OutlierRejected`].
 ///
-/// With `build_rows` false (C `H` is NULL, the pass after the update, 2118) no row is made;
-/// the rest, with the outlier test and the counters, is the same.
+/// With `pass` [`DoubleDifferencePass::PostFit`] (C `H` is NULL, the pass after the update,
+/// 2118) no row of the measurement update is made; the rest, with the outlier test and the
+/// counters, is the same. Every trace row carries `pass`.
 ///
 /// The systems form groups in the order GPS with SBAS, GLONASS, Galileo, BeiDou, QZSS,
 /// NavIC (1251, 1183-1195); in each group, the phase of the frequencies comes first, then
@@ -493,7 +468,7 @@ pub(crate) fn double_differences(
     input: &DoubleDifferenceInput,
     tracks: &mut Tracks,
     events: &mut Vec<RtkEvent>,
-    build_rows: bool,
+    pass: DoubleDifferencePass,
 ) -> DoubleDifferences {
     let options = input.options;
     // C `NF(opt)` (`src/rtkpos.c:79`, line 1221). Seam S4-8 (RR-70): with the
@@ -521,8 +496,8 @@ pub(crate) fn double_differences(
             let Some(i) = reference_index(input, tracks, group, frq, code) else {
                 continue;
             };
-            let pass = Pass {
-                build_rows,
+            let group_pass = Pass {
+                pass,
                 baseline,
                 group,
                 frq,
@@ -530,7 +505,7 @@ pub(crate) fn double_differences(
             };
             let mut count = 0;
             for j in 0..input.pairs.len() {
-                if let Some(row) = pair_row(input, tracks, events, &pass, (i, j)) {
+                if let Some(row) = pair_row(input, tracks, events, &group_pass, (i, j)) {
                     out.reference_variances.push(row.variances.0);
                     out.satellite_variances.push(row.variances.1);
                     out.trace.push(row.trace);
@@ -593,7 +568,7 @@ fn reference_index(
 /// The loop variables of one `(group, slot, kind)` of `ddres`.
 #[derive(Clone, Copy)]
 struct Pass {
-    build_rows: bool,
+    pass: DoubleDifferencePass,
     baseline: f64,
     group: usize,
     frq: usize,
@@ -604,7 +579,7 @@ struct Pass {
 struct PairRow {
     measurement: Option<Measurement>,
     variances: (f64, f64),
-    trace: DoubleDifferenceRow,
+    trace: DoubleDifference,
 }
 
 /// The body of the loop over `j` of `ddres` (`src/rtkpos.c:1269-1425`) for the reference
@@ -618,7 +593,7 @@ fn pair_row(
     (i, j): (usize, usize),
 ) -> Option<PairRow> {
     let Pass {
-        build_rows,
+        pass,
         baseline,
         group,
         frq,
@@ -740,7 +715,8 @@ fn pair_row(
         }
     }
     let lock = tracks.get(sat_j).map_or(0, |track| track.lock[frq]);
-    let trace = DoubleDifferenceRow {
+    let trace = DoubleDifference {
+        pass,
         reference: sat_i,
         satellite: sat_j,
         kind,
@@ -749,11 +725,12 @@ fn pair_row(
         reference_variance: ri,
         satellite_variance: rj,
         lock,
-        bias: input.states.value(key_j),
-        bias_variance: input.states.variance(key_j),
+        bias: nonzero(input.states.value(key_j)),
+        bias_variance: nonzero(input.states.variance(key_j)),
     };
     Some(PairRow {
-        measurement: build_rows.then_some(Measurement { v, h }),
+        measurement: matches!(pass, DoubleDifferencePass::Iteration(_))
+            .then_some(Measurement { v, h }),
         variances: (ri, rj),
         trace,
     })
@@ -1297,7 +1274,18 @@ mod tests {
             self.tracks.track_mut(satellite, 1, 20, 0)
         }
 
+        /// A pass of the iteration loop (`true`, `Iteration(0)`) or the pass after the update
+        /// (`false`, `PostFit`).
         fn run(&mut self, build_rows: bool) -> DoubleDifferences {
+            let pass = if build_rows {
+                DoubleDifferencePass::Iteration(0)
+            } else {
+                DoubleDifferencePass::PostFit
+            };
+            self.run_pass(pass)
+        }
+
+        fn run_pass(&mut self, pass: DoubleDifferencePass) -> DoubleDifferences {
             let pairs: Vec<_> = (0..self.records.len()).map(|k| (k, k)).collect();
             let input = DoubleDifferenceInput {
                 records: &self.records,
@@ -1309,7 +1297,7 @@ mod tests {
                 dt: self.dt,
                 options: &self.options,
             };
-            double_differences(&input, &mut self.tracks, &mut self.events, build_rows)
+            double_differences(&input, &mut self.tracks, &mut self.events, pass)
         }
     }
 
@@ -1367,7 +1355,7 @@ mod tests {
         assert_eq!(out.rows.len(), 4);
         let row = &out.trace[1];
         assert_eq!((row.residual, row.lock), (-0.25, 5));
-        assert_eq!((row.bias, row.bias_variance), (0.0, 1.0));
+        assert_eq!((row.bias, row.bias_variance), (None, Some(1.0)));
         assert_eq!((row.reference_variance, row.satellite_variance), (0.5, 0.5));
         let t = |s| case.tracks.get(s).unwrap().clone();
         assert_eq!(t(g(1)).phase_residual[0], Some(0.25));
@@ -1490,7 +1478,10 @@ mod tests {
                 (StateKey::Bias(0, g(1)), -2.0)
             ]
         );
-        assert_eq!((out.trace[0].bias, out.trace[0].bias_variance), (1.0, 1.0));
+        assert_eq!(
+            (out.trace[0].bias, out.trace[0].bias_variance),
+            (Some(1.0), Some(1.0))
+        );
         assert_eq!(out.rows[1].v, 0.25); // code: no bias
     }
 
@@ -1592,6 +1583,27 @@ mod tests {
         let out = full.run(false);
         assert!(out.rows.is_empty() && out.trace.len() == 2);
         assert!(full.tracks.get(g(1)).unwrap().valid[0]);
+    }
+
+    /// RR-75: every trace row carries the pass of the call (C 2096 and 2118). A pass of the
+    /// iteration loop also makes the rows of the measurement update, one for each trace row
+    /// here (no row is rejected); the pass after the update makes none.
+    #[test]
+    fn every_row_carries_its_pass() {
+        let mut case = Case::new(&[(g(1), 30.0), (g(2), 60.0), (g(3), 45.0)]);
+        let pass = DoubleDifferencePass::Iteration(2);
+        let out = case.run_pass(pass);
+        assert!(!out.trace.is_empty());
+        assert!(out.trace.iter().all(|row| row.pass == pass));
+        assert_eq!(out.rows.len(), out.trace.len());
+        let out = case.run_pass(DoubleDifferencePass::PostFit);
+        assert!(!out.trace.is_empty());
+        assert!(
+            out.trace
+                .iter()
+                .all(|row| row.pass == DoubleDifferencePass::PostFit)
+        );
+        assert!(out.rows.is_empty());
     }
 
     /// Rule 3, C 1399: `valid` is set for phase rows only. Without a rover phase residual
@@ -1729,7 +1741,10 @@ mod tests {
             ]
         );
         assert_eq!((out.trace[2].lock, out.trace[0].lock), (7, 5));
-        assert_eq!((out.trace[2].bias, out.trace[2].bias_variance), (0.5, 2.0));
+        assert_eq!(
+            (out.trace[2].bias, out.trace[2].bias_variance),
+            (Some(0.5), Some(2.0))
+        );
         assert_eq!(out.rows[0].v, 0.25); // slot 0 has the biases 0
         assert_eq!(out.rows[6].v, 0.5); // slot 1 code: no bias term
         assert_eq!(out.rows[6].h.len(), 3);
