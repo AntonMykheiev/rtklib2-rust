@@ -4,9 +4,11 @@
 //! frame. The shapes of the frame are tessellated, as eframe does before the paint.
 //! All data is made up: no value of a real receiver.
 //!
-//! The tests rely on the lock check of epaint in a debug build (`mutex.rs`, the
-//! `write` function of the lock): a thread that takes the lock of the context twice
-//! panics after 10 s. Without debug assertions such a defect would hang the test.
+//! The tests rely on the lock check of epaint in a debug build (`mutex.rs`, the `read`
+//! and `write` functions of the lock): a thread that takes the lock of the context twice,
+//! with at least one write lock, panics after 10 s. Without debug assertions such a defect
+//! would hang the test. So this module is built only with debug assertions; the reason is
+//! at the `mod draw_tests;` line in `app.rs`.
 
 use std::path::PathBuf;
 use std::time::Instant;
