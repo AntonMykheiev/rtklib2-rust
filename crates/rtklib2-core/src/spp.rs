@@ -32,9 +32,10 @@
 //! kept as `f64`, see [`Solution::covariance`] and [`Velocity::covariance`]), K11 (the
 //! reduced system and the LU decomposition of `nalgebra` in place of the nine states and
 //! `matinv`, and the four states of the velocity; the last bits can differ), K13 (two records
-//! of one satellite side by side in a RAIM trial, also for the velocity, see [`Spp::solve`])
-//! and D5 (no velocity where C prints 0, see [`Solution::velocity`]). The other differences
-//! are named at the items: [`Spp::solve`] and [`dops`].
+//! of one satellite side by side in a RAIM trial, also for the velocity, see [`Spp::solve`]),
+//! K14 (the satellite velocity is a difference over 1 ms, see [`Spp::solve`]) and D5 (no
+//! velocity where C prints 0, see [`Solution::velocity`]). The other differences are named at
+//! the items: [`Spp::solve`] and [`dops`].
 //!
 //! NavIC follows the rules of the C functions `prange`, `varerr` and `satexclude`. The
 //! checks against the output of the C program have no NavIC satellite: the stored runs leave
@@ -978,7 +979,7 @@ impl Spp {
     /// code (the GLONASS channel is the one of the first record, C `sat2freq`). NavIC is
     /// not checked against the output of the C program.
     ///
-    /// Differences from C, besides K10 and K11 (K13 is the last bullet):
+    /// Differences from C, besides K10 and K11 (K13 is the last bullet; K14 is the one before):
     ///
     /// * C reads only the first 96 observations (`MAXOBS`, `src/pntpos.c:293`; the velocity
     ///   estimate too, `resdop`, `src/pntpos.c:561`, difference D6); this function has no
@@ -994,6 +995,11 @@ impl Spp {
     ///   prints a velocity 0 and the standard deviations of the last epoch that had a
     ///   velocity, and after a kept RAIM trial 0 and 0 (`src/pntpos.c:450`, `478`, `531`).
     /// * SBAS ranging is not ported: [`Navigation::satellite_state`] gives no state for SBAS.
+    /// * K14: the satellite velocity and clock drift are the difference of two states 1 ms
+    ///   apart, as in C (`src/ephemeris.c:554`, `588`, `589`). A difference in the last bits
+    ///   of a satellite position is about 1000 times larger in the velocity, so the receiver
+    ///   velocity can differ from C by more than the last bits. The reference test compares
+    ///   it within one print step of the `.pos` file.
     /// * K13: in a RAIM trial with two records of one satellite side by side, C also reads
     ///   the slot of the second record for `nvsat`, the rms, the GDOP and the velocity
     ///   (`estvel` takes `vsat` and `azel` of the kept trial, `src/pntpos.c:523-528`).
