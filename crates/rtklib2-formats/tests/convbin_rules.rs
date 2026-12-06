@@ -28,11 +28,11 @@ use convbin::{
     parse_obs_211, print_bound, rinex2_slot, ttr_value, written_epochs,
 };
 use convbin::{
-    OBS_MODULUS, RINEX_VERSION_304, VERSION_3_FIRST, VERSION_4_FIRST, parse_obs_304, printed_lli,
-    printed_value_matches, rinex3_slot, scanned_types_304, signal_kind_value, version_3_digit,
-    version_3_takes, written_epochs_304,
+    OBS_MODULUS, RINEX_VERSION_304, RINEX_VERSION_305, VERSION_3_FIRST, VERSION_4_FIRST,
+    parse_obs_304, printed_lli, printed_value_matches, rinex3_slot, scanned_types_304,
+    signal_kind_value, version_3_digit, version_3_takes, written_epochs_304,
 };
-use convbin::{RUN_4_SYSTEMS, RUN_5_SYSTEMS, gps_options};
+use convbin::{RUN_4_SYSTEMS, RUN_5_SYSTEMS, glonass_file_svh, gps_options};
 use rtklib2_core::Error;
 use rtklib2_core::atmos::Klobuchar;
 use rtklib2_core::ephemeris::{Ephemeris, GlonassEphemeris, GroupDelay, Navigation};
@@ -4274,4 +4274,44 @@ fn unique_glonass_toe_rules() {
     // The same whole second, another fraction.
     assert!(!unique_glonass_toe(&[with(7, 10.0), with(7, 10.5)]));
     assert!(unique_glonass_toe(&[]));
+}
+
+/// A8. The source is the writer of the GLONASS record: line 2 keeps `svh & 1`
+/// (`src/rinex.c:2975`, read back at `:1348`); a file of version 3.05 or later also keeps
+/// `(svh >> 1) & 7` in line 5 (`src/rinex.c:2994`), which the reader puts back with `<< 1`
+/// (`src/rinex.c:1356`), so bits 0 to 3 stay and bit 4 and above are lost. The expected
+/// values are written by hand from these lines. `RINEX_VERSION` (211) and
+/// `RINEX_VERSION_304` are below 305.
+#[test]
+fn glonass_file_svh_rules() {
+    assert_eq!(RINEX_VERSION_305, 305);
+    let cases: [(u32, u32, u32); 9] = [
+        // (svh, kept below 3.05, kept from 3.05)
+        (0, 0, 0),
+        (1, 1, 1),
+        (2, 0, 2),
+        (4, 0, 4),
+        (8, 0, 8),
+        (9, 1, 9),
+        (15, 1, 15),
+        (16, 0, 0),
+        (17, 1, 1),
+    ];
+    for (svh, below, from) in cases {
+        assert_eq!(
+            glonass_file_svh(svh, RINEX_VERSION),
+            below,
+            "svh {svh} 2.11"
+        );
+        assert_eq!(
+            glonass_file_svh(svh, RINEX_VERSION_304),
+            below,
+            "svh {svh} 3.04"
+        );
+        assert_eq!(
+            glonass_file_svh(svh, RINEX_VERSION_305),
+            from,
+            "svh {svh} 3.05"
+        );
+    }
 }
