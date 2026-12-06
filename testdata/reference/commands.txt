@@ -1116,9 +1116,9 @@ this epoch.
               the line (c)), also those that have no satellite state.
   (r2) 3 raim_fde: exsat=<%2d> (<text>)
               A trial whose estpos failed (line 503). exsat is the satellite of the
-              record that the trial left out. The text is not the message of the trial: it is
-              the message of the first solve or, after an accepted trial, the text that
-              line 535 copied from msg_e (the variable msg of raim_fde).
+              record that the trial left out. The text (the variable msg of raim_fde) is not
+              the message of the trial: it is the message of the first solve or, after an
+              accepted trial, the text that line 535 copied from msg_e.
   (r3) 3 raim_fde: exsat=<%2d> lack of satellites nvsat=<%2d>
               A trial with fewer than 5 used satellites (lines 512 and 513). The data
               of this section has no such line.
