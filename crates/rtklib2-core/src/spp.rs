@@ -2089,8 +2089,8 @@ mod tests {
 
     fn assert_at_receiver(solution: &Solution) {
         let rr = receiver();
-        for axis in 0..3 {
-            let error = solution.position[axis] - rr[axis];
+        for (axis, (value, wanted)) in solution.position.iter().zip(&rr).enumerate() {
+            let error = value - wanted;
             assert!(error.abs() < 1e-4, "axis {axis}: {error}");
         }
     }

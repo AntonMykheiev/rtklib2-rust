@@ -411,8 +411,8 @@ fn stored_runs_agree_before_the_fault() {
     let on = field_lines("spp_raim_on_fault.pos");
     assert!(off.len() >= EPOCHS_BEFORE_FAULT);
     assert!(on.len() >= EPOCHS_BEFORE_FAULT);
-    for index in 0..EPOCHS_BEFORE_FAULT {
-        assert_eq!(off[index], on[index], "epoch {}", index + 1);
+    for (index, (off_line, on_line)) in off.iter().zip(&on).take(EPOCHS_BEFORE_FAULT).enumerate() {
+        assert_eq!(off_line, on_line, "epoch {}", index + 1);
     }
     // Without the rule the test would pass on two equal files: the lines after the fault are
     // different in the number of lines (10 and 20).
