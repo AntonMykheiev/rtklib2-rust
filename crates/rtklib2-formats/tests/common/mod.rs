@@ -1102,7 +1102,8 @@ pub fn read_rtk_run_file(run: &str, suffix: &str) -> String {
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()))
 }
 
-/// The three kinds of the `$ION` and `$SAT` ids are C satellite ids (`Gnn`, `Jnn`, ...).
+/// Reads the satellite id of a line `$ION` or `$SAT`: the text of C `satno2id` (`Gnn`, `Rnn`,
+/// `Enn`, `Jnn`, `Cnn`, `Inn`).
 fn parse_satellite_id(text: &str) -> rtklib2_core::sat::Satellite {
     text.parse()
         .unwrap_or_else(|_| panic!("not a satellite id: {text:?}"))
@@ -1143,9 +1144,15 @@ pub struct StatSatellite {
     pub azimuth: f64,
     /// Elevation (deg).
     pub elevation: f64,
-    /// Double-difference residual of the pseudorange (m); C `resp`.
+    /// Double-difference residual of the pseudorange (m); C `resp`. In an epoch that stops
+    /// before `ddres` (run `gps_age`, epochs of Q5) the value of the first frequency is the
+    /// single point pseudorange residual (`src/pntpos.c:703,710`) and the value of the second
+    /// frequency is the one that the last `ddres` of an earlier epoch left (the clearing at
+    /// `src/rtkpos.c:1235-1237` does not run). See section 15, line kind `$SAT`.
     pub code_residual: f64,
-    /// Double-difference residual of the carrier phase (m); C `resc`.
+    /// Double-difference residual of the carrier phase (m); C `resc`. In an epoch that stops
+    /// before `ddres`: 0 for the first frequency (`src/pntpos.c:703`), the value of an earlier
+    /// epoch for the second.
     pub phase_residual: f64,
     /// The satellite and frequency was used.
     pub valid: bool,
@@ -1180,7 +1187,9 @@ pub struct StatEpoch {
     pub tow: f64,
     /// Solution status, the Q of the `.pos` file.
     pub stat: u8,
-    /// `$POS`: the position state (ECEF, m).
+    /// `$POS`: the position state (ECEF, m). In an epoch that stops before the state copy of
+    /// `src/rtkpos.c:2124` (run `gps_age`, epochs of Q5) it is the state that the last earlier
+    /// epoch left.
     pub position: [f64; 3],
     /// `$POS`: the position of the fixed solution.
     pub fixed_position: [f64; 3],
@@ -1350,70 +1359,111 @@ pub enum RtkMessageKind {
 /// The number of message kinds.
 pub const RTK_MESSAGE_KINDS: usize = 16;
 
-/// A message of a trace extract (line kind (b)) with its numbers.
+/// The length of the time text `hh:mm:ss.ss` of a line `2 <time>: <message>`: C `errmsg` prints
+/// `time2str(sol.time, ..., 2)` without its first 11 characters, the date (`tstr+11`,
+/// `src/rtkpos.c:366-380`).
+pub const RTK_MESSAGE_TIME_LENGTH: usize = 11;
+
+/// A message of a trace extract (line kind (b)) with its numbers. Satellites are C satellite
+/// numbers; `receiver` is 1 for the rover and 2 for the base.
+///
+/// The frequency numbers are the numbers that C prints, and C does not count in the same way
+/// in every message (`testdata/reference/commands.txt`, section 15, line kind (b)). The parser
+/// stores the printed number and does not change it. Counted from 0: `CodeChange`. Counted from
+/// 1: `SlipForward`, `SlipBackward`, `SlipHalfCycle`, `SlipDoppler`, `OutlierRejected` and
+/// `LargeResidual`. `SlipGeometryFree` stores the number after the second `L` of `L1-L<k>`:
+/// the second frequency of the pair, counted from 1.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RtkMessage {
     /// `slip detected, code change (sat=%3d rcv=%d F=%d code=%2d %2s to %2d %2s)`, line 668.
     CodeChange {
         satellite: u8,
         receiver: u8,
+        /// Frequency counted from 0 (C passes `f`).
         frequency: u8,
+        /// The code number before the change, and its name (C `code2obs`, `%2s`).
         old_code: u8,
+        old_code_name: String,
+        /// The code number after the change, and its name.
         new_code: u8,
+        new_code_name: String,
     },
     /// `slip detected forward (sat=%2d rcv=%d F=%d LLI=%x)`, line 695.
     SlipForward {
         satellite: u8,
         receiver: u8,
+        /// Frequency counted from 1 (C prints `f+1`).
         frequency: u8,
+        /// The LLI byte of the observation (printed in hex).
         lli: u8,
     },
-    /// `slip detected backward (...)`, line 702.
+    /// `slip detected backward (sat=%2d rcv=%d F=%d LLI=%x)`, line 702.
     SlipBackward {
         satellite: u8,
         receiver: u8,
+        /// Frequency counted from 1 (C prints `f+1`).
         frequency: u8,
+        /// The 2 bits of LLI that C kept from the last epoch for this receiver (lines 689
+        /// and 690), printed in hex.
         lli: u8,
     },
     /// `slip detected half-cyc (sat=%2d rcv=%d F=%d LLI=%x->%x)`, line 710.
     SlipHalfCycle {
         satellite: u8,
         receiver: u8,
+        /// Frequency counted from 1 (C prints `f+1`).
         frequency: u8,
+        /// The 2 bits of LLI that C kept from the last epoch for this receiver (hex).
         old_lli: u8,
+        /// The LLI byte of the observation (hex).
         new_lli: u8,
     },
     /// `slip detected GF jump (sat=%2d L1-L%d dGF=%.3f)`, line 747.
     SlipGeometryFree {
         satellite: u8,
+        /// The second frequency of the pair, counted from 1 (the printed `k+1`; the first is
+        /// always `L1`).
         frequency: u8,
+        /// The old geometry-free phase minus the new one, `gf0-gf1` (m).
         jump: f64,
     },
     /// `slip detected doppler (sat=%2d rcv=%d dL%d=%.3f off=%.3f tt=%.2f)`, line 798.
     SlipDoppler {
         satellite: u8,
         receiver: u8,
+        /// Frequency counted from 1 (C prints `f+1`).
         frequency: u8,
+        /// The Doppler-phase difference minus the mean of the epoch (cycles/s).
         difference: f64,
+        /// The mean of the epoch (cycles/s).
         offset: f64,
+        /// The time since the last phase of this receiver, satellite and frequency (s).
         interval: f64,
     },
     /// `outlier rejected (sat=%3d-%3d %s%d v=%.3f)`, line 1378.
     OutlierRejected {
+        /// The reference satellite.
         reference: u8,
         satellite: u8,
+        /// A pseudorange (`P`) and not a carrier phase (`L`).
         code: bool,
+        /// Frequency counted from 1 (C prints `frq+1`).
         frequency: u8,
+        /// The double-difference residual (m).
         residual: f64,
     },
-    /// `large residual (sat=%2d-%2d %s%d v=%6.3f sig=%.3f)`, line 1965. `kind` is `L`, `P` or
-    /// `C`.
+    /// `large residual (sat=%2d-%2d %s%d v=%6.3f sig=%.3f)`, line 1965.
     LargeResidual {
         reference: u8,
         satellite: u8,
+        /// `L` (phase), `P` (code) or `C` (the baseline constraint row, printed as
+        /// `sat= 0- 0 C1`; lines 1432 and 1960 to 1964).
         kind: char,
+        /// Frequency counted from 1 (C prints `freq+1`).
         frequency: u8,
+        /// The residual (m).
         residual: f64,
+        /// The square root of the variance of the residual (m).
         sigma: f64,
     },
     /// `initial base station position error`, line 2016.
@@ -1506,21 +1556,29 @@ fn parse_double_difference_head(text: &str) -> (u8, u8, char, u8) {
 /// Parses the text of a line `2 <hh:mm:ss.ss>: <message>` after the colon and the blank.
 pub fn parse_rtk_message(text: &str) -> RtkMessage {
     if text.starts_with("slip detected, code change") {
-        let code_text = text.split_once(" code=").expect("code=").1;
+        // `code=%2d %2s to %2d %2s`: a number and a name; the name can be blank.
+        let (old_text, new_text) = text
+            .split_once(" code=")
+            .expect("code=")
+            .1
+            .split_once(" to ")
+            .expect("to");
+        let code_and_name = |part: &str| -> (u8, String) {
+            let part = part.trim_end_matches(')');
+            let mut words = part.split_whitespace();
+            let code = number(words.next().unwrap_or(""));
+            (code, words.collect::<Vec<&str>>().join(" "))
+        };
+        let (old_code, old_code_name) = code_and_name(old_text);
+        let (new_code, new_code_name) = code_and_name(new_text);
         RtkMessage::CodeChange {
             satellite: number(token_after(text, "sat=")),
             receiver: number(token_after(text, "rcv=")),
             frequency: number(token_after(text, "F=")),
-            old_code: number(code_text.split_whitespace().next().unwrap_or("")),
-            new_code: number(
-                code_text
-                    .split_once(" to ")
-                    .expect("to")
-                    .1
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or(""),
-            ),
+            old_code,
+            old_code_name,
+            new_code,
+            new_code_name,
         }
     } else if text.starts_with("slip detected forward") {
         RtkMessage::SlipForward {
@@ -1734,7 +1792,7 @@ pub fn parse_rtk_trace_extract(text: &str) -> Vec<RtkTraceEpoch> {
             let (time, message) = rest
                 .split_once(": ")
                 .unwrap_or_else(|| panic!("bad message line: {line:?}"));
-            assert_eq!(time.len(), 11, "time text of {line:?}");
+            assert_eq!(time.len(), RTK_MESSAGE_TIME_LENGTH, "time text of {line:?}");
             RtkTraceLine::Message {
                 time: time.to_string(),
                 message: parse_rtk_message(message),

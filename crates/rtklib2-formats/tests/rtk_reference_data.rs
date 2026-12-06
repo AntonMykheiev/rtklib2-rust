@@ -55,6 +55,15 @@ const GPS_BASE_XYZ: [&str; 3] = ["-3978242.4348", "3382841.1715", "3649902.7667"
 /// The base position of the multi runs, the header of the STR2 file (section 13).
 const STR2_XYZ: [&str; 3] = ["-4467075.2351", "2683011.8470", "-3667007.0409"];
 
+/// The header position of the rover file `07590920.05o` (section 13).
+const GPS_ROVER_XYZ: [f64; 3] = [-3976219.5082, 3382372.5671, 3652512.9849];
+
+/// The satellite records of `30400920.05o` (section 13).
+const GPS_BASE_RECORDS: usize = 1039;
+
+/// The satellite records of `30400920_60s.05o` (section 13).
+const GPS_BASE_60S_RECORDS: usize = 519;
+
 /// The distance of the header positions of the rover and the base of the GPS pair (m, section
 /// 13) as the text of `pos2-baselen` in the run `gps_baselen`.
 const GPS_BASELINE: &str = "3335.4252";
@@ -77,6 +86,8 @@ struct RunFacts {
     /// The changes of the option file against `rtk_gps_kin.conf` (GPS runs) or
     /// `rtk_multi_kin.conf` (multi runs), as `key=value`.
     conf_changes: &'static [&'static str],
+    /// The size in bytes of the option file.
+    conf_size: usize,
     /// The lines of the `.pos` file without the header.
     pos_lines: usize,
     /// The number of lines for each Q from 1 to 5.
@@ -99,6 +110,7 @@ const RUNS: [RunFacts; 20] = [
     RunFacts {
         name: "gps_kin",
         conf_changes: &[],
+        conf_size: 1984,
         pos_lines: 120,
         q: [0, 119, 0, 1, 0],
         stat_lines: [120, 120, 120, 0, 0, 1504], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
@@ -110,6 +122,7 @@ const RUNS: [RunFacts; 20] = [
     RunFacts {
         name: "gps_static",
         conf_changes: &["pos1-posmode=static"],
+        conf_size: 1981,
         pos_lines: 120,
         q: [0, 120, 0, 0, 0],
         stat_lines: [120, 120, 120, 0, 0, 1500], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
@@ -121,6 +134,7 @@ const RUNS: [RunFacts; 20] = [
     RunFacts {
         name: "gps_nodyn",
         conf_changes: &["pos1-dynamics=off"],
+        conf_size: 1985,
         pos_lines: 115,
         q: [0, 115, 0, 0, 0],
         stat_lines: [115, 115, 115, 0, 0, 1450], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
@@ -132,6 +146,7 @@ const RUNS: [RunFacts; 20] = [
     RunFacts {
         name: "gps_l1",
         conf_changes: &["pos1-frequency=l1"],
+        conf_size: 1981,
         pos_lines: 120,
         q: [0, 120, 0, 0, 0],
         stat_lines: [120, 120, 120, 0, 0, 750], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
@@ -143,6 +158,7 @@ const RUNS: [RunFacts; 20] = [
     RunFacts {
         name: "gps_age",
         conf_changes: &["pos2-maxage=0.005", "out-outsingle=on"],
+        conf_size: 1986,
         pos_lines: 115,
         q: [0, 72, 0, 1, 42],
         stat_lines: [115, 115, 115, 0, 0, 1450], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
@@ -154,6 +170,7 @@ const RUNS: [RunFacts; 20] = [
     RunFacts {
         name: "gps_outage",
         conf_changes: &["pos2-aroutcnt=2"],
+        conf_size: 1983,
         pos_lines: 120,
         q: [0, 119, 0, 1, 0],
         stat_lines: [120, 120, 120, 0, 0, 1504], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
@@ -165,6 +182,7 @@ const RUNS: [RunFacts; 20] = [
     RunFacts {
         name: "gps_reject",
         conf_changes: &["pos2-rejphase=0.02", "pos2-rejcode=2"],
+        conf_size: 1986,
         pos_lines: 120,
         q: [0, 49, 0, 71, 0],
         stat_lines: [120, 120, 120, 0, 0, 1500], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
@@ -176,6 +194,7 @@ const RUNS: [RunFacts; 20] = [
     RunFacts {
         name: "gps_gf",
         conf_changes: &["pos2-slipthres=0.01"],
+        conf_size: 1984,
         pos_lines: 120,
         q: [0, 120, 0, 0, 0],
         stat_lines: [120, 120, 120, 0, 0, 1500], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
@@ -187,6 +206,7 @@ const RUNS: [RunFacts; 20] = [
     RunFacts {
         name: "gps_mask",
         conf_changes: &["pos1-elmask=30"],
+        conf_size: 1984,
         pos_lines: 116,
         q: [0, 116, 0, 0, 0],
         stat_lines: [116, 116, 116, 0, 0, 1016], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
@@ -198,6 +218,7 @@ const RUNS: [RunFacts; 20] = [
     RunFacts {
         name: "gps_niter",
         conf_changes: &["pos2-niter=3"],
+        conf_size: 1984,
         pos_lines: 120,
         q: [0, 120, 0, 0, 0],
         stat_lines: [120, 120, 120, 0, 0, 1504], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
@@ -209,6 +230,7 @@ const RUNS: [RunFacts; 20] = [
     RunFacts {
         name: "gps_iono",
         conf_changes: &["pos1-ionoopt=est-stec"],
+        conf_size: 1988,
         pos_lines: 120,
         q: [0, 120, 0, 0, 0],
         stat_lines: [120, 120, 120, 750, 0, 1500], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
@@ -220,6 +242,7 @@ const RUNS: [RunFacts; 20] = [
     RunFacts {
         name: "gps_ztd",
         conf_changes: &["pos1-tropopt=est-ztd"],
+        conf_size: 1987,
         pos_lines: 120,
         q: [0, 120, 0, 0, 0],
         stat_lines: [120, 120, 120, 0, 240, 1500], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
@@ -231,6 +254,7 @@ const RUNS: [RunFacts; 20] = [
     RunFacts {
         name: "gps_ztdgrad",
         conf_changes: &["pos1-tropopt=est-ztdgrad"],
+        conf_size: 1991,
         pos_lines: 66,
         q: [0, 65, 0, 1, 0],
         stat_lines: [66, 66, 66, 0, 132, 796], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
@@ -242,6 +266,7 @@ const RUNS: [RunFacts; 20] = [
     RunFacts {
         name: "gps_iflc",
         conf_changes: &["pos1-ionoopt=dual-freq"],
+        conf_size: 1989,
         pos_lines: 120,
         q: [0, 120, 0, 0, 0],
         stat_lines: [120, 120, 120, 0, 0, 750], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
@@ -253,6 +278,7 @@ const RUNS: [RunFacts; 20] = [
     RunFacts {
         name: "gps_baselen",
         conf_changes: &["pos2-baselen=3335.4252", "pos2-basesig=0.001"],
+        conf_size: 1996,
         pos_lines: 120,
         q: [0, 120, 0, 0, 0],
         stat_lines: [120, 120, 120, 0, 0, 1510], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
@@ -264,6 +290,7 @@ const RUNS: [RunFacts; 20] = [
     RunFacts {
         name: "gps_intp",
         conf_changes: &["pos2-maxage=60", "misc-timeinterp=on"],
+        conf_size: 1983,
         pos_lines: 119,
         q: [0, 119, 0, 0, 0],
         stat_lines: [119, 119, 119, 0, 0, 1490], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
@@ -275,6 +302,7 @@ const RUNS: [RunFacts; 20] = [
     RunFacts {
         name: "multi_kin",
         conf_changes: &[],
+        conf_size: 1986,
         pos_lines: 120,
         q: [0, 120, 0, 0, 0],
         stat_lines: [120, 120, 120, 0, 0, 8466], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
@@ -286,6 +314,7 @@ const RUNS: [RunFacts; 20] = [
     RunFacts {
         name: "multi_static",
         conf_changes: &["pos1-posmode=static"],
+        conf_size: 1983,
         pos_lines: 120,
         q: [0, 120, 0, 0, 0],
         stat_lines: [120, 120, 120, 0, 0, 8464], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
@@ -297,6 +326,7 @@ const RUNS: [RunFacts; 20] = [
     RunFacts {
         name: "multi_dop",
         conf_changes: &["pos2-dopthres=1.0"],
+        conf_size: 1988,
         pos_lines: 120,
         q: [0, 120, 0, 0, 0],
         stat_lines: [120, 120, 120, 0, 0, 8464], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
@@ -308,6 +338,7 @@ const RUNS: [RunFacts; 20] = [
     RunFacts {
         name: "multi_l3",
         conf_changes: &["pos1-frequency=l1+l2+l5"],
+        conf_size: 1989,
         pos_lines: 120,
         q: [0, 120, 0, 0, 0],
         stat_lines: [120, 120, 120, 0, 0, 12699], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
@@ -354,6 +385,8 @@ fn option_files_differ_from_the_base_file_as_section_14_says() {
         let base = conf_entries(&read_rtk_run_file(base_name, ".conf"));
         let entries = conf_entries(&read_rtk_run_file(run.name, ".conf"));
         assert_eq!(entries.len(), CONF_KEYS, "{}", run.name);
+        let text = read_rtk_run_file(run.name, ".conf");
+        assert_eq!(text.len(), run.conf_size, "{} size", run.name);
         let keys: Vec<&String> = entries.iter().map(|(k, _)| k).collect();
         let base_keys: Vec<&String> = base.iter().map(|(k, _)| k).collect();
         assert_eq!(keys, base_keys, "{}", run.name);
@@ -381,9 +414,8 @@ fn base_positions_of_the_option_files_are_the_header_positions() {
     let baselen = conf_entries(&read_rtk_run_file("gps_baselen", ".conf"));
     assert_eq!(conf_value(&baselen, "pos2-baselen"), GPS_BASELINE);
     // The distance of the header positions of the rover and the base.
-    let rover = [-3976219.5082_f64, 3382372.5671, 3652512.9849];
     let base: Vec<f64> = GPS_BASE_XYZ.iter().map(|t| t.parse().unwrap()).collect();
-    let distance = rover
+    let distance = GPS_ROVER_XYZ
         .iter()
         .zip(&base)
         .map(|(a, b)| (a - b) * (a - b))
@@ -541,9 +573,9 @@ fn base_file_of_the_multi_runs_is_read_in_full() {
 fn gps_base_file_has_the_records_of_section_13() {
     let base = read_obs_file(testdata("rinex").join("30400920.05o")).expect("base file");
     let records: usize = base.epochs.iter().map(|e| e.satellites.len()).sum();
-    assert_eq!(records, 1039);
+    assert_eq!(records, GPS_BASE_RECORDS);
     assert_eq!(base.skipped_records, 0);
     let short = read_obs_file(testdata("rinex").join("30400920_60s.05o")).expect("60 s file");
     let short_records: usize = short.epochs.iter().map(|e| e.satellites.len()).sum();
-    assert_eq!(short_records, 519);
+    assert_eq!(short_records, GPS_BASE_60S_RECORDS);
 }
