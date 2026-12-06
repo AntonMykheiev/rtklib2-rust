@@ -6,16 +6,22 @@ own projects with little effort.
 
 ## Status
 
-Early work. Slice S2 of the first milestone works: the crate `rtklib2` reads RINEX 2
-observation and GPS navigation files, computes a single point position (GPS only) for
-each epoch and writes a `.pos` file in the format of RTKLIB. Each epoch of the stored
-GPS data set agrees with the C program RTKLIB-EX within the tolerances of the tests,
-and the written `.pos` file is compared with the stored C file line by line (a
-standard deviation can differ in the last digit, because C stores it as `float`). More
-satellite systems, RTK and more file formats come next.
+Early work. Slices S2 and S3 of the first milestone work: the crate `rtklib2` reads
+RINEX 2 and RINEX 3 observation and navigation files, computes a single point position
+for each epoch with the pseudoranges of GPS, GLONASS, Galileo, BeiDou and QZSS (with an
+optional RAIM check), estimates the receiver velocity from the Doppler measurements and
+writes a `.pos` file in the format of RTKLIB (without the velocity columns). Each epoch
+of the stored data sets (GPS data of slice S2 and one hour of the station STR1 of
+Geoscience Australia) agrees with the C program RTKLIB-EX within the tolerances of the
+tests, and the `.pos` file written for the GPS data is compared with the stored C file
+line by line (a standard deviation can differ in the last digit, because C stores it as
+`float`). NavIC follows the rules of the C program, but no stored data set checks it.
+RTK and more file formats come next.
 
 The Cargo checks run on GitHub Actions on Linux, macOS and Windows, each on x86-64 and
-ARM64. The libraries build for Android and iOS; nothing is linked or run there.
+ARM64. The libraries build for Android and iOS; nothing is linked or run there. The
+crate `rtklib2-core` also builds without `std` (feature `libm`) for the bare-metal
+target `thumbv7em-none-eabihf`; nothing runs there.
 
 ## Origin and thanks
 

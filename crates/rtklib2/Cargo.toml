@@ -1,6 +1,6 @@
 [package]
 name = "rtklib2"
-description = "The main crate of a Rust rewrite of RTKLIB: GPS single point positioning from RINEX 2 files to a .pos file."
+description = "The main crate of a Rust rewrite of RTKLIB: single point positioning with GPS, GLONASS, Galileo, BeiDou and QZSS from RINEX 2 and 3 files to a .pos file."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

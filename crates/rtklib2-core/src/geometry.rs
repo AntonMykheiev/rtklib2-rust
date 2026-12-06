@@ -176,7 +176,8 @@ mod tests {
     use core::f64::consts::{FRAC_PI_2, PI};
 
     // No upstream test exists for `geodist` and `satazel`. The expected values are
-    // derived in each test; end-to-end checks come with the SPP task (RR-10).
+    // derived in each test; the end-to-end checks are the SPP reference tests of
+    // `rtklib2-formats`.
 
     /// Outcome rule 3 (C: `src/rtkcmn.c:3604`): a satellite below the Earth radius
     /// gives `None`; exactly the radius is still valid. The test uses the satellite
