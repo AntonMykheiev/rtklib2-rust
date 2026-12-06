@@ -20,8 +20,12 @@
 //! * RAWX: a payload that does not decode counts in [`SessionStats::bad_messages`]. A
 //!   message that gives no epoch (week 0, a time that is not valid) counts in
 //!   [`SessionStats::rawx_without_epoch`]. An epoch is solved at once; the result goes
-//!   into [`SessionEvent::Epoch`] unchanged, also an error. One [`Spp`] lives as long as
-//!   the session, so it starts each epoch at the last converged position.
+//!   into [`SessionEvent::Epoch`] unchanged, also an error. Before the solve, the
+//!   satellites of the epoch are sorted by [`Satellite`] (the order of the C satellite
+//!   numbers), as C `update_obs` does (`sortobs`, `src/rtksvr.c:175`; the order is that of
+//!   `cmpobs`, `src/rtkcmn.c:3097-3104`). C `sortobs` also removes a satellite that
+//!   comes twice (`src/rtkcmn.c:3121-3127`); the decoder never gives one. One [`Spp`]
+//!   lives as long as the session, so it starts each epoch at the last converged position.
 //! * SFRBX: a payload that does not decode counts in `bad_messages`. Before the first
 //!   epoch the message waits (at most [`EARLY_SUBFRAME_LIMIT`] messages; when the queue is
 //!   full the oldest message is dropped and [`SessionStats::dropped_subframes`] counts
@@ -38,7 +42,7 @@
 //!
 //! The rules of the routing are those of the test oracle `decode_ubx_log` of the tests of
 //! `rtklib2-formats` (the input loop of the C program `convbin`), except the limit of the
-//! waiting queue.
+//! waiting queue and the sort of the satellites before the solve.
 //!
 //! # C and the known differences
 //!
@@ -60,23 +64,28 @@
 //! * LD2 SFRBX messages before the first RAWX epoch wait (at most
 //!   [`EARLY_SUBFRAME_LIMIT`]) and are decoded with the time of the first epoch. C decodes
 //!   them at once, with the clock.
-//! * LD3 The store keeps every record. C keeps a current and a previous record of each
-//!   satellite (`src/rtksvr.c:188-199`). So `select` can find an older record that C has
-//!   dropped.
+//! * LD3 The store keeps every record, except a duplicate of a held record. C keeps a
+//!   current and a previous record of each satellite (`src/rtksvr.c:188-199`). So
+//!   `select` can find an older record that C has dropped.
 //! * LD4 The group delay is the one of the first record received. C takes the one of the
-//!   current record (`gettgd`, `src/pntpos.c:89-92`).
+//!   current record (`gettgd`, `src/pntpos.c:89-92`). For GLONASS it is the same: C
+//!   takes `dtaun` of the current record of the slot (`gettgd`, `src/pntpos.c:82-86`, on
+//!   the store of the server, which `update_eph` fills, `src/rtksvr.c:205-220`).
 //! * LD5 There is no limit of `MAXOBS*2` observations (`src/rtksvr.c:715`).
 //! * LD6 There is an event for every epoch, also without a solution. C writes a solution
 //!   only when the status is not `SOLQ_NONE` (`src/rtksvr.c:730-738`), and a null
 //!   solution at most once a second when there is none (`src/rtksvr.c:744-748`).
 //! * LD7 The session does not set the computer clock (`timeset`, `src/rtksvr.c:733-734`).
-//! * LD8 The satellites stay in the order of the RAWX message. C sorts them
-//!   (`src/rtksvr.c:175`). The order can change the last bits of a solution and, with
-//!   RAIM, the trial that wins on an equal rms.
+//! * LD8 (removed by RR-35) The session sorts the satellites as C does.
 //! * LD9 An epoch uses only the navigation data of the frames before it. C decodes all
 //!   bytes of one read first and then solves the epochs of that read
 //!   (`src/rtksvr.c:697`, `713-727`), so it also uses navigation data that came after
 //!   the epoch in the same read.
+//! * LD10 The engine gets `code_selection` `None`, so each satellite uses its best code of
+//!   index 0 that has a pseudorange. C uses the code in slot 0 (`src/pntpos.c:118`). That
+//!   is E1C with `-MULTICODE` (`src/rcv/ublox.c:192`, `:292`), and E1B or E1C, the later
+//!   one, without it (`src/rcv/ublox.c:245-246`). So a Galileo satellite with E1B and no
+//!   E1C is used here and not by C with `-MULTICODE`.
 //!
 //! Same as C `rtksvr`, different from `rnx2rtkp`: the inputs are not rounded.
 //!
@@ -287,7 +296,8 @@ impl UbxSppSession {
     }
 
     /// Solves one epoch with the store and appends the event.
-    fn solve_epoch(&mut self, epoch: ObsEpoch, out: &mut Vec<SessionEvent>) {
+    fn solve_epoch(&mut self, mut epoch: ObsEpoch, out: &mut Vec<SessionEvent>) {
+        sort_satellites(&mut epoch);
         let result = self.spp.solve(&epoch, &self.navigation);
         out.push(SessionEvent::Epoch {
             time: epoch.time,
@@ -296,11 +306,21 @@ impl UbxSppSession {
     }
 }
 
+/// Sorts the satellites of an epoch by [`Satellite`], the order of the C satellite numbers
+/// (`satno`, `src/rtkcmn.c:398-430`), which `cmpobs` uses (`src/rtkcmn.c:3097-3104`). The
+/// satellites of a decoder epoch are unique, so an unstable sort gives one order.
+fn sort_satellites(epoch: &mut ObsEpoch) {
+    epoch.satellites.sort_unstable_by_key(|obs| obs.satellite);
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
     use rtklib2_core::ephemeris::Ephemeris;
+    use rtklib2_core::obs::{SatObs, SignalObs};
+    use rtklib2_core::sat::System;
+    use rtklib2_core::signal::Code;
     use rtklib2_formats::rinex::{read_nav_file, read_obs_file};
     use rtklib2_formats::ubx::Message;
 
@@ -570,5 +590,122 @@ mod tests {
         );
         assert!(session.navigation().ephemerides().is_empty());
         assert!(session.navigation().klobuchar().is_none());
+    }
+
+    /// A made-up satellite observation with one signal (the values are not used).
+    fn made_up_obs(id: &str) -> SatObs {
+        SatObs {
+            satellite: id.parse().unwrap(),
+            signals: vec![SignalObs {
+                code: Code::L1C,
+                pseudorange: Some(2.0e7),
+                phase: None,
+                doppler: None,
+                snr: None,
+                lli: 0,
+            }],
+        }
+    }
+
+    /// A1: the sort gives the order of the C satellite numbers. The expected list is written
+    /// by hand from `satno` (`src/rtkcmn.c:398-430`): GPS, GLONASS, Galileo, QZSS, BeiDou,
+    /// NavIC, then SBAS (this build has no LEO). The test does not sort to make it.
+    #[test]
+    fn sort_follows_the_c_satellite_numbers() {
+        let mut epoch = ObsEpoch {
+            time: t1(),
+            satellites: ["S20", "C11", "J01", "E03", "R01", "G05", "I02", "G02"]
+                .into_iter()
+                .map(made_up_obs)
+                .collect(),
+            code_selection: None,
+        };
+        sort_satellites(&mut epoch);
+        let expected: Vec<Satellite> = ["G02", "G05", "R01", "E03", "J01", "C11", "I02", "S20"]
+            .into_iter()
+            .map(|id| id.parse().unwrap())
+            .collect();
+        let sorted: Vec<Satellite> = epoch.satellites.iter().map(|obs| obs.satellite).collect();
+        assert_eq!(sorted, expected);
+    }
+
+    /// The systems of the run `-sys G,R,E,J,C` (`app/consapp/rnx2rtkp/rnx2rtkp.c:145-149`).
+    const RUN_5_SYSTEMS: [System; 5] = [
+        System::Gps,
+        System::Glonass,
+        System::Galileo,
+        System::Qzss,
+        System::BeiDou,
+    ];
+
+    fn epoch_results(events: &[SessionEvent]) -> Vec<Result<Solution, Error>> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::Epoch { result, .. } => Some(result.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A2: the session solves an epoch with reversed satellites as it solves the sorted
+    /// epoch (C sorts before it solves, `src/rtksvr.c:175`). Data: the public files of the
+    /// station STR1. Premise A2P: the engine alone gives another result for the reversed
+    /// epochs in at least one epoch, so the data can see a missing sort (`untested` before
+    /// the first run).
+    #[test]
+    fn reversed_epoch_gives_the_result_of_the_sorted_epoch() {
+        let obs = read_obs_file(testdata("STR100AUS_R_20263000000_01H_30S_MO.rnx")).unwrap();
+        let nav = read_nav_file(testdata("STR100AUS_R_20263000000_01D_MN.rnx")).unwrap();
+        let mut options = SppOptions::default();
+        options.systems = RUN_5_SYSTEMS.to_vec();
+
+        let mut session = UbxSppSession::new(options.clone());
+        let mut events = Vec::new();
+        // The public navigation file has no Klobuchar values, so the engine uses the
+        // default ones (as C does); the session store gets them only when the file has them.
+        if let Some(klobuchar) = nav.klobuchar().copied() {
+            session.apply_nav_event(NavEvent::Klobuchar(klobuchar), &mut events);
+        }
+        for record in nav.ephemerides() {
+            session.apply_nav_event(NavEvent::Ephemeris(record.clone()), &mut events);
+        }
+        for record in nav.glonass_ephemerides() {
+            session.apply_nav_event(NavEvent::GlonassEphemeris(record.clone()), &mut events);
+        }
+        let reversed: Vec<ObsEpoch> = obs
+            .epochs
+            .iter()
+            .map(|epoch| {
+                let mut epoch = epoch.clone();
+                epoch.satellites.reverse();
+                epoch
+            })
+            .collect();
+        events.clear();
+        for epoch in &reversed {
+            session.solve_epoch(epoch.clone(), &mut events);
+        }
+        let from_session = epoch_results(&events);
+
+        let mut sorted_spp = Spp::new(options.clone());
+        let sorted: Vec<_> = obs
+            .epochs
+            .iter()
+            .map(|epoch| sorted_spp.solve(epoch, session.navigation()))
+            .collect();
+        let mut reversed_spp = Spp::new(options);
+        let unsorted: Vec<_> = reversed
+            .iter()
+            .map(|epoch| reversed_spp.solve(epoch, session.navigation()))
+            .collect();
+
+        assert_eq!(from_session.len(), obs.epochs.len());
+        assert!(sorted.iter().any(Result::is_ok), "premise: a result Ok");
+        assert!(
+            sorted != unsorted,
+            "premise A2P: the order changes a result"
+        );
+        assert_eq!(from_session, sorted);
     }
 }
