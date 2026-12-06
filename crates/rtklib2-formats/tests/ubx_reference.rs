@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use common::PosLine;
-use convbin::{NavValue, Q_VALUES, SppCounts, SppRule};
+use convbin::{NavValue, Q_VALUES, RINEX_VERSION, SppCounts, SppRule, glonass_file_svh};
 use local_record::{
     LOCAL_FOLDER_PREFIX, LOCAL_RECORD, LocalRecord, RECORD_SYSTEM_ORDER, RECORD_SYSTEMS,
     ZEDF9P_20261205, ZEDF9P_20261205_COUNTS, data_set_files, local_file, quiet_panics,
@@ -536,7 +536,7 @@ fn local_glonass_records() {
         same_gnav_value(eph.position[0] / M_TO_KM, pos_x);
         same_gnav_value(eph.velocity[0] / M_TO_KM, vel_x);
         same_gnav_value(eph.acceleration[0] / M_TO_KM, acc_x);
-        same_gnav_value(f64::from(eph.svh & 1), health);
+        same_gnav_value(f64::from(glonass_file_svh(eph.svh, RINEX_VERSION)), health);
         same_gnav_value(eph.position[1] / M_TO_KM, pos_y);
         same_gnav_value(eph.velocity[1] / M_TO_KM, vel_y);
         same_gnav_value(eph.acceleration[1] / M_TO_KM, acc_y);
