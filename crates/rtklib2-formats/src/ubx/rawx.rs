@@ -24,25 +24,34 @@
 //! # The signals that C drops
 //!
 //! C drops a signal when `sig_idx` gives a negative index (`src/rcv/ublox.c:284-300`,
-//! `src/rcv/ublox.c:485-488`). The reference build of `rnx2rtkp` has `NFREQ=4` and
-//! `NEXOBS=3` (`testdata/reference/commands.txt`, not the defaults 3 and 0 of
-//! `src/rtklib.h:159-164`). That file holds no `convbin` build: a `convbin` that is used
-//! for a comparison with this decoder must be built with the same `-DNFREQ=4
-//! -DNEXOBS=3`. With these values `sig_idx` keeps every code that
-//! [`ids::signal`] gives for a signal of GPS, GLONASS, Galileo, QZSS, NavIC and SBAS,
-//! because the extra slots hold GPS and QZSS L2 CM, Galileo E1 B and E5b I and QZSS L1S
-//! (`src/rcv/ublox.c:289-297`) and every other code has a frequency index below 4
-//! (`src/rtkcmn.c:611-706`, the last function is `code2freq_IRN`). It drops one case:
-//! BeiDou `1P` and `1D` (sigId 5 and 6), because the frequency index of BeiDou B1C is 4
-//! (`src/rtkcmn.c:690`). The decoder drops them too. It also drops a signal that
+//! `src/rcv/ublox.c:485-488`). The decoder ports the rule as the private function
+//! `sig_idx`. The reference build of `rnx2rtkp` (`testdata/reference/commands.txt`,
+//! section 2, "Build command") and the one of `convbin` (section 10, "Build of convbin")
+//! have `NFREQ=4` and `NEXOBS=3`, not the defaults 3 and 0 of `src/rtklib.h:159-164`.
+//! With these values `sig_idx` keeps every code that [`ids::signal`] gives for a signal of
+//! GPS, GLONASS, Galileo, QZSS, NavIC and SBAS, because the extra slots hold GPS and QZSS
+//! L2 CM, Galileo E1 B and E5b I and QZSS L1S (`src/rcv/ublox.c:289-297`) and every other
+//! code has a frequency index below 4 (`src/rtkcmn.c:611-706`, the last function is
+//! `code2freq_IRN`). It drops one
+//! case: BeiDou `1P` and `1D` (sigId 5 and 6), because the frequency index of BeiDou B1C
+//! is 4 (`src/rtkcmn.c:690`). The decoder drops them too. It also drops a signal that
 //! [`ids::signal`] does not list, as C does (`CODE_NONE` has no frequency index).
+//!
+//! - KS1. The decoder has the slots of the reference build (`NFREQ` 4, `NEXOBS` 3). A C
+//!   program built with other values keeps other signals: with the header defaults
+//!   `NFREQ` 3 and `NEXOBS` 0 (`src/rtklib.h:159`, `src/rtklib.h:164`) C drops GPS and
+//!   QZSS `2S`, Galileo `1B` and `7I` and QZSS `1Z` (the guards `nex<1` and `nex<2`,
+//!   `src/rcv/ublox.c:289-297`), and every code of frequency index 3 or more (Galileo
+//!   E6, QZSS L6, BeiDou B3, `src/rcv/ublox.c:299`). This is on purpose: the reference
+//!   build is the source of the expected values.
 //!
 //! # Known differences from C
 //!
 //! - K1. The state of C is kept for each frequency slot (`raw->lockt[sat-1][idx]`). The
 //!   state here is kept for each satellite and code. The two differ only when two codes
-//!   of one satellite share a slot (GPS L5 I and L5 Q, for example): C then keeps one
-//!   value for both (the later one wins), and this decoder keeps both codes. No source
+//!   of one satellite share a slot (GPS L5 I and L5 Q, for example; the slot is the one
+//!   of `sig_idx`): C then keeps one value for both (the later one wins), and this
+//!   decoder keeps both codes. No source
 //!   says whether a receiver sends two such signals in one epoch.
 //! - K2. C stops when `obs.data` holds `MAXOBS` satellite records (`n<MAXOBS`,
 //!   `src/rtklib.h:253`, `src/rcv/ublox.c:443`; `n` grows at `src/rcv/ublox.c:532`).
@@ -90,7 +99,7 @@
 
 use alloc::collections::BTreeMap;
 
-use rtklib2_core::obs::{ObsEpoch, SatObs, SignalObs};
+use rtklib2_core::obs::{CodeSelection, ObsEpoch, SatObs, SignalObs};
 use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::signal::Code;
 use rtklib2_core::time::Time;
@@ -348,13 +357,38 @@ fn version_0_code(system: System) -> Code {
     }
 }
 
-/// Whether C keeps a signal of this system and code (`sig_idx` gives a slot,
-/// `src/rcv/ublox.c:485`), for the reference build with `NFREQ=4` and `NEXOBS=3`. The
-/// only code that [`ids::signal`] gives and C drops is BeiDou `1P` and `1D`: their
-/// frequency index is 4 (`src/rtkcmn.c:690`), and `sig_idx` returns -1 for an index of
-/// `NFREQ` or more (`src/rcv/ublox.c:299`). See the module documentation.
-fn c_keeps(system: System, code: Code) -> bool {
-    !(system == System::BeiDou && matches!(code, Code::L1P | Code::L1D))
+/// `NFREQ` of the reference build: the number of the ordinary frequency slots of C
+/// (`src/rtklib.h:159`; the build value 4 is in `testdata/reference/commands.txt`,
+/// section "Build of convbin"). The one owner of the value is the core item.
+const NFREQ: usize = CodeSelection::FREQUENCY_INDEXES;
+
+/// `NEXOBS` of the reference build: the number of the extra slots of C after the
+/// ordinary ones (`src/rtklib.h:164`; the build value 3 is in
+/// `testdata/reference/commands.txt`, section "Build of convbin").
+const EXTRA_SLOTS: usize = 3;
+
+// The guards `nex<1` and `nex<2` of `sig_idx` (`src/rcv/ublox.c:289-297`) cannot fire
+// with `NEXOBS` 3. They are ported as this compile-time check, not testable at run time.
+const _: () = assert!(EXTRA_SLOTS >= 2);
+
+/// The frequency slot that C gives a signal, or `None` when C drops it. C: `sig_idx`,
+/// `src/rcv/ublox.c:284-300`; the call that drops a signal with a negative index is
+/// `src/rcv/ublox.c:485-488`. The special codes have an extra slot after the `NFREQ`
+/// ordinary ones: GPS `2S` (`src/rcv/ublox.c:289`), QZSS `2S` (`src/rcv/ublox.c:296`),
+/// Galileo `1B` (`src/rcv/ublox.c:292`), Galileo `7I` (`src/rcv/ublox.c:293`) and QZSS
+/// `1Z` (`src/rcv/ublox.c:297`).
+/// Every other code has its frequency index ([`Code::frequency_index`]) when that is
+/// below `NFREQ` (`src/rcv/ublox.c:299`). The slot number is only a test of "dropped or
+/// not" here: the state of the decoder is kept for each satellite and code (K1).
+fn sig_idx(system: System, code: Code) -> Option<usize> {
+    match (system, code) {
+        (System::Gps, Code::L2S) => Some(NFREQ),
+        (System::Galileo, Code::L1B) => Some(NFREQ),
+        (System::Galileo, Code::L7I) => Some(NFREQ + 1),
+        (System::Qzss, Code::L2S) => Some(NFREQ),
+        (System::Qzss, Code::L1Z) => Some(NFREQ + 1),
+        _ => code.frequency_index(system).filter(|index| *index < NFREQ),
+    }
 }
 
 impl RawxDecoder {
@@ -424,7 +458,7 @@ impl RawxDecoder {
             let Some(code) = code else {
                 continue; // CODE_NONE has no slot, src/rcv/ublox.c:485-488
             };
-            if !c_keeps(system, code) {
+            if sig_idx(system, code).is_none() {
                 continue; // src/rcv/ublox.c:485-488
             }
             if system == System::BeiDou && is_geo(satellite.prn()) && phase != 0.0 {
@@ -1443,5 +1477,47 @@ mod tests {
     #[test]
     fn message_has_its_class_and_id() {
         assert_eq!((Rawx::CLASS, Rawx::ID), (0x02, 0x15));
+    }
+
+    #[test]
+    fn sig_idx_gives_the_slot_of_c_for_each_listed_case() {
+        // `sig_idx` with NFREQ=4 and NEXOBS=3: the extra slots are 4 and 5
+        // (src/rcv/ublox.c:289-297); every other code has its frequency index of
+        // src/rtkcmn.c:611-706 when it is below 4 (src/rcv/ublox.c:299). The expected
+        // slot is written as a literal from these C lines, not from `frequency_index`.
+        let cases: [(System, Code, Option<usize>); 24] = [
+            (System::Gps, Code::L1C, Some(0)),     // src/rtkcmn.c:616
+            (System::Gps, Code::L2L, Some(1)),     // src/rtkcmn.c:617
+            (System::Gps, Code::L2S, Some(4)),     // src/rcv/ublox.c:289
+            (System::Gps, Code::L5Q, Some(2)),     // src/rtkcmn.c:618
+            (System::Gps, Code::L7Q, None),        // no GPS band 7, src/rtkcmn.c:620
+            (System::Glonass, Code::L2C, Some(1)), // src/rtkcmn.c:632-635
+            (System::Galileo, Code::L1B, Some(4)), // src/rcv/ublox.c:292
+            (System::Galileo, Code::L7I, Some(5)), // src/rcv/ublox.c:293
+            (System::Galileo, Code::L7Q, Some(1)), // src/rtkcmn.c:649
+            (System::Galileo, Code::L6A, Some(3)), // src/rtkcmn.c:651
+            (System::Qzss, Code::L1C, Some(0)),    // src/rtkcmn.c:662
+            (System::Qzss, Code::L2S, Some(4)),    // src/rcv/ublox.c:296
+            (System::Qzss, Code::L1Z, Some(5)),    // src/rcv/ublox.c:297
+            (System::Qzss, Code::L5I, Some(2)),    // src/rtkcmn.c:664
+            (System::BeiDou, Code::L2I, Some(0)),  // src/rtkcmn.c:686
+            (System::BeiDou, Code::L7I, Some(1)),  // src/rtkcmn.c:687
+            (System::BeiDou, Code::L5P, Some(2)),  // src/rtkcmn.c:688
+            (System::BeiDou, Code::L5D, Some(2)),  // src/rtkcmn.c:688
+            (System::BeiDou, Code::L6I, Some(3)),  // src/rtkcmn.c:689
+            (System::BeiDou, Code::L1P, None),     // index 4: src/rtkcmn.c:690, src/rcv/ublox.c:299
+            (System::BeiDou, Code::L1D, None),     // index 4: src/rtkcmn.c:690, src/rcv/ublox.c:299
+            (System::Navic, Code::L5A, Some(0)),   // src/rtkcmn.c:701
+            (System::Navic, Code::L1C, Some(2)),   // src/rtkcmn.c:703
+            (System::Sbas, Code::L1C, Some(0)),    // src/rtkcmn.c:675
+        ];
+        for (system, code, expected) in cases {
+            assert_eq!(
+                sig_idx(system, code),
+                expected,
+                "{system:?} {}",
+                code.rinex()
+            );
+        }
     }
 }

@@ -26,6 +26,11 @@ use convbin::{
     gnav_tof_value, nav_value_matches, parse_gnav_211, parse_nav_211, parse_nav_value,
     parse_obs_211, print_bound, rinex2_slot, ttr_value, written_epochs,
 };
+use convbin::{
+    OBS_MODULUS, RINEX_VERSION_304, VERSION_3_FIRST, VERSION_4_FIRST, parse_obs_304, printed_lli,
+    printed_value_matches, rinex3_slot, scanned_types_304, signal_kind_value, version_3_digit,
+    version_3_takes, written_epochs_304,
+};
 use rtklib2_core::Error;
 use rtklib2_core::atmos::Klobuchar;
 use rtklib2_core::ephemeris::{Ephemeris, GlonassEphemeris, GroupDelay, Navigation};
@@ -1080,7 +1085,13 @@ fn changed(old: &str, new: &str) -> String {
 /// it names and does not fail an earlier one.
 #[track_caller]
 fn assert_rule(text: &str, rule: &str, reason: &str) {
-    let error = error_of(text);
+    check_rule(&error_of(text), rule, reason);
+}
+
+/// The check of `assert_rule` for an error text that is already there: the one owner for
+/// the parser of the 2.11 file and the parser of the 3.04 file.
+#[track_caller]
+fn check_rule(error: &str, rule: &str, reason: &str) {
     assert!(
         error.starts_with(&format!("{rule} line ")),
         "expected {rule}, got {error}"
@@ -3260,4 +3271,900 @@ fn compare_spp_run_names_raim() {
         Err(SppRule::Raim)
     ));
     assert!(matches!(run(false, "spp_raim_off_fault.pos"), Ok(())));
+}
+
+// ---------------------------------------------------------------------------------
+// version_3_digit, version_3_takes (task RR-72)
+// ---------------------------------------------------------------------------------
+
+/// Source: the rows of `ver3code`, `src/convrnx.c:101-107`; the code of each column is
+/// in the comment lines `src/convrnx.c:99-100`. Each list is the set of codes that the
+/// decoder can give for the system (`ubx_sig`, `src/rcv/ublox.c:178-229`, and
+/// `src/rcv/ublox.c:482`), written by hand, with the digit of its row.
+#[test]
+fn version_3_digit_follows_the_rows_of_ver3code() {
+    let rows: [(System, &[Code], u32); 8] = [
+        (
+            G,
+            &[Code::L1C, Code::L2L, Code::L2S, Code::L5I, Code::L5Q],
+            0,
+        ),
+        (R, &[Code::L1C, Code::L2C], 0),
+        (
+            E,
+            &[
+                Code::L1C,
+                Code::L1B,
+                Code::L1X,
+                Code::L5I,
+                Code::L5Q,
+                Code::L7I,
+                Code::L7Q,
+                Code::L6B,
+                Code::L6C,
+                Code::L6A,
+            ],
+            0,
+        ),
+        (
+            J,
+            &[
+                Code::L1C,
+                Code::L1Z,
+                Code::L2S,
+                Code::L2L,
+                Code::L5I,
+                Code::L5Q,
+            ],
+            2,
+        ),
+        (S, &[Code::L1C], 0),
+        (C, &[Code::L2I, Code::L7I, Code::L6I], 1),
+        (C, &[Code::L1P, Code::L1D, Code::L5P, Code::L5D], 4),
+        (I, &[Code::L5A], 3),
+    ];
+    for (system, codes, digit) in rows {
+        for code in codes {
+            assert_eq!(
+                version_3_digit(system, *code),
+                Some(digit),
+                "{} {}",
+                system.letter(),
+                code.rinex()
+            );
+        }
+    }
+    // NavIC L1 C has the character `.` in `src/convrnx.c:107`: convbin never writes it
+    // in version 3. A code that the decoder never gives is not in the table (the limit
+    // L2 of the record): GPS L1 W has the digit 0 in C, and the table gives `None`.
+    assert_eq!(version_3_digit(I, Code::L1C), None);
+    assert_eq!(version_3_digit(G, Code::L1W), None);
+}
+
+/// Source: `src/convrnx.c:422-428`: the code is taken when its digit is at most
+/// `rnxver-300`. BeiDou L5 P has the digit 4, QZSS L1 C has the digit 2 and GPS L1 C the
+/// digit 0 (`src/convrnx.c:101`, `src/convrnx.c:104`, `src/convrnx.c:106`).
+#[test]
+fn version_3_takes_compares_the_digit_with_the_version() {
+    assert!(version_3_takes(RINEX_VERSION_304, C, Code::L5P));
+    assert!(!version_3_takes(RINEX_VERSION_304 - 1, C, Code::L5P));
+    assert!(version_3_takes(RINEX_VERSION_304 - 2, J, Code::L1C));
+    assert!(!version_3_takes(RINEX_VERSION_304 - 3, J, Code::L1C));
+    assert!(version_3_takes(VERSION_3_FIRST, G, Code::L1C));
+    assert!(!version_3_takes(RINEX_VERSION_304, I, Code::L1C));
+}
+
+/// Source: `src/convrnx.c:415-421`: from `rnxver` 400 C reads `ver4code`, which is not
+/// ported, so the function refuses the version and does not give a wrong answer. The
+/// versions below the bound answer.
+#[test]
+fn version_3_takes_refuses_a_version_of_four_or_more() {
+    let below = catch_unwind(|| version_3_takes(VERSION_4_FIRST - 1, G, Code::L1C));
+    assert_eq!(below.ok(), Some(true));
+    let at = catch_unwind(|| version_3_takes(VERSION_4_FIRST, G, Code::L1C));
+    assert!(at.is_err());
+}
+
+// ---------------------------------------------------------------------------------
+// rinex3_slot
+// ---------------------------------------------------------------------------------
+
+/// Source: `src/rinex.c:2430-2433`: `strcmp(code2obs(c), tobs+1)`, so the kind letter of
+/// the type is not compared; `src/rinex.c:2382`: an empty slot is skipped.
+#[test]
+fn rinex3_slot_compares_the_code_without_the_kind() {
+    let two = codes(&[(0, Code::L1C), (1, Code::L2L)]);
+    assert_eq!(rinex3_slot(&two, "C2L"), Some(1));
+    assert_eq!(rinex3_slot(&two, "S2L"), Some(1));
+    assert_eq!(rinex3_slot(&two, "L1C"), Some(0));
+    assert_eq!(rinex3_slot(&two, "C2S"), None);
+    // The hit is behind two empty slots.
+    let late = codes(&[(2, Code::L5Q)]);
+    assert_eq!(rinex3_slot(&late, "D5Q"), Some(2));
+    assert_eq!(rinex3_slot(&codes(&[]), "C1C"), None);
+    // The first slot in slot order wins.
+    let twice = codes(&[(1, Code::L2L), (3, Code::L2L)]);
+    assert_eq!(rinex3_slot(&twice, "C2L"), Some(1));
+}
+
+// ---------------------------------------------------------------------------------
+// scanned_types_304
+// ---------------------------------------------------------------------------------
+
+/// A signal with a made-up value of each of the four kinds and no LLI.
+fn all_four(code: Code) -> SignalObs {
+    full_signal(code, 21_000_000.5, 110_000_000.25, -1500.5, 42.0, 0)
+}
+
+/// The scanned types of a system, sorted (the set order).
+fn scanned_of(
+    result: &[(System, std::collections::BTreeSet<String>)],
+    system: System,
+) -> Vec<&str> {
+    result
+        .iter()
+        .find(|(listed, _)| *listed == system)
+        .map(|(_, set)| set.iter().map(String::as_str).collect())
+        .unwrap_or_default()
+}
+
+/// Source: `src/convrnx.c:798-803` and `src/convrnx.c:430-435`: each kind with a value
+/// gives a type, in the kinds `CLDS`.
+#[test]
+fn scanned_types_304_gives_each_kind_with_a_value() {
+    let epochs = [epoch(100.0, vec![sat_obs(G, 1, vec![all_four(Code::L1C)])])];
+    let result = scanned_types_304(&epochs);
+    assert_eq!(scanned_of(&result, G), ["C1C", "D1C", "L1C", "S1C"]);
+}
+
+/// Source: `src/convrnx.c:799-800`: a pseudorange of 0.0 and a phase that is not there
+/// set no bit, so there is no `C` and no `L` type. The Doppler lists the code.
+#[test]
+fn scanned_types_304_a_zero_value_sets_no_bit() {
+    let signal = SignalObs {
+        code: Code::L1C,
+        pseudorange: Some(0.0),
+        phase: None,
+        doppler: Some(-1500.5),
+        snr: None,
+        lli: 0,
+    };
+    let result = scanned_types_304(&[epoch(100.0, vec![sat_obs(G, 1, vec![signal])])]);
+    assert_eq!(scanned_of(&result, G), ["D1C"]);
+}
+
+/// Source: `src/convrnx.c:798-803`: a kind that first comes in a later epoch is added.
+/// `src/convrnx.c:779-804`: the scan is its own pass, so an epoch 10 s before the one
+/// before it (which `convobs` would skip, `src/convrnx.c:1051`) still adds its types.
+#[test]
+fn scanned_types_304_adds_a_later_kind_and_reads_every_epoch() {
+    let range = || vec![sat_obs(G, 1, vec![range_only(Code::L1C)])];
+    let phase = vec![sat_obs(
+        G,
+        1,
+        vec![signal(Code::L1C, None, Some(110_000_000.25), 0)],
+    )];
+    let doppler = SignalObs {
+        code: Code::L1C,
+        pseudorange: None,
+        phase: None,
+        doppler: Some(-1500.5),
+        snr: None,
+        lli: 0,
+    };
+    let early = vec![sat_obs(G, 1, vec![doppler])];
+    let result = scanned_types_304(&[
+        epoch(100.0, range()),
+        epoch(101.0, phase),
+        epoch(90.0, early),
+    ]);
+    assert_eq!(scanned_of(&result, G), ["C1C", "D1C", "L1C"]);
+}
+
+/// Source: BeiDou L1 P has no slot (`src/rcv/ublox.c:299`) and BeiDou L2 I has the
+/// digit 1 (`src/convrnx.c:106`): only the types of L2 I are listed. NavIC L1 C has the
+/// character `.` (`src/convrnx.c:107`) and NavIC L5 A has the digit 3. QZSS L1 S (`1Z`)
+/// is in the extra slot and has the digit 2 (`src/rcv/ublox.c:297`, `src/convrnx.c:104`).
+#[test]
+fn scanned_types_304_beidou_navic_and_qzss() {
+    let epochs = [epoch(
+        100.0,
+        vec![
+            sat_obs(C, 6, vec![all_four(Code::L1P), all_four(Code::L2I)]),
+            sat_obs(I, 2, vec![range_only(Code::L1C), range_only(Code::L5A)]),
+            sat_obs(J, 193, vec![range_only(Code::L1Z)]),
+        ],
+    )];
+    let result = scanned_types_304(&epochs);
+    assert_eq!(scanned_of(&result, C), ["C2I", "D2I", "L2I", "S2I"]);
+    assert_eq!(scanned_of(&result, I), ["C5A"]);
+    assert_eq!(scanned_of(&result, J), ["C1Z"]);
+}
+
+/// Source: `src/rcv/ublox.c:534-541`: L5 I and L5 Q of one satellite share slot 2 and the
+/// later one wins, so only the types of L5 Q are listed (L5 I has a phase here and would
+/// add `L5I`).
+#[test]
+fn scanned_types_304_a_shared_slot_lists_the_later_code_only() {
+    let both = vec![
+        signal(Code::L5I, Some(21_000_000.5), Some(110_000_000.25), 0),
+        range_only(Code::L5Q),
+    ];
+    let result = scanned_types_304(&[epoch(100.0, vec![sat_obs(G, 1, both)])]);
+    assert_eq!(scanned_of(&result, G), ["C5Q"]);
+}
+
+/// Source: `syscodes`, `src/rinex.c:137`: the systems come in the order G R E J S C I; a
+/// system with no type (SBAS here) is not in the result.
+#[test]
+fn scanned_types_304_orders_the_systems_as_the_header() {
+    let one = |system: System, prn: u8, code: Code| sat_obs(system, prn, vec![range_only(code)]);
+    let epochs = [epoch(
+        100.0,
+        vec![
+            one(I, 2, Code::L5A),
+            one(C, 6, Code::L2I),
+            one(J, 193, Code::L1C),
+            one(E, 4, Code::L1C),
+            one(R, 1, Code::L1C),
+            one(G, 1, Code::L1C),
+        ],
+    )];
+    let result = scanned_types_304(&epochs);
+    let order: Vec<System> = result.iter().map(|(system, _)| *system).collect();
+    assert_eq!(order, [G, R, E, J, C, I]);
+}
+
+// ---------------------------------------------------------------------------------
+// written_epochs_304
+// ---------------------------------------------------------------------------------
+
+/// The made-up lists: the types of one system.
+fn list(system: System, names: &[&str]) -> (System, Vec<String>) {
+    (system, types(names))
+}
+
+/// Source: `src/rinex.c:2497-2504`: a satellite is written when the list of its system
+/// has a type with a slot. BeiDou, QZSS and NavIC satellites are written; SBAS has no
+/// list, so S120 is not written.
+#[test]
+fn written_epochs_304_writes_the_systems_whose_list_takes_a_code() {
+    let lists = [list(J, &["C1C"]), list(C, &["C2I"]), list(I, &["C5A"])];
+    let epochs = [epoch(
+        100.0,
+        vec![
+            sat_obs(C, 6, vec![range_only(Code::L2I)]),
+            sat_obs(S, 120, vec![range_only(Code::L1C)]),
+            sat_obs(J, 193, vec![range_only(Code::L1C)]),
+            sat_obs(I, 2, vec![range_only(Code::L5A)]),
+        ],
+    )];
+    let (written, shared) = written_epochs_304(&epochs, &lists);
+    assert_eq!(prns(&written), [vec![6, 193, 2]]);
+    assert_eq!(shared, 0);
+}
+
+/// Source: `src/rinex.c:2497-2498`: the list is the one of the system of the satellite.
+/// The list of Galileo has `C1C`, and a GPS satellite with L1 C is not taken by it.
+#[test]
+fn written_epochs_304_a_list_is_not_used_for_another_system() {
+    let lists = [list(E, &["C1C"])];
+    let epochs = [epoch(
+        100.0,
+        vec![
+            sat_obs(G, 1, vec![range_only(Code::L1C)]),
+            sat_obs(E, 4, vec![range_only(Code::L1C)]),
+        ],
+    )];
+    let (written, _) = written_epochs_304(&epochs, &lists);
+    assert_eq!(prns(&written), [vec![4]]);
+}
+
+/// Source: `src/rinex.c:2499-2502` and `src/rinex.c:2505`: a satellite whose codes no
+/// type of its list takes is not written, and an epoch of only such satellites is not
+/// written. The list of GPS has `C1C`; G02 has only L5 Q.
+#[test]
+fn written_epochs_304_a_satellite_that_no_type_takes() {
+    let lists = [list(G, &["C1C"])];
+    let epochs = [
+        epoch(
+            100.0,
+            vec![
+                sat_obs(G, 1, vec![range_only(Code::L1C)]),
+                sat_obs(G, 2, vec![range_only(Code::L5Q)]),
+            ],
+        ),
+        epoch(101.0, vec![sat_obs(G, 2, vec![range_only(Code::L5Q)])]),
+    ];
+    let (written, _) = written_epochs_304(&epochs, &lists);
+    assert_eq!(prns(&written), [vec![1]]);
+}
+
+/// Source: `src/rinex.c:2483`: the loop stops when `MAXOBS` satellites are kept. A QZSS
+/// satellite with no list is first and does not count; then 32 GPS, 27 GLONASS, 36
+/// Galileo and 2 BeiDou satellites: 97 that C keeps. The first 96 are written.
+#[test]
+fn written_epochs_304_stops_at_maxobs() {
+    let lists = [
+        list(G, &["C1C"]),
+        list(R, &["C1C"]),
+        list(E, &["C1C"]),
+        list(C, &["C2I"]),
+    ];
+    let l1c = || vec![range_only(Code::L1C)];
+    let mut satellites = vec![sat_obs(J, 193, l1c())];
+    satellites.extend((1..=32).map(|prn| sat_obs(G, prn, l1c())));
+    satellites.extend((1..=27).map(|prn| sat_obs(R, prn, l1c())));
+    satellites.extend((1..=36).map(|prn| sat_obs(E, prn, l1c())));
+    satellites.extend([
+        sat_obs(C, 6, vec![range_only(Code::L2I)]),
+        sat_obs(C, 7, vec![range_only(Code::L2I)]),
+    ]);
+    let (written, _) = written_epochs_304(&[epoch(100.0, satellites)], &lists);
+    let kept = &written[0].satellites;
+    assert_eq!(kept.len(), MAXOBS);
+    assert_eq!(kept[0].satellite, satellite(G, 1));
+    assert_eq!(kept[MAXOBS - 1].satellite, satellite(C, 6));
+}
+
+/// Source: `save_slips` and `rest_slips`, `src/convrnx.c:1000-1020`, as the test of step 3
+/// for GPS: a BeiDou satellite with the slip bit and no phase in epoch 1, and a phase in
+/// epoch 2: the bit is carried to epoch 2 (`src/convrnx.c:1016-1017`).
+#[test]
+fn written_epochs_304_carries_a_slip_of_a_beidou_satellite() {
+    let lists = [list(C, &["C2I", "L2I"])];
+    let one = |tow: f64, phase: Option<f64>, lli: u8| {
+        epoch(
+            tow,
+            vec![sat_obs(
+                C,
+                6,
+                vec![signal(Code::L2I, Some(2e7), phase, lli)],
+            )],
+        )
+    };
+    let epochs = [one(100.0, None, 1), one(101.0, Some(7.0), 0)];
+    let (written, _) = written_epochs_304(&epochs, &lists);
+    assert_eq!(written.len(), 2);
+    let lli = |index: usize| {
+        written[index].satellites[0].slots[0]
+            .as_ref()
+            .map(|s| s.lli)
+    };
+    assert_eq!(lli(0), Some(1));
+    assert_eq!(lli(1), Some(1));
+}
+
+// ---------------------------------------------------------------------------------
+// parse_obs_304
+// ---------------------------------------------------------------------------------
+
+/// The version line of a 3.04 file: `%9.2f%-11s%-20s%-20s%-20s`, `src/rinex.c:2299-2300`.
+fn version_line_304() -> String {
+    header(
+        "     3.04           OBSERVATION DATA    M",
+        "RINEX VERSION / TYPE",
+    )
+}
+
+/// A type list line: the text in columns 1 to 60 and the label `SYS / # / OBS TYPES`
+/// (`src/rinex.c:2124-2141`).
+fn list_line(content: &str) -> String {
+    header(content, "SYS / # / OBS TYPES")
+}
+
+/// The header of the made-up 3.04 file: the version line, a line that the parser ignores,
+/// the lists of G (4 types), J (3 types) and C (14 types: 13 on the first line and 1 on
+/// the next), in the order of `syscodes` (`src/rinex.c:137`), and the end.
+fn made_up_header_304() -> String {
+    let mut text = version_line_304();
+    text += &header("made up", "COMMENT");
+    text += &list_line("G    4 C1C L1C D1C S1C");
+    text += &list_line("J    3 C1C L1C S1C");
+    text += &list_line("C   14 C2I L2I D2I S2I C7I L7I D7I S7I C6I L6I D6I S6I C5P");
+    text += &list_line("       L5P");
+    text += &header("", "END OF HEADER");
+    text
+}
+
+/// An epoch line of template (c): `"> %04.0f %02.0f %02.0f %02.0f %02.0f %010.7f  %d%3d%21s"`
+/// for the made-up date 2021-03-04 05:06.
+fn epoch_line_304(second: &str, count: usize) -> String {
+    format!("> 2021 03 04 05 06 {second}  0{count:3}{:21}\n", "")
+}
+
+/// A record line of template (d): the code and the fields.
+fn record_line(code: &str, fields: &[String]) -> String {
+    format!("{code}{}\n", fields.concat())
+}
+
+/// A blank field: 16 blanks.
+fn blank_field() -> String {
+    field("", ' ', ' ')
+}
+
+/// The made-up file: epoch 1 with G01, J01 and C05 and epoch 2 with G03. G01 has the
+/// values of the 2.11 test with the LLI 1 on the phase. J01 has the LLI 2 on its phase.
+/// C05 has blank fields except the first and the last, which has the LLI 3 and a negative
+/// value.
+fn made_up_file_304() -> String {
+    let mut text = made_up_header_304();
+    text += &epoch_line_304("07.5000000", 3);
+    text += &record_line(
+        "G01",
+        &[
+            field("21000123.456", ' ', ' '),
+            field("110000000.250", '1', ' '),
+            field("-1500.500", ' ', ' '),
+            blank_field(),
+        ],
+    );
+    text += &record_line(
+        "J01",
+        &[
+            field("20999999.999", ' ', ' '),
+            field("-0.500", '2', ' '),
+            field("42.000", ' ', ' '),
+        ],
+    );
+    let mut c05 = vec![field("21000123.456", ' ', ' ')];
+    c05.extend((0..12).map(|_| blank_field()));
+    c05.push(field("-0.500", '3', ' '));
+    text += &record_line("C05", &c05);
+    text += &epoch_line_304("37.5000000", 1);
+    text += &record_line(
+        "G03",
+        &[
+            blank_field(),
+            blank_field(),
+            blank_field(),
+            field("42.000", ' ', ' '),
+        ],
+    );
+    text
+}
+
+fn text_304(file: &str) -> convbin::Obs304Text {
+    match parse_obs_304(file) {
+        Ok(parsed) => parsed,
+        Err(_) => panic!("the made-up text must parse"),
+    }
+}
+
+fn error_304(text: &str) -> String {
+    match parse_obs_304(text) {
+        Ok(_) => panic!("the made-up text must not parse"),
+        Err(error) => error,
+    }
+}
+
+/// The text of `made_up_file_304` with one change; the change must match exactly once.
+fn changed_304(old: &str, new: &str) -> String {
+    let file = made_up_file_304();
+    assert_eq!(file.matches(old).count(), 1, "the change must match once");
+    file.replacen(old, new, 1)
+}
+
+#[track_caller]
+fn assert_rule_304(text: &str, rule: &str, reason: &str) {
+    check_rule(&error_304(text), rule, reason);
+}
+
+/// The made-up header lines `lines`, the version line before them and the end after them,
+/// then `body`: for the cases of the rules W2 and W3.
+fn file_with_lists(lines: &[&str], body: &str) -> String {
+    let mut text = version_line_304();
+    for line in lines {
+        text += &list_line(line);
+    }
+    text += &header("", "END OF HEADER");
+    text + body
+}
+
+/// Source: templates (c), (d) and (b) of section 10 of `testdata/reference/commands.txt`
+/// and the header lines of `src/rinex.c:2124-2141`, written by hand. J01 is the first
+/// QZSS satellite code (PRN 193 in the library) and C05 is BeiDou PRN 5.
+#[test]
+fn parse_obs_304_reads_types_epochs_satellites_and_fields() {
+    let parsed = text_304(&made_up_file_304());
+    // The lists in the order of the file; the 14 types of C come from two lines.
+    let order: Vec<System> = parsed.types.iter().map(|(system, _)| *system).collect();
+    assert_eq!(order, [G, J, C]);
+    assert_eq!(parsed.types_of(G), ["C1C", "L1C", "D1C", "S1C"]);
+    assert_eq!(parsed.types_of(J), ["C1C", "L1C", "S1C"]);
+    assert_eq!(
+        parsed.types_of(C),
+        [
+            "C2I", "L2I", "D2I", "S2I", "C7I", "L7I", "D7I", "S7I", "C6I", "L6I", "D6I", "S6I",
+            "C5P", "L5P"
+        ]
+    );
+    assert!(parsed.types_of(R).is_empty());
+    // Calendars and satellites.
+    assert_eq!(parsed.epochs.len(), 2);
+    assert_eq!(parsed.epochs[0].calendar, [2021.0, 3.0, 4.0, 5.0, 6.0, 7.5]);
+    assert_eq!(
+        parsed.epochs[1].calendar,
+        [2021.0, 3.0, 4.0, 5.0, 6.0, 37.5]
+    );
+    assert_eq!(
+        parsed.epochs[0].satellites,
+        [satellite(G, 1), satellite(J, 193), satellite(C, 5)]
+    );
+    assert_eq!(parsed.epochs[1].satellites, [satellite(G, 3)]);
+    // Fields of G01: value, LLI, blank.
+    let g01 = &parsed.epochs[0].fields[0];
+    assert_eq!(g01.len(), 4);
+    assert_eq!((g01[0].value, g01[0].lli), (Some(21000123.456), None));
+    assert_eq!((g01[1].value, g01[1].lli), (Some(110000000.25), Some(1)));
+    assert_eq!((g01[2].value, g01[2].lli), (Some(-1500.5), None));
+    assert_eq!((g01[3].value, g01[3].lli), (None, None));
+    assert!(g01.iter().all(|f| f.deviation_blank));
+    // J01: the LLI 2 on the phase, a negative value.
+    let j01 = &parsed.epochs[0].fields[1];
+    assert_eq!((j01[1].value, j01[1].lli), (Some(-0.5), Some(2)));
+    assert_eq!((j01[2].value, j01[2].lli), (Some(42.0), None));
+    // C05: 14 fields, the first has a value, the last has the LLI 3 and a negative value.
+    let c05 = &parsed.epochs[0].fields[2];
+    assert_eq!(c05.len(), 14);
+    assert_eq!((c05[0].value, c05[0].lli), (Some(21000123.456), None));
+    assert!(
+        c05[1..13]
+            .iter()
+            .all(|f| f.value.is_none() && f.lli.is_none())
+    );
+    assert_eq!((c05[13].value, c05[13].lli), (Some(-0.5), Some(3)));
+    // Epoch 2: G03 has only the last field.
+    let g03 = &parsed.epochs[1].fields[0];
+    assert_eq!(g03[3].value, Some(42.0));
+    assert!(g03[..3].iter().all(|f| f.value.is_none()));
+}
+
+/// CR LF line ends give the same result (rule V1), and a file with no epoch is a file.
+#[test]
+fn parse_obs_304_accepts_crlf_and_a_file_with_no_epoch() {
+    let file = made_up_file_304();
+    let plain = text_304(&file);
+    let crlf = text_304(&file.replace('\n', "\r\n"));
+    assert_eq!(crlf.epochs.len(), plain.epochs.len());
+    assert_eq!(crlf.epochs[0].satellites, plain.epochs[0].satellites);
+    assert_eq!(crlf.types_of(C), plain.types_of(C));
+    assert!(text_304(&made_up_header_304()).epochs.is_empty());
+}
+
+/// Rule V1 (the same function as for the 2.11 file): a byte outside the printable range
+/// and a text that does not end with LF.
+#[test]
+fn parse_obs_304_v1_bytes_and_line_ends() {
+    assert_rule_304(&changed_304("G01", "G\t1"), "V1", V1_BYTE);
+    let file = made_up_file_304();
+    assert_rule_304(file.trim_end_matches('\n'), "V1", V1_LF);
+}
+
+/// Rule W1: the label and the version (`src/rinex.c:2299-2300`).
+#[test]
+fn parse_obs_304_w1_version_line() {
+    assert_rule_304(
+        &changed_304("RINEX VERSION / TYPE", "RINEX VERSION / TYPO"),
+        "W1",
+        "line 1 has no version label",
+    );
+    assert_rule_304(
+        &changed_304("     3.04  ", "     3.02  "),
+        "W1",
+        "the version is not 3.04",
+    );
+    // The version text is right aligned in 9 columns: no blank, no match.
+    assert_rule_304(
+        &changed_304("     3.04  ", "3.04       "),
+        "W1",
+        "the version is not 3.04",
+    );
+}
+
+/// Rule W2: the type lists (`src/rinex.c:2121-2142`), one case for each check.
+#[test]
+fn parse_obs_304_w2_type_lists() {
+    let case = |lines: &[&str], reason: &str| {
+        assert_rule_304(&file_with_lists(lines, ""), "W2", reason);
+    };
+    case(&["       C1C"], "a continuation line has no open type list");
+    case(
+        &[
+            "G   14 C1C L1C D1C S1C C2L L2L D2L S2L C5Q L5Q D5Q S5Q C1W",
+            "J    1 C1C",
+        ],
+        "a type list starts while another list is open",
+    );
+    case(
+        &["G    1 C1C", "G    1 L1C"],
+        "the system already has a type list",
+    );
+    case(
+        &["J    1 C1C", "G    1 C1C"],
+        "the system is out of the order of the lists",
+    );
+    case(&["X    1 C1C"], "the system letter is not one of the file");
+    case(
+        &["Gx   1 C1C"],
+        "columns 2 and 3 of a list start are not blank",
+    );
+    case(
+        &["G    x C1C"],
+        "the type count is not a number of 1 or more",
+    );
+    case(&["G    0"], "the type count is not a number of 1 or more");
+    case(
+        &["G    4 C1C L1C D1C"],
+        "the line has fewer types than it should",
+    );
+    case(
+        &["G    3 C1C L1C D1C S1C"],
+        "the line has more types than it should",
+    );
+    case(&["G    1C1C"], "a type is not in its columns");
+    case(
+        &["G    1 X1C"],
+        "a type is not a kind, a digit and an upper case letter",
+    );
+    case(
+        &["G    1 C1c"],
+        "a type is not a kind, a digit and an upper case letter",
+    );
+    case(
+        &["G    1 C1 "],
+        "a type is not a kind, a digit and an upper case letter",
+    );
+    case(&["G    2 C1C C1C"], "a type is listed twice");
+    case(
+        &[
+            "G   14 C1C L1C D1C S1C C2L L2L D2L S2L C5Q L5Q D5Q S5Q C1W",
+            "  x    L1W",
+        ],
+        "a continuation line does not start with 6 blanks",
+    );
+    // A continuation line with 2 types where only 1 is missing, and a continuation line
+    // that repeats a type of the first line.
+    case(
+        &[
+            "G   14 C1C L1C D1C S1C C2L L2L D2L S2L C5Q L5Q D5Q S5Q C1W",
+            "       L1W D1W",
+        ],
+        "the line has more types than it should",
+    );
+    case(
+        &[
+            "G   14 C1C L1C D1C S1C C2L L2L D2L S2L C5Q L5Q D5Q S5Q C1W",
+            "       C1C",
+        ],
+        "a type is listed twice",
+    );
+}
+
+/// Rule W3: the end of the header.
+#[test]
+fn parse_obs_304_w3_end_of_header() {
+    let no_end = version_line_304() + &list_line("G    1 C1C");
+    assert_rule_304(&no_end, "W3", "no END OF HEADER");
+    assert_rule_304(
+        &file_with_lists(
+            &["G   14 C1C L1C D1C S1C C2L L2L D2L S2L C5Q L5Q D5Q S5Q C1W"],
+            "",
+        ),
+        "W3",
+        "a type list is open at the end of the header",
+    );
+    assert_rule_304(
+        &file_with_lists(&[], ""),
+        "W3",
+        "no type list before the end of the header",
+    );
+}
+
+/// Rule W4: the epoch line (template (c)), one case for each check.
+#[test]
+fn parse_obs_304_w4_epoch_line() {
+    let line = "> 2021 03 04 05 06 07.5000000  0  3";
+    assert_rule_304(
+        &changed_304(line, "> 2021 03 04 05 06 07.5000000  0  3 "),
+        "W4",
+        "the epoch line is not 56 columns",
+    );
+    assert_rule_304(
+        &changed_304(line, "* 2021 03 04 05 06 07.5000000  0  3"),
+        "W4",
+        "the epoch line does not start with >",
+    );
+    assert_rule_304(
+        &changed_304(line, ">-2021 03 04 05 06 07.5000000  0  3"),
+        "W4",
+        "a separator column is not blank",
+    );
+    assert_rule_304(
+        &changed_304(line, "> 2021 03 04 05 06 07.5000000 x0  3"),
+        "W4",
+        "a separator column is not blank",
+    );
+    assert_rule_304(
+        &changed_304(line, "> 20x1 03 04 05 06 07.5000000  0  3"),
+        "W4",
+        "a date or time field is not all digits",
+    );
+    let bad_second = "the second is not dd.ddddddd";
+    assert_rule_304(
+        &changed_304(line, "> 2021 03 04 05 06 07.500000x  0  3"),
+        "W4",
+        bad_second,
+    );
+    assert_rule_304(
+        &changed_304(line, "> 2021 03 04 05 06 7.50000000  0  3"),
+        "W4",
+        bad_second,
+    );
+    assert_rule_304(
+        &changed_304(line, "> 2021 13 04 05 06 07.5000000  0  3"),
+        "W4",
+        "the time is not a calendar time",
+    );
+    let bad_count = "the satellite count is not a number of 1 or more";
+    assert_rule_304(
+        &changed_304(line, "> 2021 03 04 05 06 07.5000000  0  0"),
+        "W4",
+        bad_count,
+    );
+    assert_rule_304(
+        &changed_304(line, "> 2021 03 04 05 06 07.5000000  0  x"),
+        "W4",
+        bad_count,
+    );
+}
+
+/// Rule W5: the event flag must be 0 (`src/rinex.c:2522`).
+#[test]
+fn parse_obs_304_w5_event_flag() {
+    assert_rule_304(
+        &changed_304("07.5000000  0  3", "07.5000000  1  3"),
+        "W5",
+        "the event flag is not 0",
+    );
+}
+
+/// Rule W6: the record lines (template (d)), one case for each check.
+#[test]
+fn parse_obs_304_w6_record_lines() {
+    // The count says 2 lines of epoch 2, but the file ends after 1.
+    assert_rule_304(
+        &changed_304("37.5000000  0  1", "37.5000000  0  2"),
+        "W6",
+        "the file ends inside the record lines",
+    );
+    assert_rule_304(
+        &changed_304("\nG03", "\nG0x"),
+        "W6",
+        "a record line does not start with a satellite code",
+    );
+    // An SBAS satellite: the file has no list for SBAS.
+    assert_rule_304(
+        &changed_304("\nG03", "\nS20"),
+        "W6",
+        "the system of a record line has no type list",
+    );
+    // A line one column short, and one column long.
+    let last = made_up_file_304();
+    let short = last
+        .strip_suffix(" \n")
+        .expect("the last field ends with blanks");
+    assert_rule_304(
+        &format!("{short}\n"),
+        "W6",
+        "a record line has another number of columns",
+    );
+    assert_rule_304(
+        &format!("{}  \n", last.trim_end_matches('\n')),
+        "W6",
+        "a record line has another number of columns",
+    );
+}
+
+/// Rule W7: each field of a record line passes `parse_field` (template (b)).
+#[test]
+fn parse_obs_304_w7_fields() {
+    let bad_field = "a field is not a value, an LLI and a deviation";
+    // A value with 2 decimals, an LLI of 8 and a deviation of 0.
+    assert_rule_304(
+        &changed_304("G01  21000123.456", "G01  21000123.45 "),
+        "W7",
+        bad_field,
+    );
+    assert_rule_304(
+        &changed_304(
+            &field("110000000.250", '1', ' '),
+            &field("110000000.250", '8', ' '),
+        ),
+        "W7",
+        bad_field,
+    );
+    assert_rule_304(&changed_304("-1500.500  ", "-1500.500 0"), "W7", bad_field);
+}
+
+/// The error text names the rule and a line number and holds nothing of the line (the
+/// privacy rule D5 of the record of RR-29).
+#[test]
+fn parse_obs_304_error_text_holds_no_text_of_the_line() {
+    let error = error_304(&changed_304("G01  21000123.456", "G01  2100012x.456"));
+    assert!(!error.contains("2100012x"));
+    assert!(!error.contains("G01"));
+    assert!(error.starts_with("W7 line "));
+    let error = error_304(&changed_304("\nG03", "\nGzz"));
+    assert!(!error.contains("Gzz"));
+    assert!(error.starts_with("W6 line "));
+}
+
+// ---------------------------------------------------------------------------------
+// signal_kind_value, printed_value_matches, printed_lli
+// ---------------------------------------------------------------------------------
+
+/// Source: the switch of `src/rinex.c:2553-2569`: `C` and `P` give the pseudorange (the
+/// cases at `src/rinex.c:2554-2555`), `L` the phase, `D` the Doppler, `S` the strength.
+/// A value of 0.0 is no value (`src/rinex.c:2359-2361`), and so is a missing value.
+#[test]
+fn signal_kind_value_follows_the_switch_of_outrnxobsb() {
+    let signal = all_four(Code::L1C);
+    assert_eq!(signal_kind_value(&signal, 'C'), Some(21_000_000.5));
+    assert_eq!(signal_kind_value(&signal, 'P'), Some(21_000_000.5));
+    assert_eq!(signal_kind_value(&signal, 'L'), Some(110_000_000.25));
+    assert_eq!(signal_kind_value(&signal, 'D'), Some(-1500.5));
+    assert_eq!(signal_kind_value(&signal, 'S'), Some(42.0));
+    // Another letter is no kind of the file.
+    assert_eq!(signal_kind_value(&signal, 'X'), None);
+    // 0.0 and a missing value are no value, for each kind.
+    let zero = full_signal(Code::L1C, 0.0, 0.0, 0.0, 0.0, 0);
+    let missing = SignalObs {
+        code: Code::L1C,
+        pseudorange: None,
+        phase: None,
+        doppler: None,
+        snr: None,
+        lli: 0,
+    };
+    for kind in ['C', 'P', 'L', 'D', 'S'] {
+        assert_eq!(signal_kind_value(&zero, kind), None);
+        assert_eq!(signal_kind_value(&missing, kind), None);
+    }
+}
+
+/// Source: `src/rinex.c:2363`: C prints `fmod(obs,1e9)` with 3 decimals, so the printed
+/// value is the remainder to within 0.51 of the last digit. `fmod` keeps the sign of the
+/// dividend. The value is a multiple of 1e9 plus 21.5.
+#[test]
+fn printed_value_matches_compares_the_remainder_to_the_last_digit() {
+    let value = OBS_MODULUS + 21.5;
+    assert!(printed_value_matches(value, 21.5));
+    assert!(printed_value_matches(value, 21.5 + 0.0005));
+    assert!(!printed_value_matches(value, 21.5 + 0.0006));
+    assert!(!printed_value_matches(value, 21.5 - 0.0006));
+    // The remainder of a negative value is negative.
+    assert!(printed_value_matches(-value, -21.5));
+    assert!(!printed_value_matches(-value, 21.5));
+    // A value below 1e9 is printed as it is.
+    assert!(printed_value_matches(21.5, 21.5));
+    assert!(!printed_value_matches(21.5, value));
+}
+
+/// Source: `src/rinex.c:2565`: only a phase field passes the LLI; `src/rinex.c:2559`,
+/// `src/rinex.c:2568-2569`: the other kinds pass -1, which gives a blank
+/// (`src/rinex.c:2365-2370`). The digit is `lli & 7` and a 0 is a blank. The LLI 13 has
+/// the bits 1, 4 and 8, and the bit 8 is not kept.
+#[test]
+fn printed_lli_is_the_masked_digit_of_a_phase_field_only() {
+    let with_lli = |lli: u8| signal(Code::L1C, Some(2e7), Some(3.0), lli);
+    let five = with_lli(5);
+    assert_eq!(printed_lli(Some(&five), 'L'), Some(5));
+    for kind in ['C', 'P', 'D', 'S'] {
+        assert_eq!(printed_lli(Some(&five), kind), None);
+    }
+    assert_eq!(printed_lli(Some(&with_lli(13)), 'L'), Some(5));
+    assert_eq!(printed_lli(Some(&with_lli(8)), 'L'), None);
+    assert_eq!(printed_lli(Some(&with_lli(0)), 'L'), None);
+    assert_eq!(printed_lli(None, 'L'), None);
 }
