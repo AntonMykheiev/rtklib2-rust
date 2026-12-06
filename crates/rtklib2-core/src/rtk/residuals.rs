@@ -28,7 +28,9 @@
 //!   the C behaviour, the array `azel` starts with zeros (`src/rtkpos.c:1996`).
 
 use super::filter::Measurement;
+use super::slip::{LLI_HALFC, LLI_SLIP, slot_frequency, track_for, used_frequencies};
 use super::state::{MAX_FREQUENCIES, ObsRecord, StateKey, States, Tracks};
+use super::update::{MIN_POSITION_NORM, position};
 use super::{Receiver, ResidualKind, RtkEvent, RtkOptions};
 use crate::atmos::{niell_mapping, saastamoinen_delay};
 use crate::consts::CLIGHT;
@@ -43,9 +45,6 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::f64::consts::PI;
 
-/// Receiver positions with a norm up to this value (m) are not positions: half the earth
-/// radius. C: `RE_WGS84/2`, `src/rtkpos.c:1036`.
-const MIN_POSITION_NORM: f64 = crate::consts::RE_WGS84 / 2.0;
 /// Degrees to radians. C: `D2R`, `src/rtklib.h:87`.
 const D2R: f64 = PI / 180.0;
 /// The elevation of the zenith (rad), for the hydrostatic delay. C: `zazel[]={0.0,90.0*D2R}`,
@@ -59,10 +58,6 @@ const NO_ANTENNA_CORRECTION: f64 = 0.0;
 /// Number of system groups of the double differences: GPS with SBAS, GLONASS, Galileo,
 /// BeiDou, QZSS, NavIC. C: `m=0..5`, `src/rtkpos.c:1251`.
 const SYSTEM_GROUPS: usize = 6;
-/// Loss of lock bit: cycle slip. C: `LLI_SLIP`, `src/rtklib.h:528`.
-const LLI_SLIP: u8 = 0x01;
-/// Loss of lock bit: half cycle not resolved. C: `LLI_HALFC`, `src/rtklib.h:529`.
-const LLI_HALFC: u8 = 0x02;
 /// Variance (m^2) added for a half-cycle flag. C: `src/rtkpos.c:1393-1394`.
 const HALF_CYCLE_VARIANCE: f64 = 0.01;
 /// Factor of the outlier limit when a phase bias was just set. C: `threshadj=10`,
@@ -78,13 +73,6 @@ const BASELINE_UNIT: f64 = 1e4;
 const SNR_BASE: f64 = 10.0;
 /// Exponent factor of the SNR term (per dB). C: `pow(10,0.1*...)`, `src/rtkpos.c:437-438`.
 const SNR_EXPONENT: f64 = 0.1;
-
-/// The number of frequency slots in use. C: `NF(opt)` (`src/rtkpos.c:79`) without the
-/// ionosphere-free combination; the slots of the record have 4 places.
-fn frequency_slots(options: &RtkOptions) -> usize {
-    // Seam S4-8 (RR-70): with the ionosphere-free combination C `NF(opt)` is 1.
-    options.frequencies.min(MAX_FREQUENCIES)
-}
 
 /// The look angles of a satellite from a receiver. C: `e` and `azel` of `zdres`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -224,22 +212,23 @@ fn record_difference(
     let (mapfh, _) = niell_mapping(record.time, site.geodetic, elevation); // 1064
     r += mapfh * site.zhd; // 1065
     let dant = NO_ANTENNA_CORRECTION; // 1067-1069, S6
-    let channel = nav.glonass_channel(record.satellite);
-    let system = record.satellite.system();
-    let slots = frequency_slots(options);
+    // C `NF(opt)` (`src/rtkpos.c:79`, line 1029). Seam S4-8 (RR-70): with the
+    // ionosphere-free combination it is 1.
+    let slots = used_frequencies(options);
     // Seam S4-8 (RR-70): the ionosphere-free branch of `zdres_sat` (968-989) makes one
     // combined phase and code residual from slot 0 and a second slot, here.
     // zdres_sat, 991-1003; the SNR mask of 995-997 is S6
-    for (slot, code) in record.code.iter().take(slots).enumerate() {
-        let Some(frequency) = code.and_then(|c| c.carrier_frequency(system, channel)) else {
+    let values = record.phase.iter().zip(&record.pseudorange);
+    for (slot, (phase, pseudorange)) in values.enumerate().take(slots) {
+        let Some(frequency) = slot_frequency(record, slot, nav) else {
             continue; // 992
         };
         out.frequency[slot] = Some(frequency);
-        if let Some(l) = record.phase[slot].filter(|l| *l != 0.0) {
+        if let Some(l) = phase.filter(|l| *l != 0.0) {
             // C order: L*CLIGHT/freq-r-dant
             out.phase[slot] = nonzero(l * CLIGHT / frequency - r - dant);
         }
-        if let Some(p) = record.pseudorange[slot].filter(|p| *p != 0.0) {
+        if let Some(p) = pseudorange.filter(|p| *p != 0.0) {
             out.code[slot] = nonzero(p - r - dant);
         }
     }
@@ -527,8 +516,10 @@ pub(crate) fn double_differences(
     build_rows: bool,
 ) -> DoubleDifferences {
     let options = input.options;
-    let slots = frequency_slots(options);
-    let position = [0, 1, 2].map(|k| input.states.value(StateKey::Position(k)));
+    // C `NF(opt)` (`src/rtkpos.c:79`, line 1221). Seam S4-8 (RR-70): with the
+    // ionosphere-free combination it is 1.
+    let slots = used_frequencies(options);
+    let position = position(input.states);
     let mut diff = [0.0; 3];
     for (out, (x, rb)) in diff
         .iter_mut()
@@ -657,7 +648,6 @@ fn pair_row(
         return None; // 1270
     }
     let options = input.options;
-    let slots = frequency_slots(options);
     let ((iu_i, _), (iu_j, _)) = (input.pairs[i], input.pairs[j]);
     let (sat_i, sat_j) = (input.records[iu_i].satellite, input.records[iu_j].satellite);
     let (freq_i, freq_j) = (
@@ -707,7 +697,7 @@ fn pair_row(
         ResidualKind::Phase
     };
     {
-        let track = tracks.track_mut(sat_j, slots, options.max_outage, options.min_lock);
+        let track = track_for(tracks, sat_j, options);
         let slot = if code {
             &mut track.code_residual
         } else {
@@ -729,7 +719,7 @@ fn pair_row(
         options.max_innovation_phase
     };
     if v.abs() > limit * factor {
-        let track = tracks.track_mut(sat_j, slots, options.max_outage, options.min_lock);
+        let track = track_for(tracks, sat_j, options);
         track.valid[frq] = false; // 1376
         track.reject_count[frq] = track.reject_count[frq].wrapping_add(1); // 1377
         events.push(RtkEvent::OutlierRejected {
@@ -766,9 +756,7 @@ fn pair_row(
     if !code {
         // 1397-1400: valid only with phase data
         for satellite in [sat_i, sat_j] {
-            tracks
-                .track_mut(satellite, slots, options.max_outage, options.min_lock)
-                .valid[frq] = true;
+            track_for(tracks, satellite, options).valid[frq] = true;
         }
     }
     let lock = tracks.get(sat_j).map_or(0, |track| track.lock[frq]);
