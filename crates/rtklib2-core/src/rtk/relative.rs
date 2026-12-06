@@ -471,8 +471,9 @@ fn relative_position(
         }
     }
     // C `rtk->sol.time`: `solve` sets it before this function in both branches (the single
-    // point position, 441 and 663, or the observation time, 2382). The rover time is the
-    // fallback of an unset time; it cannot be reached.
+    // point position, `src/pntpos.c:441` and `663`, or the observation time,
+    // `src/rtkpos.c:2382`). The rover time is the fallback of an unset time; it cannot be
+    // reached.
     let solution_time = solution.time.unwrap_or(rover.time);
     let mut xp = states.clone(); // 2057-2059
     let mut stat = Some(SolutionStatus::Float); // 1985

@@ -5,10 +5,10 @@
 //! Source of every expected value: the stored C output of tasks RR-63 and RR-76 under
 //! `testdata/reference/` (`.pos` files, status files and trace extracts), described in
 //! `testdata/reference/commands.txt`, sections 13 to 15, and the counts of those files named in the
-//! records of tasks RR-74, RR-75, RR-69 and RR-70. A test here is a rule (an assert) or information (a
-//! print); the comment of each test says which. The end-to-end tests of the engine (RR-68) compare
-//! the `.pos` files of the runs `rtk_gps_nodyn` and `rtk_gps_static` (all epochs) and `rtk_gps_kin`
-//! (epoch 0).
+//! records of tasks RR-74, RR-75, RR-69 and RR-70. A test here is a rule (an assert) or information
+//! (a print); the comment of each test says which. The end-to-end tests of the engine (RR-68)
+//! compare the `.pos` files of the runs `rtk_gps_nodyn` and `rtk_gps_static` (all epochs) and
+//! `rtk_gps_kin` (epoch 0).
 
 mod common;
 
@@ -254,10 +254,10 @@ fn navsys_bits_give_the_systems_in_the_order_of_the_bits() {
 /// `pos2-rejphase` (`max_innovation_phase`), `pos2-rejcode` (`max_innovation_code`),
 /// `pos2-niter` (`iterations`), `pos1-tropopt` (`troposphere`: `saas` is `Model`, `est-ztd`
 /// is `Estimate`, `est-ztdgrad` is `EstimateGradient`) and `out-outsingle` (`output_single`).
-/// Any other text of them panics. The keys asserted below have the value that the default of `RtkOptions` stands
-/// for, except `pos1-navsys` (1: GPS only, field `systems`), and `pos1-soltype` (forward) and
-/// `pos2-armode` (off), which have no field (the engine runs forward and has no ambiguity
-/// resolution). The other keys of the file are not checked here.
+/// Any other text of them panics. The keys asserted below have the value that the default of
+/// `RtkOptions` stands for, except `pos1-navsys` (1: GPS only, field `systems`), and `pos1-soltype`
+/// (forward) and `pos2-armode` (off), which have no field (the engine runs forward and has no
+/// ambiguity resolution). The other keys of the file are not checked here.
 fn gps_pair_options(run: &RtkRun) -> RtkOptions {
     let conf = |key: &str| conf_value(&run.conf, key).trim();
     let number = |key: &str| -> f64 {
@@ -853,14 +853,15 @@ const STATUS_RUNS: [(&str, usize, usize, usize, usize); 11] = [
 ];
 
 /// Test T1, rule R1 (RR-75), rule R3 (RR-69) and rule R9 (RR-70): the views of the engine against
-/// the status file of the eleven sound runs of [`STATUS_RUNS`] (`gps_static` and `gps_nodyn` as in RR-75; for every run
-/// the status epochs are the `Ok` epochs, in order). Source of the expected values: the stored
-/// `rtk_<run>.pos.stat` (C `rtkoutstat`, `src/rtkpos.c:217-323`), the identities of C 501, 2194 and
-/// 2203, and the bounds of `tests/common/mod.rs` (one print step of each C format). The fields are
-/// those of `assert_status_pairing` and `assert_status_views`. The test also asserts the counts of
-/// [`STATUS_RUNS`], so that the comparison is not empty for the target cases: `gps_age` has 42
-/// `Single` solutions and `gps_reject` has 78 `Dgps` solutions and 764 `$SAT` entries with a reject
-/// count of 2 or more. Information: the largest difference of each field with its epoch.
+/// the status file of the eleven sound runs of [`STATUS_RUNS`] (`gps_static` and `gps_nodyn` as in
+/// RR-75; for every run the status epochs are the `Ok` epochs, in order). Source of the expected
+/// values: the stored `rtk_<run>.pos.stat` (C `rtkoutstat`, `src/rtkpos.c:217-323`), the identities
+/// of C 501, 2194 and 2203, and the bounds of `tests/common/mod.rs` (one print step of each C
+/// format). The fields are those of `assert_status_pairing` and `assert_status_views`. The test
+/// also asserts the counts of [`STATUS_RUNS`], so that the comparison is not empty for the target
+/// cases: `gps_age` has 42 `Single` solutions and `gps_reject` has 78 `Dgps` solutions and 764
+/// `$SAT` entries with a reject count of 2 or more. Information: the largest difference of each
+/// field with its epoch.
 #[test]
 fn rtk_views_agree_with_the_c_status_file() {
     for (name, epochs, singles, dgps, rejects) in STATUS_RUNS {
@@ -979,13 +980,12 @@ const EVENT_TOTALS: [(&str, [usize; 7]); 11] = [
 ];
 
 /// Test T10, rule R5 (RR-69) and rule R9 (RR-70): the events of every call (`Ok` or `Err`) of the
-/// eleven sound runs
-/// (helper `run_engine`) against the message, reset and udbias lines of the same epoch of the
-/// stored trace extract (helper `assert_events`: kind, order, satellites, frequency, numbers), and
-/// the totals of each run equal [`EVENT_TOTALS`]. The totals follow from the per-epoch pairs; they
-/// show that each kind except the position reset (0 in the eleven runs) is in the compared data.
-/// Source: the stored `rtk_<run>_trace.txt` and `commands.txt`, section 14. Information: the
-/// largest difference of each field.
+/// eleven sound runs (helper `run_engine`) against the message, reset and udbias lines of the same
+/// epoch of the stored trace extract (helper `assert_events`: kind, order, satellites, frequency,
+/// numbers), and the totals of each run equal [`EVENT_TOTALS`]. The totals follow from the
+/// per-epoch pairs; they show that each kind except the position reset (0 in the eleven runs) is in
+/// the compared data. Source: the stored `rtk_<run>_trace.txt` and `commands.txt`, section 14.
+/// Information: the largest difference of each field.
 #[test]
 fn rtk_events_agree_with_the_c_trace_messages() {
     for (name, expected) in EVENT_TOTALS {

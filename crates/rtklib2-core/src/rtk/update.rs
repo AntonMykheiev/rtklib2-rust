@@ -7,7 +7,9 @@
 //! epoch (or sets them from the single point solution). [`update_biases`] detects the
 //! cycle slips (the module `slip`), adds the process noise to the phase biases, resets
 //! them after a slip, an outlier or an outage, corrects the common offset of the biases
-//! and starts the biases of new satellites. [`update_states`] calls both in the C order.
+//! and starts the biases of new satellites. [`update_states`] calls them in the C order, with
+//! the troposphere update of `atmosphere` (C `udtrop`) between them when the troposphere is
+//! estimated.
 //!
 //! Not ported here, with its owner: the fixed mode (`src/rtkpos.c:491-494`) and the moving
 //! base, out of milestone 1; the estimated ionosphere (`udion`, `src/rtkpos.c:943-945`),
@@ -407,8 +409,9 @@ pub(super) fn update_biases(
     tracks.add_call();
 }
 
-/// Time update of the states. C: `udstate` (`src/rtkpos.c:930-959`): the position, then the
-/// phase biases (`mode>PMODE_DGPS` always holds in the RTK engine, 956).
+/// Time update of the states. C: `udstate` (`src/rtkpos.c:930-959`): the position, then,
+/// with an estimated troposphere, the troposphere (947-949), then the phase biases
+/// (`mode>PMODE_DGPS` always holds in the RTK engine, 956).
 pub(super) fn update_states(
     states: &mut States,
     tracks: &mut Tracks,

@@ -21,7 +21,8 @@ use alloc::vec::Vec;
 
 /// Initial zenith wet delay (m). C: `INIT_ZWD`, `src/rtkpos.c:71`.
 const INIT_ZWD: f64 = 0.15;
-/// Initial variance of a gradient (m^2). C: `VAR_GRA`, `SQR(0.001)`, `src/rtkpos.c:70`.
+/// Initial variance of a gradient (no unit: the gradients have none, `src/rtkpos.c:1170-1174`;
+/// the C comment says m^2). C: `VAR_GRA`, `SQR(0.001)`, `src/rtkpos.c:70`.
 const VAR_GRA: f64 = 0.001 * 0.001;
 /// Initial value of a gradient. C: `initx(rtk,1E-6,VAR_GRA,++j)`, `src/rtkpos.c:615`.
 const INITIAL_GRADIENT: f64 = 1E-6;
@@ -43,7 +44,8 @@ type Delay = (f64, [f64; 3]);
 ///
 /// A zenith wet delay with the value 0.0 (not held, or set to 0.0) is started (611-612), with
 /// the two gradients when they are estimated (614-616). Otherwise the process noise is added
-/// to the variance, also to the gradients (619-625), even when a gradient is not held.
+/// to its variance (619) and, with [`RtkTroposphere::EstimateGradient`], to the variance of
+/// each gradient (621-625), even when the gradient is not held.
 pub(super) fn update_troposphere(states: &mut States, tt: f64, options: &RtkOptions) {
     let gradients = options.troposphere == RtkTroposphere::EstimateGradient;
     let prn = options.troposphere_noise;
@@ -193,7 +195,7 @@ pub(super) fn add_troposphere_terms(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use core::f64::consts::PI;
 
@@ -345,6 +347,31 @@ mod tests {
         }
     }
 
+    /// The C lines 1166-1180 (`prectrop`) worked out in C order, from the wet mapping of
+    /// `niell_mapping`: the delay and `dtdx` with or without the gradient terms. It is the one
+    /// owner of this rule in the test code and does not call `troposphere_delay`.
+    pub(crate) fn c_prectrop(
+        time: Time,
+        geodetic: &[f64; 3],
+        (az, el): (f64, f64),
+        x: [f64; 3],
+        gradients: bool,
+    ) -> Delay {
+        let (_, mut m_w) = niell_mapping(time, geodetic, el); // 1166
+        let mut dtdx = [0.0; 3];
+        if gradients && el > 0.0 {
+            // 1168
+            let cotz = 1.0 / math::tan(el); // 1171
+            let grad_n = m_w * cotz * math::cos(az); // 1172
+            let grad_e = m_w * cotz * math::sin(az); // 1173
+            m_w += grad_n * x[1] + grad_e * x[2]; // 1174
+            dtdx[1] = grad_n * x[0]; // 1175
+            dtdx[2] = grad_e * x[0]; // 1176
+        } // else 1178: dtdx[1] and dtdx[2] stay 0.0
+        dtdx[0] = m_w; // 1179
+        (m_w * x[0], dtdx) // 1180
+    }
+
     fn with_zenith(x0: f64, gradients: Option<(f64, f64)>) -> States {
         let mut states = States::new();
         states.init(key(Receiver::Rover, 0), x0, 1.0);
@@ -373,18 +400,17 @@ mod tests {
         assert_eq!(dtdx, [m_w, 0.0, 0.0]);
     }
 
-    /// R3, C 1166-1180 in C order: `cotz=1.0/tan(el)`, `grad_n=m_w*cotz*cos(az)`,
-    /// `grad_e=m_w*cotz*sin(az)`, `m_w+=grad_n*x[i+1]+grad_e*x[i+2]`, `dtdx[1]=grad_n*x[i]`,
-    /// `dtdx[2]=grad_e*x[i]`, `dtdx[0]=m_w`, result `m_w*x[i]`.
+    /// R3, C 1166-1180 in C order (the helper `c_prectrop`): `cotz=1.0/tan(el)`,
+    /// `grad_n=m_w*cotz*cos(az)`, `grad_e=m_w*cotz*sin(az)`, `m_w+=grad_n*x[i+1]+grad_e*x[i+2]`,
+    /// `dtdx[1]=grad_n*x[i]`, `dtdx[2]=grad_e*x[i]`, `dtdx[0]=m_w`, result `m_w*x[i]`.
     #[test]
     fn prectrop_with_gradients_adds_the_gradient_terms() {
         let (az, el) = (1.25, 0.75);
         let (_, m_w) = niell_mapping(time(), &geodetic(50.0), el);
         let states = with_zenith(0.125, Some((0.0625, -0.03125)));
-        let cotz = 1.0 / math::tan(el);
-        let grad_n = m_w * cotz * math::cos(az);
-        let grad_e = m_w * cotz * math::sin(az);
-        let wet = m_w + (grad_n * 0.0625 + grad_e * -0.03125);
+        let x = [0.125, 0.0625, -0.03125];
+        let (expected_delay, expected_dtdx) =
+            c_prectrop(time(), &geodetic(50.0), (az, el), x, true);
         let (delay, dtdx) = troposphere_delay(
             time(),
             &geodetic(50.0),
@@ -393,10 +419,10 @@ mod tests {
             &options(RtkTroposphere::EstimateGradient),
             &states,
         );
-        assert_eq!(delay, wet * 0.125);
-        assert_eq!(dtdx, [wet, grad_n * 0.125, grad_e * 0.125]);
+        assert_eq!(delay, expected_delay);
+        assert_eq!(dtdx, expected_dtdx);
         // the gradient terms change the result: a gradient of 0.0 would give m_w
-        assert_ne!(wet, m_w);
+        assert_ne!(expected_dtdx[0], m_w);
         assert!(dtdx[1] != 0.0 && dtdx[2] != 0.0);
     }
 

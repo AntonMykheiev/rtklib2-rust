@@ -400,8 +400,8 @@ pub(crate) struct DoubleDifferenceInput<'a> {
     pub(crate) base: &'a [ZeroDifference],
     /// The common satellites, as the pairs of [`common_satellites`] (C `iu`, `ir`, `sat`).
     pub(crate) pairs: &'a [(usize, usize)],
-    /// The states of this pass: the position, the phase biases and their variances (C `x`,
-    /// `P`).
+    /// The states of this pass: the position, the troposphere, the phase biases and their
+    /// variances (C `x`, `P`).
     pub(crate) states: &'a States,
     /// The base position (C `rtk->rb`).
     pub(crate) base_position: &'a [f64; 3],
@@ -762,6 +762,7 @@ mod tests {
     use crate::coord::{enu_rotation, geodetic_to_ecef};
     use crate::ephemeris::GroupDelay;
     use crate::rtk::RtkTroposphere;
+    use crate::rtk::atmosphere::tests::c_prectrop;
     use crate::signal::Code;
 
     fn sat(system: System, prn: u8) -> Satellite {
@@ -1898,28 +1899,6 @@ mod tests {
 
     // ---- the troposphere terms (RR-70) ----
 
-    /// The C lines 1166-1180 (`prectrop`) worked out in the test, in C order, from the wet
-    /// mapping of `niell_mapping`: the delay and `dtdx` with or without the gradient terms.
-    fn c_prectrop(
-        geodetic: &[f64; 3],
-        (az, el): (f64, f64),
-        x: [f64; 3],
-        gradients: bool,
-    ) -> (f64, [f64; 3]) {
-        let (_, mut m_w) = niell_mapping(epoch(), geodetic, el); // 1166
-        let mut dtdx = [0.0; 3];
-        if gradients && el > 0.0 {
-            let cotz = 1.0 / math::tan(el); // 1171
-            let grad_n = m_w * cotz * math::cos(az); // 1172
-            let grad_e = m_w * cotz * math::sin(az); // 1173
-            m_w += grad_n * x[1] + grad_e * x[2]; // 1174
-            dtdx[1] = grad_n * x[0]; // 1175
-            dtdx[2] = grad_e * x[0]; // 1176
-        }
-        dtdx[0] = m_w; // 1179
-        (m_w * x[0], dtdx) // 1180
-    }
-
     /// Two GPS satellites, G01 first with the rover elevation 60 degrees, a rover and a base
     /// on the earth and other look angles for each receiver, no phase bias state with a value.
     fn troposphere_case(troposphere: RtkTroposphere) -> Case {
@@ -2005,8 +1984,9 @@ mod tests {
             let mut case = troposphere_case(troposphere);
             let out = case.run(true);
             assert_eq!(out.rows.len(), 2, "{troposphere:?}");
-            let delay =
-                |geodetic, look: [(f64, f64); 2], x, k| c_prectrop(geodetic, look[k], x, gradients);
+            let delay = |geodetic, look: [(f64, f64); 2], x, k| {
+                c_prectrop(epoch(), geodetic, look[k], x, gradients)
+            };
             let (tu_i, du_i) = delay(&rover, rover_look, rover_x, 0);
             let (tu_j, du_j) = delay(&rover, rover_look, rover_x, 1);
             let (tr_i, dr_i) = delay(&base, base_look, base_x, 0);
