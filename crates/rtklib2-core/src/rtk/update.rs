@@ -45,6 +45,10 @@ use crate::ephemeris::Navigation;
 use crate::sat::Satellite;
 use alloc::vec::Vec;
 
+/// A position with a norm up to this value (m) is not set: half of the earth radius. C:
+/// `RE_WGS84/2` in `udpos` (`src/rtkpos.c:496`, `norm(rtk->x, 3) <= RE_WGS84 / 2`) and in
+/// `zdres` (`src/rtkpos.c:1036`, `norm(rr, 3) <= RE_WGS84/2`).
+pub(super) const MIN_POSITION_NORM: f64 = RE_WGS84 / 2.0;
 /// Initial variance of the receiver position (m^2). C: `VAR_POS`, `src/rtkpos.c:66`.
 const VAR_POS: f64 = 30.0 * 30.0;
 /// Initial variance of the receiver velocity ((m/s)^2). C: `VAR_VEL`, `src/rtkpos.c:68`.
@@ -97,7 +101,7 @@ fn bias_key(frequency: usize, satellite: Satellite) -> StateKey {
 }
 
 /// The position states. C: `rtk->x[0..2]`.
-fn position(states: &States) -> [f64; 3] {
+pub(super) fn position(states: &States) -> [f64; 3] {
     [0, 1, 2].map(|i| states.value(StateKey::Position(i)))
 }
 
@@ -159,7 +163,7 @@ pub(super) fn update_position(
     events: &mut Vec<RtkEvent>,
 ) {
     // initialize the position for the first epoch, 496-503
-    if norm(&position(states)) <= RE_WGS84 / 2.0 {
+    if norm(&position(states)) <= MIN_POSITION_NORM {
         set_position(states, solution);
         if options.dynamics {
             set_motion(states, solution);
@@ -995,9 +999,16 @@ mod tests {
         assert_eq!(s.states.variance(s.key(1, 1)), noise);
         assert_eq!(s.states.value(s.key(0, 1)), 0.0);
         assert!(!s.states.contains(s.key(0, 1)));
-        // the noise of the next call is added to the kept variance
-        s.call(-30.0, &[(pair(1).0, pair(1).1)]);
-        assert!(s.states.variance(s.key(0, 1)) > 0.0);
+        // the next call (no phase and no pseudorange again, so no bias starts) adds the noise
+        // to the kept variance (862): the sum is exact
+        let (mut r1, mut b1) = pair(1);
+        for r in [&mut r1, &mut b1] {
+            r.phase = [None; 4];
+            r.pseudorange = [None; 4];
+        }
+        s.call(-30.0, &[(r1, b1)]);
+        assert_eq!(s.states.variance(s.key(0, 1)), noise + noise);
+        assert!(!s.states.contains(s.key(0, 1)));
     }
 
     /// 844-858: a satellite that is not common for `max_outage+1` calls loses its bias: the
@@ -1078,6 +1089,13 @@ mod tests {
         assert_eq!(s.states.variance(s.key(0, 1)), 4.0 + noise);
         assert_eq!(s.track(1).reject_count[0], 0);
         assert_eq!(s.track(1).lock[0], -3);
+        // the next call without a slip and without a pseudorange: the noise is added to the
+        // kept variance (862); no bias starts (880-890) and the value stays 0.0
+        let (mut r1, b1) = pair(1);
+        r1.pseudorange = [None; 4];
+        s.call(30.0, &[(r1, b1)]);
+        assert_eq!(s.states.value(s.key(0, 1)), 0.0);
+        assert_eq!(s.states.variance(s.key(0, 1)), (4.0 + noise) + noise);
         // two rejects reset; one reject does not
         for (rejects, reset) in [(2, true), (1, false)] {
             let mut s = Setup::new();

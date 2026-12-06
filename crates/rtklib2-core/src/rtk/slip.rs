@@ -53,7 +53,9 @@ const DOPPLER_OUTLIER_FACTOR: f64 = 3.0;
 
 /// The number of frequency slots in use: C `opt.nf`, at most `NFREQ`. The detectors use it
 /// as C does. In `udbias` C uses `NF(opt)` at 835 and 840, which is equal without the
-/// ionosphere-free combination.
+/// ionosphere-free combination. The other C places that use `NF(opt)` (`src/rtkpos.c:79`,
+/// for example 409, 809, 966, 1029 and 1221) call this function too; S4-8 (task RR-70)
+/// adds the `NF` function next to it.
 pub(super) fn used_frequencies(options: &RtkOptions) -> usize {
     options.frequencies.min(MAX_FREQUENCIES)
 }
