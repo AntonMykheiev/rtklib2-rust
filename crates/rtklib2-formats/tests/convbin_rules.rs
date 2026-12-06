@@ -3342,7 +3342,7 @@ fn version_3_digit_follows_the_rows_of_ver3code() {
 
 /// Source: `src/convrnx.c:422-428`: the code is taken when its digit is at most
 /// `rnxver-300`. BeiDou L5 P has the digit 4, QZSS L1 C has the digit 2 and GPS L1 C the
-/// digit 0 (`src/convrnx.c:101`, `104`, `106`).
+/// digit 0 (`src/convrnx.c:101`, `src/convrnx.c:104`, `src/convrnx.c:106`).
 #[test]
 fn version_3_takes_compares_the_digit_with_the_version() {
     assert!(version_3_takes(RINEX_VERSION_304, C, Code::L5P));
@@ -4065,7 +4065,10 @@ fn parse_obs_304_w7_fields() {
         bad_field,
     );
     assert_rule_304(
-        &changed_304("110000000.2501", "110000000.2508"),
+        &changed_304(
+            &field("110000000.250", '1', ' '),
+            &field("110000000.250", '8', ' '),
+        ),
         "W7",
         bad_field,
     );
