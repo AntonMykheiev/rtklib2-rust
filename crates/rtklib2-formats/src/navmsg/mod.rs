@@ -8,23 +8,32 @@
 //! - `bits` reads and writes bit fields (the one owner of this access; private to
 //!   the crate);
 //! - [`gps_lnav`] decodes the GPS legacy navigation message (LNAV) into an
-//!   [`Ephemeris`] and the [`Klobuchar`] ionosphere parameters.
+//!   [`Ephemeris`] and the [`Klobuchar`] ionosphere parameters;
+//! - [`glonass`] decodes the GLONASS navigation strings into a
+//!   [`GlonassEphemeris`].
 
 use rtklib2_core::atmos::Klobuchar;
-use rtklib2_core::ephemeris::Ephemeris;
+use rtklib2_core::ephemeris::{Ephemeris, GlonassEphemeris};
 
 pub(crate) mod bits;
+pub mod glonass;
 pub mod gps_lnav;
 
 /// A result of a navigation message decoder.
+///
+/// New kinds of results can be added in a later version, so a `match` needs a wildcard
+/// arm.
 #[derive(Clone, Debug, PartialEq)]
 #[allow(
     clippy::large_enum_variant,
     reason = "an event is moved once to the caller and not stored; a Box would add one allocation per ephemeris"
 )]
+#[non_exhaustive]
 pub enum NavEvent {
-    /// A new broadcast ephemeris of one satellite.
+    /// A new broadcast ephemeris of one satellite, in Kepler elements (GPS now).
     Ephemeris(Ephemeris),
     /// The ionosphere parameters of the Klobuchar model.
     Klobuchar(Klobuchar),
+    /// A new broadcast ephemeris of one GLONASS satellite.
+    GlonassEphemeris(GlonassEphemeris),
 }

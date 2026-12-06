@@ -1,5 +1,6 @@
-//! CI tests of the C rules of convbin and of the parsers of the 2.11 observation file and
-//! of the 2.11 GPS navigation file (`tests/convbin/mod.rs`, task RR-29, stages 2 and 3).
+//! CI tests of the C rules of convbin and of the parsers of the 2.11 observation file, of
+//! the 2.11 GPS navigation file and of the 2.11 GLONASS navigation file
+//! (`tests/convbin/mod.rs`, task RR-29, stages 2 and 3, and task RR-30).
 //! They use made-up data that each test builds and never read the local test data
 //! folder.
 //!
@@ -13,19 +14,19 @@ mod convbin;
 
 use common::PosLine;
 use convbin::{
-    DTTOL, SppCounts, SppRule, WrittenSat, compare_spp_run, epochs_apart, gps_index0_is_l1c,
-    round_ephemeris, round_epoch_time, round_klobuchar, round_obs_value, run_spp,
-    same_solution_time, spp_epoch, unique_gps_toe,
+    DTTOL, GNAV_RECORD_VALUES, SppCounts, SppRule, WrittenSat, compare_spp_run, epochs_apart,
+    gps_index0_is_l1c, round_ephemeris, round_epoch_time, round_klobuchar, round_obs_value,
+    run_spp, same_solution_time, spp_epoch, unique_gps_toe,
 };
 use convbin::{
     ION_DIGITS, MAXOBS, NAV_DIGITS, NFREQ, NavValue, RINEX_VERSION, SECOND_DECIMALS, SLOTS, TTOL,
     VALUE_DECIMALS, WrittenEpoch, c_nav_text, c_round_nav, c_slot, c_slots, decode_ubx_log,
-    nav_value_matches, parse_nav_211, parse_nav_value, parse_obs_211, print_bound, rinex2_slot,
-    ttr_value, written_epochs,
+    gnav_tof_value, nav_value_matches, parse_gnav_211, parse_nav_211, parse_nav_value,
+    parse_obs_211, print_bound, rinex2_slot, ttr_value, written_epochs,
 };
 use rtklib2_core::Error;
 use rtklib2_core::atmos::Klobuchar;
-use rtklib2_core::ephemeris::{Ephemeris, GroupDelay, Navigation};
+use rtklib2_core::ephemeris::{Ephemeris, GlonassEphemeris, GroupDelay, Navigation};
 use rtklib2_core::obs::{ObsEpoch, SatObs, SignalObs};
 use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::signal::Code;
@@ -708,9 +709,11 @@ fn rawx_payload(tow: f64, week: u16) -> Vec<u8> {
 }
 
 /// Source for the layout: 3.17.6 (RAWX) and 3.17.9.1 (SFRBX). The log has bytes that are
-/// no frame, a GLONASS SFRBX before the first epoch (no navigation event, no error), a
-/// RAWX of week 0 (no epoch), a frame with a bad checksum (skipped) and two RAWX with no
-/// measurement (two epochs, no satellite, in log order).
+/// no frame, a GLONASS SFRBX with 0 words before the first epoch (a decoder error, as C
+/// returns -1 for fewer than 4 words, `src/rcv/ublox.c:1119-1122`; `decode_ubx_log` skips
+/// it, so no navigation event and none before the first epoch), a RAWX of week 0 (no
+/// epoch), a frame with a bad checksum (skipped) and two RAWX with no measurement (two
+/// epochs, no satellite, in log order).
 #[test]
 fn decode_ubx_log_keeps_the_epochs_in_log_order() {
     let mut log = vec![0x00, 0xb5, 0x01];
@@ -724,6 +727,7 @@ fn decode_ubx_log_keeps_the_epochs_in_log_order() {
     log.extend(rxm_frame(0x15, rawx_payload(101.0, 2000)));
     let decoded = decode_ubx_log(&log);
     assert!(decoded.nav.is_empty());
+    assert_eq!(decoded.nav_before_first_epoch, 0);
     let times: Vec<(i32, f64)> = decoded
         .epochs
         .iter()
@@ -862,6 +866,9 @@ fn decode_ubx_log_decodes_gps_subframes_before_the_first_epoch() {
     log.extend(ephemeris_frames(5, 50, 0));
     log.extend(ion_frame(5, 16, 5));
     let decoded = decode_ubx_log(&log);
+    // the ephemeris and the ionosphere page before the first epoch are the first two
+    // events
+    assert_eq!(decoded.nav_before_first_epoch, 2);
     let events = decoded.gps_ephemerides();
     assert_eq!(events.len(), 2);
     let expected = [(49, 305, 2000), (50, 50, 3024)];
@@ -1792,6 +1799,194 @@ fn parse_nav_211_error_text_holds_no_text_of_the_line() {
     let error = parse_nav_211(&nav_text(&lines)).err().expect("an error");
     assert!(!error.contains("25zz00"));
     assert!(error.starts_with("F5 line 6: "));
+}
+
+// ---------------------------------------------------------------------------------
+// parse_gnav_211, gnav_tof_value, glonass_ephemerides (task RR-30)
+// ---------------------------------------------------------------------------------
+
+/// The 15 values of a made-up GLONASS record in the order of template (g), all exact in
+/// binary and in 12 digits.
+const GNAV_VALUES: [f64; GNAV_RECORD_VALUES] = [
+    0.375, -0.75, 1.5, 3.0, -6.0, 12.0, 24.0, -48.0, 96.0, 0.0, 0.0625, -0.03125, 7.5, 15.0, -30.0,
+];
+
+/// The 4 lines of a GLONASS record of version 2.11 (template (g), `src/rinex.c:2957-2987`):
+/// line 1 is the slot (`%2d`), a blank, the time of ephemeris (19 columns) and 3 values;
+/// lines 2 to 4 are 3 blanks and 4 values. Each value is the text of `c_nav_text`.
+fn gnav_record(slot: &str, toe: &str, values: &[f64]) -> Vec<String> {
+    assert_eq!(values.len(), GNAV_RECORD_VALUES);
+    let mut lines = Vec::new();
+    let mut values = values.iter();
+    for (line, count) in [3, 4, 4, 4].into_iter().enumerate() {
+        let mut text = if line == 0 {
+            format!("{slot} {toe}")
+        } else {
+            "   ".to_string()
+        };
+        for value in values.by_ref().take(count) {
+            text += &c_nav_text(*value, NAV_DIGITS);
+        }
+        lines.push(text);
+    }
+    lines
+}
+
+/// The made-up GLONASS file: the header of `outrnxgnavh` for version 2 (the version line
+/// and the end; the other lines are not read), then 2 records (`src/rinex.c:2903-2931`).
+fn made_up_gnav_lines() -> Vec<String> {
+    let mut lines = vec![
+        header_line(
+            "     2.11           GLONASS NAV DATA",
+            "RINEX VERSION / TYPE",
+        ),
+        header_line("", "END OF HEADER"),
+    ];
+    lines.extend(gnav_record(" 5", "21 03 04 05 06 00.0", &GNAV_VALUES));
+    let mut second = GNAV_VALUES;
+    second.reverse();
+    lines.extend(gnav_record("24", "26 12 05 11 45 00.0", &second));
+    lines
+}
+
+/// Index of the first line of record 1 in `made_up_gnav_lines`.
+const GNAV_FIRST_RECORD_LINE: usize = 2;
+
+/// Source: template (g) and `src/rinex.c:2957-2987`: the 4 lines of a record hold 3, 4,
+/// 4 and 4 values (15), line 1 starts with the slot and the time of ephemeris in UTC. The
+/// values are the ones that `c_nav_text` wrote, so the number rule holds for each. The
+/// extra line after the last record is not read and is counted in `lines_left`.
+#[test]
+fn parse_gnav_211_reads_records_of_four_lines() {
+    let mut lines = made_up_gnav_lines();
+    lines.push("not a record line".to_string());
+    let parsed = parse_gnav_211(&nav_text(&lines)).expect("a made-up file");
+    assert_eq!(parsed.records.len(), 2);
+    assert_eq!(parsed.lines_left, 1);
+    let first = &parsed.records[0];
+    assert_eq!(first.prn, 5);
+    assert_eq!(first.toc, [2021.0, 3.0, 4.0, 5.0, 6.0, 0.0]);
+    let second = &parsed.records[1];
+    assert_eq!(second.prn, 24);
+    assert_eq!(second.toc, [2026.0, 12.0, 5.0, 11.0, 45.0, 0.0]);
+    let mut reversed = GNAV_VALUES;
+    reversed.reverse();
+    for (record, expected) in [(first, GNAV_VALUES), (second, reversed)] {
+        assert_eq!(record.values.len(), GNAV_RECORD_VALUES);
+        for (value, x) in record.values.iter().zip(expected) {
+            assert!(nav_value_matches(x, value, NAV_DIGITS));
+        }
+    }
+    // no extra line: nothing is left
+    let parsed = parse_gnav_211(&nav_text(&made_up_gnav_lines())).expect("a made-up file");
+    assert_eq!(parsed.lines_left, 0);
+    // a GPS record of 8 lines is two GLONASS records of 4 lines: the parser takes the
+    // number of lines from its own table
+    let mut eight = made_up_gnav_lines();
+    eight.truncate(GNAV_FIRST_RECORD_LINE);
+    eight.extend(nav_record(" 5", "21 03 04 05 06 00.0", &nav_tokens(0)));
+    assert!(parse_gnav_211(&nav_text(&eight)).is_err());
+}
+
+/// Checks that the GLONASS text fails with the rule and ends with the fixed reason.
+#[track_caller]
+fn assert_gnav_rule(lines: &[String], rule: &str, reason: &str) {
+    let error = match parse_gnav_211(&nav_text(lines)) {
+        Ok(_) => panic!("the made-up text must not parse"),
+        Err(error) => error,
+    };
+    assert!(
+        error.starts_with(&format!("{rule} line ")),
+        "expected {rule}, got {error}"
+    );
+    assert!(
+        error.ends_with(reason),
+        "expected the reason {reason:?}, got {error}"
+    );
+}
+
+/// Rules F4 and F5 for the GLONASS file: a cut line 1 is too short for the time of
+/// ephemeris (11 columns, the check is `len <= 22`); a value line cut by one value
+/// (19 columns) keeps its 3 blanks and holds 3 values, so it fails the count and not the
+/// indent check.
+#[test]
+fn parse_gnav_211_errors() {
+    let mut short = made_up_gnav_lines();
+    short[GNAV_FIRST_RECORD_LINE] = " 5 21 03 04".to_string();
+    assert_gnav_rule(&short, "F4", "the first line is short");
+    let mut three = made_up_gnav_lines();
+    let cut = three[GNAV_FIRST_RECORD_LINE + 2].len() - 19;
+    three[GNAV_FIRST_RECORD_LINE + 2].truncate(cut);
+    assert_gnav_rule(&three, "F5", "a value line has another number of values");
+    let mut no_end = made_up_gnav_lines();
+    no_end[1] = header_line("", "END OF HEADEX");
+    assert_gnav_rule(&no_end, "F3", "no END OF HEADER");
+}
+
+/// Source: `src/rinex.c:2950-2951`: `tof` is the time of week of the UTC time, and for
+/// version 2 its remainder by 86400. Cases by hand with 18 leap seconds (`src/rtkcmn.c:172`):
+/// 2026-12-05 11:30:18 GPS time is 11:30:00 UTC, 11 h 30 min of the day; 00:05:48.5 on
+/// 2026-12-06 is 00:05:30.5 UTC, 5 min 30.5 s; 23:59:59 on 2026-12-03 is 23:59:41 UTC,
+/// 23 h 59 min 41 s.
+#[test]
+fn gnav_tof_value_is_the_utc_time_of_day() {
+    let at = |cal: [f64; 6]| Time::from_calendar(cal).expect("a made-up time");
+    assert_eq!(
+        gnav_tof_value(at([2026.0, 12.0, 5.0, 11.0, 30.0, 18.0])),
+        11.0 * 3600.0 + 30.0 * 60.0
+    );
+    let half = at([2026.0, 12.0, 6.0, 0.0, 5.0, 48.0]) + 0.5;
+    assert_eq!(gnav_tof_value(half), 5.0 * 60.0 + 30.5);
+    assert_eq!(
+        gnav_tof_value(at([2026.0, 12.0, 3.0, 23.0, 59.0, 59.0])),
+        23.0 * 3600.0 + 59.0 * 60.0 + 41.0
+    );
+}
+
+/// A made-up GLONASS ephemeris of the slot 7.
+fn made_up_glonass() -> GlonassEphemeris {
+    GlonassEphemeris {
+        satellite: satellite(System::Glonass, 7),
+        iode: 13,
+        channel: -3,
+        svh: 0,
+        sva: Some(1),
+        age: 2,
+        flags: Some(3),
+        toe: week_time(99, 1.0),
+        tof: week_time(99, 2.0),
+        position: [1.0, 2.0, 3.0],
+        velocity: [4.0, 5.0, 6.0],
+        acceleration: [7.0, 8.0, 9.0],
+        taun: 0.5,
+        gamn: 0.25,
+        dtaun: Some(0.125),
+    }
+}
+
+/// `glonass_ephemerides` keeps the GLONASS events in log order and skips the others (a GPS
+/// event and a Klobuchar event between them).
+#[test]
+fn glonass_ephemerides_keeps_the_glonass_events_in_log_order() {
+    let mut second = made_up_glonass();
+    second.satellite = satellite(System::Glonass, 9);
+    let log = convbin::UbxLog {
+        epochs: Vec::new(),
+        nav: vec![
+            NavEvent::GlonassEphemeris(made_up_glonass()),
+            NavEvent::Ephemeris(made_up_ephemeris()),
+            NavEvent::Klobuchar(Klobuchar {
+                alpha: [0.0; 4],
+                beta: [0.0; 4],
+            }),
+            NavEvent::GlonassEphemeris(second.clone()),
+        ],
+        nav_before_first_epoch: 0,
+    };
+    let found = log.glonass_ephemerides();
+    assert_eq!(found, [&made_up_glonass(), &second]);
+    // the GPS list holds only the GPS event
+    assert_eq!(log.gps_ephemerides().len(), 1);
 }
 
 // ---------------------------------------------------------------------------------
