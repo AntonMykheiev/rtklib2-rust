@@ -382,7 +382,9 @@ pub struct Solution {
     /// (`src/pntpos.c:451-454`); this field is `f64`.
     ///
     /// The RTK engine gives the covariance of its filter (`src/rtkpos.c:2195-2199`) when its
-    /// relative step reached the float solution, else the one of its single point position.
+    /// relative step reached the float solution. Else it is the covariance that the single
+    /// point position of this call left, or, when that step failed or was skipped, the one
+    /// that an earlier call left (which can be the filter's).
     pub covariance: [[f64; 3]; 3],
     /// Receiver clock bias (s): the clock of GPS and SBAS. C: `dtr[0]`,
     /// `src/pntpos.c:442`. It is 0.0 when no GPS or SBAS satellite was used in any
