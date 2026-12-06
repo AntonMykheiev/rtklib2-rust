@@ -98,8 +98,9 @@ pub fn navsys_systems(mask: u32) -> Vec<System> {
 /// closer only when it is less than `2 * DTTOL` after the first. The harness always starts
 /// with a normal closest search. In the 20 stored runs rover and base start at the same time,
 /// and every step between base epochs is within 1 ms of 30 s or of 60 s (counted over the
-/// whole stored files, 2026-12-06), so the harness gives the base epoch of C. Rule 3 of `rtk_reference.rs` checks the epoch for
-/// `gps_kin` (a wrong epoch would give an age of about 30 s).
+/// whole stored files, 2026-12-06), so the harness gives the base epoch of C. Rule 3 of
+/// `rtk_reference.rs` checks the epoch for `gps_kin` (a wrong epoch would give an age of
+/// about 30 s).
 ///
 /// Each list is sorted by time. The command line tool of S6 moves this rule into the
 /// library; the harness then calls it.
