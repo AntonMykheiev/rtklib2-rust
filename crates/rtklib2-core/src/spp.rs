@@ -26,8 +26,9 @@
 //! first frequency ([`SatObs::pseudorange`]).
 //!
 //! Known differences from C: K10 (the covariance is kept as `f64`, see
-//! [`Solution::covariance`]) and K11 (the reduced system and the LU decomposition of
-//! `nalgebra` in place of the nine states and `matinv`; the last bits can differ). The
+//! [`Solution::covariance`]), K11 (the reduced system and the LU decomposition of
+//! `nalgebra` in place of the nine states and `matinv`; the last bits can differ) and K13
+//! (two records of one satellite side by side in a RAIM trial, see [`Spp::solve`]). The
 //! other differences are named at the items: [`Spp::solve`] and [`dops`].
 //!
 //! NavIC follows the rules of the C functions `prange`, `varerr` and `satexclude`. The
@@ -439,7 +440,7 @@ struct Row {
     group: usize,
 }
 
-/// Square. C: `SQR`, `src/pntpos.c:30`.
+/// Square. C: `SQR`, `src/pntpos.c:31`.
 fn sqr(x: f64) -> f64 {
     x * x
 }
@@ -704,7 +705,8 @@ impl Spp {
     /// of the residuals is kept: the rms is the root of the mean of the squares of the
     /// residuals after the clock values, without weights, of the used records of the last
     /// iteration of the trial, and it must not be above the best so far (100 m at the start),
-    /// so an equal rms of a later trial wins (C: `src/pntpos.c:506-520`). A trial with as many
+    /// so an equal rms of a later trial wins (C: `src/pntpos.c:506-520`; for two records of
+    /// one satellite side by side see K13 below). A trial with as many
     /// used satellites as states has residuals of about 0 and wins over every other trial (C
     /// does the same). The solution of the kept trial is returned with
     /// [`Solution::raim_excluded`] set, and the engine position is the position of that
@@ -736,7 +738,7 @@ impl Spp {
     /// code (the GLONASS channel is the one of the first record, C `sat2freq`). NavIC is
     /// not checked against the output of the C program.
     ///
-    /// Differences from C, besides K10 and K11:
+    /// Differences from C, besides K10 and K11 (K13 is the last bullet):
     ///
     /// * C reads only the first 96 observations (`MAXOBS`, `src/pntpos.c:293`); this
     ///   function has no limit.
@@ -748,6 +750,11 @@ impl Spp {
     ///   [`Error::SingularMatrix`].
     /// * The velocity estimate `estvel` (`src/pntpos.c:694`) is not ported.
     /// * SBAS ranging is not ported: [`Navigation::satellite_state`] gives no state for SBAS.
+    /// * K13: in a RAIM trial with two records of one satellite side by side, C also counts
+    ///   the slot of the second record in `nvsat`, in the rms and in the GDOP. `rescode`
+    ///   does not write that slot (`src/pntpos.c:300-305`), so it holds a value of an earlier
+    ///   trial or one that was never set (`src/pntpos.c:486`, `506-510`). This function uses
+    ///   only the rows of the trial.
     ///
     /// The satellites are taken in the order of `epoch.satellites`. C sorts the
     /// observations by time and satellite and removes duplicates before `pntpos`
@@ -2129,14 +2136,18 @@ mod tests {
     /// accepted trial (`*sol=sol_e`, `src/pntpos.c:531`).
     #[test]
     fn raim_trials_start_at_the_origin() {
-        let mut sats = synthetic(&RAIM_PLAN);
-        with_model_atmosphere(&mut sats);
-        add_error(&mut sats[2], 3000.0);
-        assert_eq!(sats.len(), 6);
-        // The premise: the first solve fails, and with RAIM off the error is the result.
-        assert_first_solve_fails(synthetic(&RAIM_PLAN));
+        let build = || {
+            let mut sats = synthetic(&RAIM_PLAN);
+            with_model_atmosphere(&mut sats);
+            add_error(&mut sats[2], 3000.0);
+            sats
+        };
+        assert_eq!(build().len(), 6);
+        // The premise: the first solve of the tested list fails, and with RAIM off the error
+        // is the result.
+        assert_first_solve_fails(build());
         let mut spp = raim_engine(true, antipode());
-        let solution = spp.solve_records(epoch_time(), sats, None).unwrap();
+        let solution = spp.solve_records(epoch_time(), build(), None).unwrap();
         assert_eq!(solution.raim_excluded, Some(gps(3)));
         assert_eq!(solution.satellites, 5);
         assert_at_receiver(&solution);
@@ -2187,8 +2198,9 @@ mod tests {
     }
 
     /// C `src/pntpos.c:480`, `520` and `535`: two blunders (5000 m and -8000 m). The premise:
-    /// every trial fails or has an rms above 100 m, and one converges. Then no trial is kept,
-    /// the error of the first solve is the result and the engine position stays at the start.
+    /// every trial with 5 or more used satellites has an rms above 100 m, and one exists. Then
+    /// no trial is kept, the error of the first solve is the result and the engine position
+    /// stays at the start.
     #[test]
     fn raim_without_an_accepted_trial_returns_the_first_error() {
         let two_blunders = || {
@@ -2202,10 +2214,12 @@ mod tests {
         assert_eq!(sats.len(), 6);
         let trials = raim_trials(two_blunders());
         assert_eq!(trials.len(), 6);
+        // A trial counts as converged when it has 5 or more used satellites (C: `nvsat<5`,
+        // `src/pntpos.c:511`); one with fewer is skipped at once.
         let mut converged = 0;
         for (i, trial) in trials.iter().enumerate() {
-            if let Some((rms, _)) = trial {
-                assert!(*rms > RAIM_START_RMS, "trial {i}: {rms}");
+            if let Some((rms, used)) = trial.filter(|(_, used)| *used >= RAIM_MIN_SATELLITES) {
+                assert!(rms > RAIM_START_RMS, "trial {i}: {rms} with {used} used");
                 converged += 1;
             }
         }
@@ -2343,6 +2357,143 @@ mod tests {
         assert!(above > 100.0);
         assert!(!is_not_worse(above, RAIM_START_RMS));
         assert!(is_not_worse(f64::NAN, RAIM_START_RMS));
+    }
+
+    /// 4 good records, the good record D and a record D' of the same satellite with a blunder
+    /// of 2500 m, side by side, and one good record F after the pair.
+    fn pair_and_record_after() -> Vec<SatData> {
+        let mut sats = synthetic(&RAIM_PLAN);
+        with_model_atmosphere(&mut sats);
+        let after = sats.pop().unwrap();
+        let (_, pr) = sats[4].observation.unwrap();
+        let position = sats[4].state.unwrap().position;
+        let mut twin = sat_in(System::Gps, 5, Some(healthy_state(position)), Some(pr));
+        add_error(&mut twin, 2500.0);
+        sats.push(twin);
+        sats.push(after);
+        sats
+    }
+
+    /// Known difference K13 (`src/pntpos.c:300-305`, `486`, `506-510`): the data of
+    /// `raim_drops_one_record_of_a_duplicated_pair` plus a good record F after the pair. The
+    /// trial without F keeps D and D' side by side, so `rescode` skips both and the trial has
+    /// 4 rows. C is not defined for this trial: `rescode` never writes the slot of D' (the
+    /// reset of `vsat` and `resp` at line 294 is skipped by `i++; continue;`), and `raim_fde`
+    /// reuses the arrays of the earlier trials (`malloc`, never set), but its loop reads the
+    /// slot of D' for `nvsat` and the rms. This port counts only the 4 real rows, so the trial
+    /// is skipped (fewer than 5). The trial without D' has 6 used satellites and an rms of
+    /// about 0 and is kept.
+    #[test]
+    fn raim_counts_only_the_rows_of_a_trial_with_a_pair() {
+        let sats = pair_and_record_after();
+        assert_eq!(sats.len(), 7);
+        assert_eq!(sats[4].satellite, sats[5].satellite);
+        assert_ne!(sats[6].satellite, sats[5].satellite);
+        // The premise: the trial without F has the pair side by side and 4 real rows.
+        let trials = raim_trials(pair_and_record_after());
+        assert_eq!(trials.len(), 7);
+        let (_, used) = trials[6].unwrap();
+        assert_eq!(used, 4);
+        // The trial without D has the blunder; the trial without D' has 6 rows and no error.
+        let (blunder_rms, used) = trials[4].unwrap();
+        assert_eq!(used, 6);
+        assert!(blunder_rms > RAIM_START_RMS, "{blunder_rms}");
+        let (good_rms, used) = trials[5].unwrap();
+        assert_eq!(used, 6);
+        assert!(good_rms < 1e-3, "{good_rms}");
+        assert_first_solve_fails(pair_and_record_after());
+        let solution = raim_engine(true, antipode())
+            .solve_records(epoch_time(), sats, None)
+            .unwrap();
+        assert_eq!(solution.raim_excluded, Some(gps(5)));
+        assert_eq!(solution.satellites, 6);
+        assert_at_receiver(&solution);
+    }
+
+    /// The satellite L of the test of the start chain: a GPS record that is far below the
+    /// horizon of the receiver (the point opposite to it on the Earth, 35 S, 41 W) with a
+    /// pseudorange that is 1.0e8 m too large.
+    fn low_blunder() -> SatData {
+        let rr = receiver();
+        let rs = satellite_above(-35.0, -41.0);
+        let (r, _, _, _) = look(&rr, &rs);
+        sat_in(System::Gps, 7, Some(healthy_state(rs)), Some(r + 1.0e8))
+    }
+
+    /// The records of the test of the start chain, in this order: L, g1 (a blunder of 3000 m),
+    /// g2 to g5 and Y (good, high satellites).
+    fn chain_records() -> Vec<SatData> {
+        // The points of g1 to Y: g1 at the edge, g2 to Y spread around the sky and one of them
+        // near the zenith, so that the 5 satellites without g1 have a good geometry.
+        let plan = [
+            (System::Gps, 5, 300.0),
+            (System::Gps, 0, 300.0),
+            (System::Gps, 1, 300.0),
+            (System::Gps, 2, 300.0),
+            (System::Gps, 3, 300.0),
+            (System::Gps, 4, 300.0),
+        ];
+        let mut sats = synthetic(&plan);
+        with_model_atmosphere(&mut sats);
+        add_error(&mut sats[0], 3000.0);
+        sats.insert(0, low_blunder());
+        sats
+    }
+
+    /// C `src/pntpos.c:478` and `450`: `sol_e` is zero once per call of `raim_fde`, and `estpos`
+    /// writes the position at convergence (`sol->rr`, line 450), before `valsol`, also for a
+    /// trial that is not accepted. Records L, g1, g2, g3, g4, g5, Y (see `chain_records`).
+    /// Trial 0 (without L) starts at (0, 0, 0), converges with the blunder of g1 and an rms
+    /// above 100 m, is not accepted, and moves the chain. Trial 1 (without g1) starts there,
+    /// where L is below the mask from the first iteration; its 5 good satellites give an rms
+    /// of about 0: accepted. A chain that is reset for each trial, or that moves only on an
+    /// accepted trial, starts trial 1 at (0, 0, 0), where L is used and breaks the trial.
+    #[test]
+    fn raim_chain_moves_with_every_converged_trial() {
+        let sats = chain_records();
+        assert_eq!(sats.len(), 7);
+        let rr = receiver();
+        // (p1) the first solve fails (C: the first `estpos`, `src/pntpos.c:686`): at the
+        // antipode only L is above the horizon, so one satellite is used.
+        let first =
+            raim_engine(false, antipode()).solve_records(epoch_time(), chain_records(), None);
+        assert_eq!(first, Err(Error::TooFewSatellites { used: 1 }));
+        // (p4) L is below the elevation mask at the receiver (`src/pntpos.c:311`).
+        let (_, _, el, _) = look(&rr, &sats[0].state.unwrap().position);
+        assert!(el < MASK, "{el}");
+        // (p2) the list of trial 1 (without g1) from (0, 0, 0) fails: L is used there (the
+        // elevation at the origin is PI/2) and its blunder breaks the solve.
+        let mut without_g1 = chain_records();
+        without_g1.remove(1);
+        assert_eq!(without_g1.len(), 6);
+        let mut origin = [0.0; POSITION_STATES];
+        let from_origin = Spp::estimate(&mut origin, MASK, epoch_time(), &without_g1, None);
+        assert!(
+            from_origin.is_err(),
+            "{:?}",
+            from_origin.map(|r| r.0.satellites)
+        );
+        // (p3) the list of trial 0 (without L) from (0, 0, 0) converges with 5 or more used
+        // satellites and an rms above 100 m; it is not accepted (`src/pntpos.c:520`). Its
+        // position is the start of trial 1 (`src/pntpos.c:450`), and L is below the mask there.
+        let mut without_l = chain_records();
+        without_l.remove(0);
+        let mut chain = [0.0; POSITION_STATES];
+        let (solution, residuals) =
+            Spp::estimate(&mut chain, MASK, epoch_time(), &without_l, None).unwrap();
+        assert!(solution.satellites >= RAIM_MIN_SATELLITES);
+        assert_eq!(residuals.len(), solution.satellites);
+        let sum: f64 = residuals.iter().map(|v| v * v).sum();
+        let rms = math::sqrt(sum / residuals.len() as f64);
+        assert!(rms > RAIM_START_RMS, "{rms}");
+        let (_, _, el_chain, _) = look(&chain, &sats[0].state.unwrap().position);
+        assert!(el_chain < MASK, "{el_chain}");
+        let solution = raim_engine(true, antipode())
+            .solve_records(epoch_time(), sats, None)
+            .unwrap();
+        assert_eq!(solution.raim_excluded, Some(gps(1)));
+        assert_eq!(solution.satellites, 5);
+        assert_at_receiver(&solution);
     }
 
     use crate::consts::RE_WGS84;
