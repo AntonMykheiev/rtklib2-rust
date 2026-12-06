@@ -1473,9 +1473,10 @@ rnx2rtkp.trace in the working folder (delete it after each run).
 Result of the 20 runs: every run ends with exit code 0, writes a .pos file with at
 least one solution line and writes a status file. The run was repeated into a new
 folder: the 20 .pos files, the 20 .pos.stat files and the 20 extracts are byte equal
-(cmp, 60 files). Every run was also made once more without -y and -x: the .pos file
-(and the events file) is byte equal to the stored one, for all 20 runs (cmp). The
-command of run gps_kin without -y and -x is:
+(cmp, 60 files). Every run of task RR-63 was also made once more without -y and -x:
+the .pos file is byte equal to the stored one, and the events file (not stored) to
+the events file of the run with -y and -x, for all 20 runs (cmp). The command of
+run gps_kin without -y and -x is:
 
   <bin>/rnx2rtkp -k testdata/reference/rtk_gps_kin.conf -o <out>/rtk_gps_kin.pos GPS_ROVER GPS_BASE GPS_NAV
 
@@ -1487,18 +1488,20 @@ the run gps_nodyn was made again with filter B. The program, the command and the
 filters are the ones above. Why dynamics off: with pos1-dynamics=on the initial
 acceleration variance VAR_ACC (src/rtkpos.c line 69) goes through the state
 transition into the position variance, and the covariance after the update is not
-positive (17 of the 20 runs were not sound; counts in the block "Soundness" below;
-the decision of task RR-68, Jira comment 19544). Without dynamics rtkpos sets the position state
-again in every epoch (src/rtkpos.c lines 507 to 511). The run gps_kin stays as it was
-(with dynamics: the one kinematic run with dynamics; only its epoch 0 is a rule of
-the engine comparison, RR-68 test C; the rest is information); the runs
-gps_static and multi_static are static (udpos returns at src/rtkpos.c line 505 before
-the state transition) and stay as they were.
+positive (17 of the 20 runs were not sound; counts per run: Jira RR-76, fact F2; the
+decision of task RR-68, Jira comment 19544). Without dynamics rtkpos sets the
+position state again in every epoch (src/rtkpos.c lines 507 to 511). The run gps_kin
+stays as it was (with dynamics: the one kinematic run with dynamics; only its epoch
+0 is a rule of the engine comparison, RR-68 test C; the rest is information); the
+runs gps_static and multi_static are static (udpos returns at src/rtkpos.c line 505
+before the state transition) and stay as they were.
 Result: the 17 runs (the 16 of list L and gps_nodyn) end with exit code 0, write a
 .pos file with at least one solution line and write a status file. They were made a
 second time into a new folder: the 17 .pos files, the 17 .pos.stat files and the 17
 extracts are byte equal (cmp, 51 files). Every run was also made once more without
--y and -x: the .pos file is byte equal to the stored one, for all 17 runs (cmp). The
+-y and -x: the .pos file is byte equal to the stored one, and the events file (not
+stored) to the events file of the run with -y and -x, for all 17 runs (cmp; the events
+files were compared on the local output in review round 2). The
 .pos and .pos.stat of gps_nodyn are byte equal to the files that task RR-63 stored
 (cmp) and are not changed; only its extract is new (4880 lines "3 sat=", count of
 the filter B pattern). The 16 option files of list L have the line
@@ -1511,7 +1514,8 @@ Targets. Five runs have a start value that may change (the record of RR-63, rule
 the run gps_baselen was added by task RR-76). This table lists every value that was
 tried, in order, and what the run gave. The runs were made with the commands above;
 the output of the values that were not kept is not stored. Every count below is on
-the new runs of task RR-76.
+the new runs of task RR-76, except the counts that the entry gps_mask gives for the
+old run with dynamics.
 
   gps_reject  pos2-rejphase=0.02, pos2-rejcode=2: 1751 lines "outlier rejected" (message
               1378) and 764 lines $SAT with rejc 2 or more (the bias state of that
@@ -2104,9 +2108,9 @@ near a variance of 1e-6 m2; this reading is the planner's, not measured here). T
 break is small and is only where sdn is at the mm
 level. Measured on the stored files: lines with sdn below 0.0025 m (grep -v '^%' file |
 awk '$8<0.0025' | wc -l): multi_kin 10 of 120, multi_l3 18 of 120. Later rules (planner
-decision of 2026-12-06 on the task RR-76) use the time, the position (within its
-bound), Q and ns (integers) and age and ratio (each within its bound) of these two
-runs, and use their six deviations only as information. gps_kin (with dynamics):
+decision of 2026-12-06 on the task RR-76) use, on every line of these two runs, the
+time, Q, ns, age, ratio and the position (the position within POSITION_BOUND) as
+rules, and use their six deviations only as information. gps_kin (with dynamics):
 only its epoch 0 is a rule of the engine comparison (RR-68, test C); the rest is
 information. The runs gps_static, multi_static, gps_nodyn and the 14 other runs of
 list L are sound by (a) and (b). A deviation of a kinematic run is a rule only after
@@ -2223,15 +2227,16 @@ the text of satno2id (Gnn, Rnn, Enn, Jnn, Cnn, Inn; src/rtkcmn.c lines 508 to 52
       gps_intp with dynamics had it in its last epoch (00:59:30). In the new run
       without dynamics pntpos fails first in that epoch ("point pos error", gdop
       error) and rtkpos returns at line 2379, before the test of line 2412; the
-      epoch has no line. No stored run reaches this path since task RR-76; a rule test of
-      the engine covers it (task RR-75; decision of the coordinator on RR-76, 2026-12-06).
+      epoch has no line. No stored run reaches this path since task RR-76; rule 3 of
+      task RR-75 (an empty base epoch, C lines 2412 to 2416) is its check (RR-75
+      description; planner comment 19564 on RR-75).
     - "point pos error" with pos1-dynamics=off (rtkpos returns at line 2379 after
       outsolstat): the epoch has no line. Run gps_nodyn and every GPS run of L except
       gps_mask: 5 epochs (00:57:30 to 00:59:30, all "gdop error"); gps_mask: 28
       epochs; multi_kin, multi_dop, multi_l3: none. These are all the epochs without
-      a line in these runs. With dynamics on the epoch goes on to relpos, and the lines are
-      written when relpos gives a stat (for example run gps_kin: 4 messages "point
-      pos error" and 120 lines).
+      a line in these runs. With dynamics on the epoch goes on to relpos, and
+      the lines are written when relpos gives a stat (for example run gps_kin: 4
+      messages "point pos error" and 120 lines).
     No stored run has the messages "rover initial position error", "filter error",
     "no common satellite", "initial base station position error", "not enough
     double-differenced residual" or "no base station observation data for rtk"
