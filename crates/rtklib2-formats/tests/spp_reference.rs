@@ -6,14 +6,14 @@
 //! C call chain that gives them is `procpos` and `inputobs` (`src/postpos.c`), `rtkpos`
 //! (`src/rtkpos.c:2346`), `pntpos` (`src/pntpos.c:646`) with `satposs`
 //! (`src/ephemeris.c:781`), `estpos` (`src/pntpos.c:401`), `rescode` (`:277`) and
-//! `valsol` (`:371`), and `outsols` (`src/solution.c:1745`) with `outpos`. The run is
+//! `valsol` (`:371`), and `outsols` (`src/solution.c:1725`) with `outpos`. The run is
 //! `rnx2rtkp -p 0 -sys G`, see `testdata/reference/commands.txt`.
 
 mod common;
 
 use common::{
-    DEVIATION_BOUND, GDOP_BOUND, POSITION_BOUND, PosDifference, TIME_BOUND, TRACE_TIME_BOUND,
-    compare_pos_line, read_pos_lines, read_trace_extract, testdata,
+    GDOP_BOUND, Largest, POSITION_BOUND, TRACE_TIME_BOUND, assert_pos_line, print_largest,
+    read_pos_lines, read_trace_extract, testdata, trace_seconds,
 };
 use rtklib2_core::Error;
 use rtklib2_core::coord::{ecef_to_geodetic, geodetic_to_ecef};
@@ -51,35 +51,6 @@ fn run(epochs: &[ObsEpoch], nav: &Navigation) -> Vec<Result<Solution, Error>> {
     epochs.iter().map(|epoch| spp.solve(epoch, nav)).collect()
 }
 
-/// Time of day (s) of a trace time text `hh:mm:ss.ss`.
-fn trace_seconds(text: &str) -> f64 {
-    let parts: Vec<f64> = text
-        .split(':')
-        .map(|p| p.parse().expect("number in the time text"))
-        .collect();
-    parts[0] * 3600.0 + parts[1] * 60.0 + parts[2]
-}
-
-/// Largest difference of each column, for the print.
-#[derive(Default)]
-struct Largest {
-    time: f64,
-    position: [f64; 3],
-    deviations: [f64; 6],
-}
-
-impl Largest {
-    fn add(&mut self, d: &PosDifference) {
-        self.time = self.time.max(d.time);
-        for (m, v) in self.position.iter_mut().zip(&d.position) {
-            *m = m.max(*v);
-        }
-        for (m, v) in self.deviations.iter_mut().zip(&d.deviations) {
-            *m = m.max(*v);
-        }
-    }
-}
-
 /// Source: the 115 solution lines of the stored `.pos` file and the 5 `gdop error`
 /// lines of the stored trace. Outcome rule 2 of RR-10.
 #[test]
@@ -105,29 +76,7 @@ fn reference_run_agrees_with_the_c_program() {
                     .get(line_index)
                     .unwrap_or_else(|| panic!("epoch {index}: more solutions than lines"));
                 line_index += 1;
-                let d = compare_pos_line(solution, line);
-                largest.add(&d);
-                assert!(d.same_week, "epoch {index}: week");
-                assert!(d.time <= TIME_BOUND, "epoch {index}: time {}", d.time);
-                for (axis, value) in d.position.iter().enumerate() {
-                    assert!(
-                        *value <= POSITION_BOUND,
-                        "epoch {index}: position axis {axis} differs by {value}"
-                    );
-                }
-                assert!(d.same_q, "epoch {index}: Q {:?}", solution.status);
-                assert!(
-                    d.same_satellites,
-                    "epoch {index}: ns {} against {}",
-                    solution.satellites, line.ns
-                );
-                for (column, value) in d.deviations.iter().enumerate() {
-                    assert!(
-                        *value <= DEVIATION_BOUND,
-                        "epoch {index}: deviation {column} differs by {value}"
-                    );
-                }
-                assert!(d.age_ratio_none, "epoch {index}: age and ratio");
+                assert_pos_line("", index, solution, line, &mut largest);
             }
             Err(_) => rejected.push(index),
         }
@@ -168,20 +117,7 @@ fn reference_run_agrees_with_the_c_program() {
     }
 
     println!("Ok: {ok_count}, rejected: {}", rejected.len());
-    println!("largest time of week difference: {:.3e} s", largest.time);
-    println!(
-        "largest position difference north, east, up: {:.3e} {:.3e} {:.3e} m",
-        largest.position[0], largest.position[1], largest.position[2]
-    );
-    println!(
-        "largest deviation difference sdn, sde, sdu, sdne, sdeu, sdun: {:.3e} {:.3e} {:.3e} {:.3e} {:.3e} {:.3e} m",
-        largest.deviations[0],
-        largest.deviations[1],
-        largest.deviations[2],
-        largest.deviations[3],
-        largest.deviations[4],
-        largest.deviations[5]
-    );
+    print_largest(&largest);
     println!(
         "largest gdop difference: {largest_gdop:.3e}, largest trace time difference: {largest_trace_time:.3e} s"
     );

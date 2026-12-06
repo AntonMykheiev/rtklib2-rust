@@ -19,8 +19,8 @@
 mod common;
 
 use common::{
-    DEVIATION_BOUND, MultiTraceExtract, POSITION_BOUND, PosDifference, PosLine, TIME_BOUND,
-    compare_pos_line, parse_pos_lines, read_multi_trace_extract, satellite_of_c_number, testdata,
+    Largest, MultiTraceExtract, POSITION_BOUND, PosLine, assert_pos_line, compare_pos_line,
+    parse_pos_lines, print_largest, read_multi_trace_extract, satellite_of_c_number, testdata,
 };
 use rtklib2_core::Error;
 use rtklib2_core::ephemeris::{Ephemeris, GroupDelay, Navigation};
@@ -92,26 +92,6 @@ fn run(systems: &[System], epochs: &[ObsEpoch], nav: &Navigation) -> Vec<Result<
     epochs.iter().map(|epoch| spp.solve(epoch, nav)).collect()
 }
 
-/// Largest difference of each column, for the print.
-#[derive(Default)]
-struct Largest {
-    time: f64,
-    position: [f64; 3],
-    deviations: [f64; 6],
-}
-
-impl Largest {
-    fn add(&mut self, d: &PosDifference) {
-        self.time = self.time.max(d.time);
-        for (m, v) in self.position.iter_mut().zip(&d.position) {
-            *m = m.max(*v);
-        }
-        for (m, v) in self.deviations.iter_mut().zip(&d.deviations) {
-            *m = m.max(*v);
-        }
-    }
-}
-
 /// Rule 1 and the common part of rule 2: every C line has one solution at its epoch and
 /// none is extra; Q and ns are equal; time, position and the six standard deviations are
 /// within the bounds of the S2 tests (R16). Returns the solutions.
@@ -128,51 +108,11 @@ fn compare_run(name: &str, systems: &[System]) -> Vec<Solution> {
         let solution = result
             .as_ref()
             .unwrap_or_else(|error| panic!("{name}: epoch {index}: {error:?}"));
-        let d = compare_pos_line(solution, line);
-        largest.add(&d);
-        assert!(d.same_week, "{name}: epoch {index}: week");
-        assert!(
-            d.time <= TIME_BOUND,
-            "{name}: epoch {index}: time {}",
-            d.time
-        );
-        for (axis, value) in d.position.iter().enumerate() {
-            assert!(
-                *value <= POSITION_BOUND,
-                "{name}: epoch {index}: position axis {axis} differs by {value}"
-            );
-        }
-        assert!(d.same_q, "{name}: epoch {index}: Q {:?}", solution.status);
-        assert!(
-            d.same_satellites,
-            "{name}: epoch {index}: ns {} against {}",
-            solution.satellites, line.ns
-        );
-        for (column, value) in d.deviations.iter().enumerate() {
-            assert!(
-                *value <= DEVIATION_BOUND,
-                "{name}: epoch {index}: deviation {column} differs by {value}"
-            );
-        }
-        assert!(d.age_ratio_none, "{name}: epoch {index}: age and ratio");
+        assert_pos_line(&format!("{name}: "), index, solution, line, &mut largest);
         solutions.push(solution.clone());
     }
     println!("{name}: compared epochs: {}", solutions.len());
-    println!("largest time of week difference: {:.3e} s", largest.time);
-    println!(
-        "largest position difference north, east, up: {:.3e} {:.3e} {:.3e} m",
-        largest.position[0], largest.position[1], largest.position[2]
-    );
-    println!(
-        "largest deviation difference sdn, sde, sdu, sdne, sdeu, sdun: \
-         {:.3e} {:.3e} {:.3e} {:.3e} {:.3e} {:.3e} m",
-        largest.deviations[0],
-        largest.deviations[1],
-        largest.deviations[2],
-        largest.deviations[3],
-        largest.deviations[4],
-        largest.deviations[5]
-    );
+    print_largest(&largest);
     let counts: Vec<usize> = solutions.iter().map(|s| s.satellites).collect();
     println!(
         "ns from {} to {}",

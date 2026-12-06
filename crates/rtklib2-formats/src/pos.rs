@@ -83,6 +83,7 @@
 //!     satellites: 7,
 //!     age: None,
 //!     ratio: None,
+//!     raim_excluded: None,
 //! };
 //! writer.write(&solution)?;
 //! let text = String::from_utf8(writer.into_inner()).unwrap();
@@ -405,6 +406,7 @@ mod tests {
             satellites: 7,
             age: None,
             ratio: None,
+            raim_excluded: None,
         }
     }
 
