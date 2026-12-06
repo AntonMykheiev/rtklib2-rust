@@ -16,17 +16,28 @@
 //! (`udrcvbias`, `src/rtkpos.c:952-954`), the instantaneous ambiguity resolution and
 //! `icbias` (`src/rtkpos.c:846-848`, `873-875`), slice S5.
 //!
-//! # Known differences from C
+//! # Structural changes with equal results
 //!
-//! The states of the store are only the states in use, so C loops over all satellites
-//! become loops over the tracks that exist ([`Tracks`]). A state with the value 0.0 keeps
-//! its variance in the store; where C tests `x[j]!=0.0`, the code tests the value.
+//! These are no known differences: the results are equal to C. The reasons:
+//!
+//! * C loops over all satellites (844-858). The port loops over the existing tracks
+//!   ([`Tracks`]). A held bias always has a track, because a bias starts only in
+//!   `update_biases` for a common satellite and its track is made first. A satellite
+//!   without a track has the counters that `Tracks::track_mut` gives when the track is
+//!   made, the same as C has for a satellite that never had a bias.
+//! * C adds the offset to every state `x[IB]!=0.0` of a frequency (912-916). The port
+//!   loops over the held keys of the frequency with a value that is not 0.0: the same
+//!   states. A state with the value 0.0 keeps its variance in the store, so the code
+//!   tests the value where C tests `x[j]!=0.0`.
+//! * The transition (550-559) writes back only the entries that touch a position state.
+//!   The other entries are sums of one term `1*P` and terms `0*P` in C, equal to the input
+//!   for a finite `P`.
 
 use super::slip::{
     LLI_HALFC, LLI_SLIP, detect_code_change, detect_doppler, detect_geometry_free,
-    detect_loss_of_lock, single_difference, slot_frequency, used_frequencies,
+    detect_loss_of_lock, single_difference, slot_frequency, track_for, used_frequencies,
 };
-use super::state::{ObsRecord, SatTrack, StateKey, States, Tracks};
+use super::state::{ObsRecord, StateKey, States, Tracks};
 use super::{RtkEvent, RtkMode, RtkOptions};
 use crate::consts::{CLIGHT, RE_WGS84};
 use crate::coord::{covariance_to_ecef, ecef_to_geodetic, norm, sum_products};
@@ -41,10 +52,10 @@ const VAR_VEL: f64 = 10.0 * 10.0;
 /// Initial variance of the receiver acceleration ((m/s^2)^2). C: `VAR_ACC`,
 /// `src/rtkpos.c:69`.
 const VAR_ACC: f64 = 10.0 * 10.0;
-/// Initial value of the acceleration (m/s^2). C: `1E-6`, `src/rtkpos.c:502` and `519`.
+/// Initial value of the acceleration (m/s^2). C: `1E-6`, `src/rtkpos.c:501` and `520`.
 const INITIAL_ACCELERATION: f64 = 1E-6;
 /// Number of the position states (C `i<3`), of the velocity states ends at 6 and of the
-/// acceleration states at 9 (`src/rtkpos.c:497-502`).
+/// acceleration states at 9 (`src/rtkpos.c:498-501`).
 const POSITION_STATES: usize = 3;
 const VELOCITY_END: usize = 6;
 const ACCELERATION_END: usize = 9;
@@ -91,7 +102,7 @@ fn position(states: &States) -> [f64; 3] {
 }
 
 /// Sets the position from the single point solution. C: `initx(...,sol.rr[i],VAR_POS,i)`
-/// for `i<3`, `src/rtkpos.c:497`, `509`, `517`.
+/// for `i<3`, `src/rtkpos.c:498`, `509`, `518`.
 fn set_position(states: &mut States, solution: &[f64; 6]) {
     for (i, value) in solution.iter().enumerate().take(POSITION_STATES) {
         states.init(StateKey::Position(i), *value, VAR_POS);
@@ -99,7 +110,7 @@ fn set_position(states: &mut States, solution: &[f64; 6]) {
 }
 
 /// Sets the velocity from the single point solution and the acceleration to 1E-6. C:
-/// `src/rtkpos.c:498-502` and `517-520`.
+/// `src/rtkpos.c:500-501` and `519-520`.
 fn set_motion(states: &mut States, solution: &[f64; 6]) {
     for (i, value) in solution.iter().enumerate().skip(POSITION_STATES) {
         states.init(StateKey::Position(i), *value, VAR_VEL);
@@ -111,8 +122,10 @@ fn set_motion(states: &mut States, solution: &[f64; 6]) {
 
 /// The columns of the row `key` of the transition matrix `F`, in the order of the columns:
 /// `F[i,i]=1`, `F[i,i+3]=tt` for `i<6`, `F[i,i+6]=a` for `i<3` with the acceleration term.
-/// C: `eye(nx)`, `src/rtkpos.c:533-541`. Entries that are 0 are not listed: a term with a
-/// factor 0.0 does not change a sum that starts at 0.0.
+/// C: `eye(nx)` (531), `F[i,i+3]=tt` (533-535), `F[i,i+6]=a` (537-541). Only these entries
+/// are listed. The other entries of `F` are exactly 0.0, and the port skips their terms
+/// in the sums: for a finite `P` and `x` such a term is `0.0*p`, which is +0.0 or -0.0 and
+/// does not change a sum that starts at +0.0, so the bits of the result are equal to C.
 fn transition_row(key: StateKey, tt: f64, acceleration_term: Option<f64>) -> Vec<(StateKey, f64)> {
     let mut row = alloc::vec![(key, 1.0)];
     if let StateKey::Position(i) = key {
@@ -249,20 +262,6 @@ pub(super) fn update_position(
     }
 }
 
-/// The track of a satellite with the C counters of a new satellite.
-fn track_of<'a>(
-    tracks: &'a mut Tracks,
-    satellite: Satellite,
-    options: &RtkOptions,
-) -> &'a mut SatTrack {
-    tracks.track_mut(
-        satellite,
-        used_frequencies(options),
-        options.max_outage,
-        options.min_lock,
-    )
-}
-
 /// Time update of the phase biases and the cycle slip detection. C: `udbias`
 /// (`src/rtkpos.c:805`) without the ionosphere-free combination and the ambiguity
 /// resolution.
@@ -284,7 +283,10 @@ pub(super) fn update_biases(
     events: &mut Vec<RtkEvent>,
 ) {
     let options = input.options;
-    let nf = used_frequencies(options); // C `NF`; the combination of one frequency is S4-8
+    // C uses `opt.nf` at 815 and in the detectors, and `NF(opt)` at 835 and 840. They are
+    // equal without the ionosphere-free combination (`NF` is 1 with it). Seam for S4-8
+    // (task RR-70): there the loops of 835 and 840 take 1 and the others stay.
+    let nf = used_frequencies(options);
     let tt = input.tt;
     let pairs: Vec<(&ObsRecord, &ObsRecord)> = input
         .rover
@@ -293,9 +295,9 @@ pub(super) fn update_biases(
         .map(|(u, r)| (&input.obs[*u], &input.obs[*r]))
         .collect();
     let satellites: Vec<Satellite> = pairs.iter().map(|(rover, _)| rover.satellite).collect();
-    // clear the cycle slips, 813-816
+    // clear the cycle slips, 813-816 (`opt.nf`, 815)
     for satellite in &satellites {
-        let track = track_of(tracks, *satellite, options);
+        let track = track_for(tracks, *satellite, options);
         for slip in track.slip.iter_mut().take(nf) {
             *slip &= CLEAR_SLIP_MASK;
         }
@@ -304,7 +306,7 @@ pub(super) fn update_biases(
     detect_doppler(tracks, input.obs, input.rover, options, events);
     detect_doppler(tracks, input.obs, input.base, options, events);
     for (rover, base) in &pairs {
-        let track = track_of(tracks, rover.satellite, options);
+        let track = track_for(tracks, rover.satellite, options);
         // by the code change, 824-825
         detect_code_change(track, rover, options, events);
         detect_code_change(track, base, options, events);
@@ -313,11 +315,12 @@ pub(super) fn update_biases(
         detect_loss_of_lock(track, base, tt, options, events);
         // by the geometry-free phase jump, 832
         detect_geometry_free(track, rover, base, input.nav, options, events);
-        // update the half-cycle valid flag, 835-838
+        // update the half-cycle valid flag, 835-838 (`NF(opt)`)
         for (k, half) in track.half.iter_mut().enumerate().take(nf) {
             *half = (rover.lli[k] | base.lli[k]) & LLI_HALFC == 0;
         }
     }
+    // 840: `NF(opt)`
     for k in 0..nf {
         // expire the outage counter, 842-858 (the instantaneous AR of 846-848 is S5)
         for (satellite, track) in tracks.iter_mut() {
@@ -342,7 +345,7 @@ pub(super) fn update_biases(
             let key = bias_key(k, *satellite);
             // C order: prn[0]*prn[0]*fabs(tt), 862
             states.add_variance(key, options.bias_noise * options.bias_noise * tt.abs());
-            let track = track_of(tracks, *satellite, options);
+            let track = track_for(tracks, *satellite, options);
             // the ionosphere-free combination adds the slip of the second frequency (865-868,
             // S4-8)
             if track.slip[k] & LLI_SLIP == 0 && track.reject_count[k] < MAX_REJECTS {
@@ -399,7 +402,7 @@ pub(super) fn update_biases(
                 continue; // 919
             }
             states.init(key, *b, options.bias_std * options.bias_std); // 920: SQR(std[0])
-            track_of(tracks, rover.satellite, options).lock[k] = options.min_lock.saturating_neg();
+            track_for(tracks, rover.satellite, options).lock[k] = options.min_lock.saturating_neg();
         }
     }
     tracks.add_call();
@@ -426,6 +429,7 @@ pub(super) fn update_states(
 mod tests {
     use super::*;
     use crate::rtk::Receiver;
+    use crate::rtk::state::SatTrack;
     use crate::sat::System;
     use crate::signal::Code;
     use crate::time::Time;
@@ -594,7 +598,7 @@ mod tests {
     /// 537-541, 550: with `var<thresar[1]` the acceleration term `a=SQR(tt)/2` is used;
     /// `x'=((1*x)+tt*v)+a*acc`. Position 4e6, velocity 1, acceleration 0.5 and `tt=30` give
     /// 4000000+30+450*0.5 = 4000255; with `var` equal to the limit (0.25) the term is not
-    /// used (`<`): 4000030; with `tt=-30` the term is -450 and `F[i,i+3]` is -30: 3999775.
+    /// used (`<`): 4000030; with `tt=-30` the term is -450 and `F[i,i+3]` is -30: 4000000 - 30 - 225 = 3999745.
     #[test]
     fn the_acceleration_term_follows_the_limit_and_the_sign_of_tt() {
         let options = no_noise();

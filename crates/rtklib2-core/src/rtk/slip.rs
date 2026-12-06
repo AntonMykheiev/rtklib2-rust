@@ -13,10 +13,15 @@
 //!
 //! # Known differences from C
 //!
-//! D14: only the bits 0 and 1 of the LLI are read. C passes the whole LLI byte of a decoder
-//! (`LLI_BOCTRK`, `LLI_HALFA` and `LLI_HALFS`, `src/rtklib.h:530-532`) to `detslp_ll`
-//! (`src/rtkpos.c:698`, `715-719`); with RINEX input the C reader keeps only the bits 0
-//! and 1 (`src/rinex.c:834`), so the results are equal.
+//! D14: the port reads only the bits 0 and 1 of the LLI of a record (`LLI&3`). C uses the
+//! whole LLI byte of a decoder, which can have `LLI_BOCTRK` (0x04), `LLI_HALFA` (0x40) and
+//! `LLI_HALFS` (0x80) (`src/rtklib.h:530-532`), in these places of `detslp_ll`: the skip
+//! test `obs[i].LLI[f]==0` (`src/rtkpos.c:684`), the value printed in the messages (696
+//! and 711), `slip=obs[i].LLI[f]` (698) and the OR into `slip[f]` (719). So C puts a bit
+//! 0x40 or 0x80 of a rover or base record into the saved rover LLI at the bits 7-6, since
+//! 719 ORs the whole byte. `setbitu` (715-716) writes only the low 2 bits of its data
+//! (`src/rtkcmn.c:869-876`), so the saved LLI of each receiver is `LLI&3` in C too. RINEX
+//! input is equal: the C reader keeps only the bits 0 and 1 (`src/rinex.c:834`).
 //!
 //! A threshold of the option that is `Some(0.0)` turns the test off, as the C value 0 does
 //! (`thresslip==0`, `src/rtkpos.c:733`; `thresdop<=0`, `src/rtkpos.c:762`).
@@ -25,6 +30,7 @@ use super::state::{MAX_FREQUENCIES, ObsRecord, SatTrack, Tracks};
 use super::{Receiver, RtkEvent, RtkOptions};
 use crate::consts::CLIGHT;
 use crate::ephemeris::Navigation;
+use crate::sat::Satellite;
 use alloc::vec::Vec;
 
 /// Tolerance of a time difference (s). C: `DTTOL`, `src/rtklib.h:260`.
@@ -45,9 +51,26 @@ const SAVED_LLI_SHIFT_BASE: u32 = 4;
 /// threshold; it does not enter the mean. C: `3*thresdop`, `src/rtkpos.c:780`.
 const DOPPLER_OUTLIER_FACTOR: f64 = 3.0;
 
-/// The number of frequency slots in use: C `opt.nf`, at most `NFREQ`.
+/// The number of frequency slots in use: C `opt.nf`, at most `NFREQ`. The detectors use it
+/// as C does. In `udbias` C uses `NF(opt)` at 835 and 840, which is equal without the
+/// ionosphere-free combination.
 pub(super) fn used_frequencies(options: &RtkOptions) -> usize {
     options.frequencies.min(MAX_FREQUENCIES)
+}
+
+/// The track of a satellite, made with the C counters of a new satellite when it is missing
+/// ([`Tracks::track_mut`]).
+pub(super) fn track_for<'a>(
+    tracks: &'a mut Tracks,
+    satellite: Satellite,
+    options: &RtkOptions,
+) -> &'a mut SatTrack {
+    tracks.track_mut(
+        satellite,
+        used_frequencies(options),
+        options.max_outage,
+        options.min_lock,
+    )
 }
 
 /// The index of a receiver in the arrays of [`SatTrack`]: C `rcv-1`.
@@ -258,7 +281,7 @@ pub(super) fn detect_doppler(
         return;
     };
     let nf = used_frequencies(options);
-    // dopdif and tt of C, 765; a value 0.0 is "no value"
+    // dopdif and tt of C, declared at 759 and set to 0 at 770; a value 0.0 is "no value"
     let mut dopdif = alloc::vec![[0.0_f64; MAX_FREQUENCIES]; index.len()];
     let mut interval = alloc::vec![[0.0_f64; MAX_FREQUENCIES]; index.len()];
     let mut mean_dop = 0.0;
@@ -305,7 +328,7 @@ pub(super) fn detect_doppler(
     // 791-802: a slip when the difference without the mean is above the threshold
     for ((&ii, dif), tts) in index.iter().zip(&dopdif).zip(&interval) {
         let record = &obs[ii];
-        let track = tracks.track_mut(record.satellite, nf, options.max_outage, options.min_lock);
+        let track = track_for(tracks, record.satellite, options);
         for (f, d) in dif.iter().enumerate().take(nf) {
             if *d == 0.0 {
                 continue; // 795
@@ -719,7 +742,7 @@ mod tests {
         assert_eq!((track.gf[0], events.len()), (5.0, 0));
     }
 
-    /// A tracks set with three satellites that have a saved phase of 1000.0 cycles at the
+    /// A tracks set with five satellites that have a saved phase of 1000.0 cycles at the
     /// tow 100.0; the rover epoch is 1.0 s later.
     fn doppler_setup() -> (Tracks, Vec<ObsRecord>) {
         let mut tracks = new_tracks();
@@ -795,7 +818,7 @@ mod tests {
         assert_eq!(events.len(), 1);
     }
 
-    /// 780: the Doppler enters as C `float`: the values 0.1 and 0.5 of `f32` give the
+    /// 776: the Doppler `D` is a C `float` (`src/rtklib.h:596`) and enters as `-D` in `dpt`: the values 0.1 and 0.5 of `f32` give the
     /// differences 0.1f32, 0.1f32 and 0.5, and the mean is not the mean of the `f64` 0.1.
     #[test]
     fn the_doppler_enters_as_a_float() {
