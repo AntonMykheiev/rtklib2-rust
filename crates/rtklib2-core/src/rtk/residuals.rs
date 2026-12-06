@@ -76,8 +76,6 @@ const SNR_EXPONENT: f64 = 0.1;
 
 /// The look angles of a satellite from a receiver. C: `e` and `azel` of `zdres`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-// Used first by RR-68 (the engine).
-#[allow(dead_code)]
 pub(crate) struct Look {
     /// The unit vector from the receiver to the satellite (ECEF). C: `e+i*3`.
     pub(crate) unit: [f64; 3],
@@ -91,8 +89,6 @@ pub(crate) struct Look {
 /// and `freq` of `zdres` that belongs to one record. A residual that is exactly 0.0 is
 /// `None`, as C treats it as missing (`validobs`, `src/rtkpos.c:1091`).
 #[derive(Clone, Debug, Default, PartialEq)]
-// Used first by RR-68 (the engine).
-#[allow(dead_code)]
 pub(crate) struct ZeroDifference {
     /// The look angles. C: written at lines 1053-1054 (also for a record below the mask);
     /// `None` when `zdres` skips the record before (no satellite state, distance not above 0).
@@ -141,8 +137,6 @@ fn nonzero(value: f64) -> Option<f64> {
 /// used before it calls this function, as C `procpos` does (`if ((satsys(obs_ptr[i].sat,NULL)
 /// &popt->navsys)&&...`, `src/postpos.c:457-461`); the engine of RR-68 does it. The test of
 /// [`is_excluded`] here is the health and variance test only.
-// Used first by RR-68 (the engine).
-#[allow(dead_code)]
 pub(crate) fn zero_difference(
     receiver: Receiver,
     records: &[ObsRecord],
@@ -242,8 +236,6 @@ fn record_difference(
 /// the base is not below the mask (475). `base_differences` is the result of
 /// [`zero_difference`] for the base records; a record without look angles has the elevation
 /// 0.0, as the C array `azel` that starts with zeros (`src/rtkpos.c:1996`).
-// Used first by RR-68 (the engine).
-#[allow(dead_code)]
 pub(crate) fn common_satellites(
     rover: &[ObsRecord],
     base: &[ObsRecord],
@@ -287,8 +279,6 @@ fn system_group(system: System) -> usize {
 
 /// The inputs of [`measurement_variance`]. C: the arguments of `varerr`.
 #[derive(Clone, Copy, Debug)]
-// Used first by RR-68 (the engine).
-#[allow(dead_code)]
 pub(crate) struct VarianceTerms {
     /// The system of the satellite. C: `sys`.
     pub(crate) system: System,
@@ -335,8 +325,6 @@ pub(crate) struct VarianceTerms {
 ///
 /// The SNR enters as the C `float` converted to `double`. The order of the operations is the
 /// one of C: `2.0*(a*a+b*b/sinel/sinel+c*c)+d*d`.
-// Used first by RR-68 (the engine).
-#[allow(dead_code)]
 pub(crate) fn measurement_variance(options: &RtkOptions, terms: &VarianceTerms) -> f64 {
     let sinel = math::sin(terms.elevation);
     let ratio = options.error_ratio[terms.frequency];
@@ -379,8 +367,6 @@ fn max_or_zero(x: f64) -> f64 {
 /// `nv` is `ri.len()`. In a group the element `(k+i, k+j)` is `ri[k+i]`, plus `rj[k+i]` when
 /// `i == j`. Everything outside the groups is 0.0. The sum of the group sizes must not be
 /// above `nv`, and `rj` has the length of `ri`.
-// Used first by RR-68 (the engine).
-#[allow(dead_code)]
 pub(crate) fn double_difference_covariance(
     group_sizes: &[usize],
     ri: &[f64],
@@ -402,8 +388,6 @@ pub(crate) fn double_difference_covariance(
 
 /// The inputs of [`double_differences`]. C: the arguments of `ddres` that the float path
 /// reads.
-// Used first by RR-68 (the engine).
-#[allow(dead_code)]
 pub(crate) struct DoubleDifferenceInput<'a> {
     /// The rover records (C `obs[0..nu]`).
     pub(crate) records: &'a [ObsRecord],
@@ -428,8 +412,6 @@ pub(crate) struct DoubleDifferenceInput<'a> {
 /// One double difference as C prints it in the trace line, `src/rtkpos.c:1418-1420`. The
 /// post-fit check (`valpos`) reads the residual and the variances of it.
 #[derive(Clone, Debug, PartialEq)]
-// Used first by RR-68 (the engine).
-#[allow(dead_code)]
 pub(crate) struct DoubleDifferenceRow {
     /// The reference satellite. C: `sat[i]`.
     pub(crate) reference: Satellite,
@@ -456,8 +438,6 @@ pub(crate) struct DoubleDifferenceRow {
 /// The result of [`double_differences`]. C: `v`, `H`, `R`, `Ri`, `Rj`, `nb` and `nv` of
 /// `ddres`.
 #[derive(Clone, Debug, Default, PartialEq)]
-// Used first by RR-68 (the engine).
-#[allow(dead_code)]
 pub(crate) struct DoubleDifferences {
     /// The rows of the measurement update: the residual and the coefficients. Empty when
     /// the caller does not ask for rows (C `H` is NULL).
@@ -509,8 +489,6 @@ pub(crate) struct DoubleDifferences {
 ///
 /// The record `input.records[iu]` is the one of the pair `(iu, ir)`; an index out of range
 /// is a bug of the caller and panics.
-// Used first by RR-68 (the engine).
-#[allow(dead_code)]
 pub(crate) fn double_differences(
     input: &DoubleDifferenceInput,
     tracks: &mut Tracks,

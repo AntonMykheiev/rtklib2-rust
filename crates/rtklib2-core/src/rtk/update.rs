@@ -74,8 +74,6 @@ const CLEAR_SLIP_MASK: u8 = !(LLI_SLIP | LLI_HALFC);
 const MAX_REJECTS: u32 = 2;
 
 /// The inputs of the time update of one epoch (C `udstate`, `src/rtkpos.c:930`).
-// Used first by `Rtk::solve` of task RR-68.
-#[allow(dead_code)]
 pub(super) struct TimeUpdate<'a> {
     /// Time since the last epoch (s), negative in a backward run. C: `rtk->tt`.
     pub(super) tt: f64,
@@ -153,8 +151,6 @@ fn transition_row(key: StateKey, tt: f64, acceleration_term: Option<f64>) -> Vec
 /// states are reset when the mean variance of the position is above `VAR_POS` (516-523;
 /// event `PositionReset`), else the transition `x=F*x`, `P=F*P*F'` runs with the added
 /// process noise of the acceleration (550-567).
-// Used first by `update_states`, called by `Rtk::solve` of task RR-68.
-#[allow(dead_code)]
 pub(super) fn update_position(
     states: &mut States,
     tt: f64,
@@ -278,8 +274,6 @@ pub(super) fn update_position(
 /// estimated for each common satellite (880-905); the held biases are moved by the mean
 /// offset (906-916); a new bias is started where there is none (918-925). At its end the
 /// call counter of the tracks grows by 1.
-// Used first by `update_states`, called by `Rtk::solve` of task RR-68.
-#[allow(dead_code)]
 pub(super) fn update_biases(
     states: &mut States,
     tracks: &mut Tracks,
@@ -414,8 +408,6 @@ pub(super) fn update_biases(
 
 /// Time update of the states. C: `udstate` (`src/rtkpos.c:930-959`): the position, then the
 /// phase biases (`mode>PMODE_DGPS` always holds in the RTK engine, 956).
-// Used first by `Rtk::solve` of task RR-68.
-#[allow(dead_code)]
 pub(super) fn update_states(
     states: &mut States,
     tracks: &mut Tracks,

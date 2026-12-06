@@ -577,7 +577,6 @@ struct Kept {
 
 /// What the RTK engine reads from the SPP of its rover (C: `pntpos` with `sol`, `azel_`,
 /// `vsat` and `resp`, `src/pntpos.c:646-715`). The start of the C code is `sol->rr`.
-#[allow(dead_code)] // the RTK engine of RR-66 to RR-68 reads it
 pub(crate) struct SppForRtk {
     /// What [`Spp::solve`] returns for the same epoch and start.
     pub result: Result<Solution, Error>,
@@ -606,7 +605,6 @@ pub(crate) struct SppForRtk {
 /// earlier trial; `vsat` and `resp` hold the value of an earlier trial or memory that was
 /// never set (`:487`). Here that record gives `None`, `false` and 0.0, and so does
 /// the second record of such a pair when no trial is kept.
-#[allow(dead_code)] // the RTK engine of RR-66 to RR-68 reads it
 pub(crate) struct RecordForRtk {
     pub satellite: Satellite,
     /// C `azel_`: set when the record reached `satazel` in the last iteration of the
@@ -1165,7 +1163,6 @@ impl Spp {
     /// same solve and also gives what C keeps in `sol`, `azel_`, `vsat` and `resp` (see
     /// [`SppForRtk`]). An epoch without records of the systems gives
     /// [`Error::NoObservations`] and no records.
-    #[allow(dead_code)] // the RTK engine of RR-66 to RR-68 calls it
     pub(crate) fn solve_for_rtk(
         &mut self,
         start: [f64; 3],

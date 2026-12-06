@@ -28,8 +28,6 @@ use alloc::vec::Vec;
 /// One row of the measurement: the innovation and the coefficients of the states.
 /// C: one element of `v` and one column of `H` (`H[i+j*n]`, the coefficient of the state
 /// `i` in the measurement `j`).
-// Used first by RR-66 (the residuals) and RR-68 (the engine).
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Measurement {
     /// The innovation (measured minus modelled, m). C: `v[j]`.
@@ -91,8 +89,6 @@ fn dot(len: usize, a: impl Fn(usize) -> f64, b: impl Fn(usize) -> f64) -> f64 {
 /// Memory: the matrices that are alive at the same time are counted in the module doc of
 /// `rtk`; a buffer is dropped when its last reader is done, which changes no float
 /// operation.
-// Used first by RR-68 (the engine).
-#[allow(dead_code)]
 pub(crate) fn update(states: &mut States, rows: &[Measurement], r: &[f64]) -> Result<(), Error> {
     let m = rows.len();
     if r.len() != m * m {
