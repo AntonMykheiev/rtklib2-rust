@@ -1880,7 +1880,7 @@ Run rtk_gps_iono
   Files:      rover, base, navigation = GPS_ROVER, GPS_BASE, GPS_NAV
   Differences from the common option file (section 13): pos1-dynamics=off, pos1-ionoopt=est-stec
   Filter:     B
-  Used by:    S4-8 (RR-70)
+  Used by:    S4-8b (RR-80)
   Exit code:  0
   Stored:
     testdata/reference/rtk_gps_iono.conf, 1989 bytes
@@ -1946,7 +1946,7 @@ Run rtk_gps_iflc
   Files:      rover, base, navigation = GPS_ROVER, GPS_BASE, GPS_NAV
   Differences from the common option file (section 13): pos1-dynamics=off, pos1-ionoopt=dual-freq
   Filter:     B
-  Used by:    S4-8 (RR-70)
+  Used by:    S4-8c (RR-81)
   Exit code:  0
   Stored:
     testdata/reference/rtk_gps_iflc.conf, 1990 bytes
@@ -2159,11 +2159,12 @@ comparison (RR-68, test C); the rest is information. The runs gps_static, multi_
 gps_nodyn and the 14 other runs of list L are sound by (a) and (b). A deviation of a
 kinematic run is a rule only after the second gate of epic RR-62, section 8 (comment
 19556). Comment 19554 measured it below the bound for gps_nodyn, gps_l1, gps_age,
-gps_outage, gps_reject, gps_gf, gps_mask, gps_niter and multi_dop. It is open for
-gps_iono, gps_iflc, gps_ztd, gps_ztdgrad, gps_intp and gps_baselen. The table that
-measures how far the deviations of each run move when the last bit of the input changes
-is in the Jira issue RR-76 (planner decision, comment 19554; it is a measure of the
-port, not of the C output).
+gps_outage, gps_reject, gps_gf, gps_mask, gps_niter and multi_dop, and the task RR-70
+for gps_ztd and gps_ztdgrad. It is open for gps_iono, gps_iflc, gps_intp and
+gps_baselen. The tables that measure how far the deviations of each run move when the
+last bit of the input changes are in the Jira issues RR-76 (planner decision, comment
+19554) and RR-70 (comments 19710 and 19717); they are measures of the port, not of the C
+output.
 
 Size of the new data files of the task RR-63 (bytes, without commands.txt):
   testdata/rinex/30400920.05o                  74854

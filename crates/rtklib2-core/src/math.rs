@@ -24,6 +24,15 @@ pub(crate) fn sin(x: f64) -> f64 {
     return libm::sin(x);
 }
 
+/// Tangent of an angle in radians.
+#[inline]
+pub(crate) fn tan(x: f64) -> f64 {
+    #[cfg(feature = "std")]
+    return x.tan();
+    #[cfg(not(feature = "std"))]
+    return libm::tan(x);
+}
+
 /// Cosine of an angle in radians.
 #[inline]
 pub(crate) fn cos(x: f64) -> f64 {

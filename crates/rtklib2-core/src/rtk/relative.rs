@@ -470,6 +470,11 @@ fn relative_position(
             track.snr_base[f] = base_records[r].snr[f].unwrap_or(0.0); // 2053
         }
     }
+    // C `rtk->sol.time`: `solve` sets it before this function in both branches (the single
+    // point position, `src/pntpos.c:441` and `663`, or the observation time,
+    // `src/rtkpos.c:2382`). The rover time is the fallback of an unset time; it cannot be
+    // reached.
+    let solution_time = solution.time.unwrap_or(rover.time);
     let mut xp = states.clone(); // 2057-2059
     let mut stat = Some(SolutionStatus::Float); // 1985
     let mut failure = None;
@@ -498,6 +503,7 @@ fn relative_position(
                 pairs: &pairs,
                 states: &xp,
                 base_position,
+                time: solution_time,
                 dt,
                 options,
             },
@@ -546,6 +552,7 @@ fn relative_position(
                 pairs: &pairs,
                 states: &xp,
                 base_position,
+                time: solution_time,
                 dt,
                 options,
             },
