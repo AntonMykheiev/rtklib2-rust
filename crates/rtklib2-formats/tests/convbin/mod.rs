@@ -1,19 +1,22 @@
 //! The C rules of `convbin` for the observation file and for the GPS navigation file,
-//! the parsers of its RINEX 2.11 observation and navigation files, and the inputs and
+//! the parsers of its RINEX 2.11 observation and navigation files, the parser of its 3.04
+//! navigation file for the Galileo records (task RR-31), and the inputs and
 //! the comparison of the SPP run of `rnx2rtkp` (task RR-29, stages 2 to 4). The C source
 //! is RTKLIB-EX at the reference commit (`reference/RTKLIB-EX`, commit 62d4677). A C
 //! line is cited as `<path>.c:<n>`.
 //!
 //! The ports here are the oracle of the local tests `local_observations`,
-//! `local_navigation` and `local_spp`. They do not call the code under test for a rule:
+//! `local_navigation`, `local_spp`, `local_glonass_records` and `local_galileo_records`. They
+//! do not call the code under test for a rule:
 //! `c_slot` does not call `c_keeps` of `src/ubx/rawx.rs`, and the file parser does not
 //! use the RINEX readers of the library (the observation reader joins the types into
 //! codes, so it loses which field is blank, and RR-53 is changing it).
 //!
 //! This module never prints anything. The types of this module derive no `Debug`, and
 //! an error text names a rule id (V1 to V7 for the observation file, V1 and F2 to F5 for
-//! the navigation file), a line number and a fixed reason, never the text of a line, so
-//! a failing local test cannot leak a value of a local file.
+//! the 2.11 navigation files, V1, F2, F3 and F6 to F8 for the 3.04 navigation file), a
+//! line number and a fixed reason, never the text of a line, so a failing local test cannot
+//! leak a value of a local file.
 //!
 //! # What the writer does that is not ported, and why it has no effect on run 1
 //!
@@ -175,6 +178,20 @@ impl UbxLog {
             .collect()
     }
 
+    /// The Galileo ephemerides of the log, in log order. Run 2 of section 10 writes every new
+    /// Galileo record to the one 3.04 navigation file, in the order of the events
+    /// (`src/convrnx.c:1100-1171`), and the k-th event pairs with the k-th `E` record of that
+    /// file.
+    pub fn galileo_ephemerides(&self) -> Vec<&Ephemeris> {
+        self.nav
+            .iter()
+            .filter_map(|event| match event {
+                NavEvent::Ephemeris(eph) if eph.satellite.system() == System::Galileo => Some(eph),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The last Klobuchar event of the log: the 2.11 navigation file holds the last GPS
     /// ION (`decode_ionutc`, `src/rcv/ublox.c:886`; D9 of the record of RR-29).
     pub fn last_klobuchar(&self) -> Option<&Klobuchar> {
@@ -230,6 +247,49 @@ pub fn decode_ubx_log(bytes: &[u8]) -> UbxLog {
         }
     }
     log
+}
+
+/// The `gnssId` of Galileo: `case 2: return SYS_GAL` of `ubx_sys` (`src/rcv/ublox.c:169`).
+const GNSS_ID_GALILEO: u8 = 2;
+
+/// The `sigId` of Galileo E5a (F/NAV): `U1(p + 2) == 3` (`src/rcv/ublox.c:1225`).
+const SIG_ID_GALILEO_E5A: u8 = 3;
+
+/// The class and the id of UBX-TRK-SFRBX: `ID_TRKSFRBX 0x030F` (`src/rcv/ublox.c:96`).
+const CLASS_TRK: u8 = 0x03;
+const ID_TRK_SFRBX: u8 = 0x0F;
+
+/// The frames of the log that the Galileo decoder of the library does not decode and C does
+/// (the premises E0B and E0C of the local test `local_galileo_records`).
+pub struct GalileoPremises {
+    /// The UBX-RXM-SFRBX frames of Galileo with `sigId` 3 (F/NAV pages): C decodes them with
+    /// `decode_fnav` (`src/rcv/ublox.c:1225-1228`), the library gives `Ok(None)`.
+    pub fnav_pages: usize,
+    /// The UBX-TRK-SFRBX frames: C decodes Galileo pages from them with `decode_inav`
+    /// (`src/rcv/ublox.c:1269`), the library has no decoder for the message.
+    pub trk_sfrbx_frames: usize,
+}
+
+/// Counts the frames of the premises in one pass of a `FrameReader` over the bytes of the
+/// log.
+pub fn galileo_premises(bytes: &[u8]) -> GalileoPremises {
+    let mut reader = FrameReader::new();
+    reader.push(bytes);
+    let mut premises = GalileoPremises {
+        fnav_pages: 0,
+        trk_sfrbx_frames: 0,
+    };
+    while let Some(frame) = reader.next_frame() {
+        if frame.class() == CLASS_TRK && frame.id() == ID_TRK_SFRBX {
+            premises.trk_sfrbx_frames += 1;
+        } else if let Some(Ok(sfrbx)) = frame.decode::<Sfrbx>()
+            && sfrbx.gnss_id == GNSS_ID_GALILEO
+            && sfrbx.sig_id == SIG_ID_GALILEO_E5A
+        {
+            premises.fnav_pages += 1;
+        }
+    }
+    premises
 }
 
 // ---------------------------------------------------------------------------------
@@ -1014,6 +1074,34 @@ pub fn ttr_value(ttr: Time, week: i32) -> f64 {
     tow + f64::from(ttr_week - week) * WEEK_SECONDS
 }
 
+/// The last SISA index of each range of `sisa_value` (`src/rinex.c:219-222`), and the value of
+/// the first index of the range and the step of the range (m): 0 to 49 in steps of 0.01 m, 50
+/// to 74 from 0.5 m in steps of 0.02 m, 75 to 99 from 1 m in steps of 0.04 m, 100 to 125 from
+/// 2 m in steps of 0.16 m; the rest (126 to 254 spare, 255 no prediction) is -1.0.
+const SISA_LAST: [u8; 4] = [49, 74, 99, 125];
+const SISA_FIRST_INDEX: [f64; 4] = [0.0, 50.0, 75.0, 100.0];
+const SISA_FIRST_VALUE: [f64; 4] = [0.0, 0.5, 1.0, 2.0];
+const SISA_STEP: [f64; 4] = [0.01, 0.02, 0.04, 0.16];
+/// The value of an index that has no SISA value: `-1.0` (`src/rinex.c:223`).
+const SISA_UNKNOWN: f64 = -1.0;
+
+/// Port of `sisa_value` (`src/rinex.c:216-224`): the SISA index of the record as the 3.04
+/// file prints it. It does not call the library (the local check compares the library with
+/// C), and it holds the same expression as C in each range, so the doubles are equal.
+pub fn sisa_value(sisa: u8) -> f64 {
+    for range in 0..SISA_LAST.len() {
+        if sisa <= SISA_LAST[range] {
+            let index = f64::from(sisa);
+            return if range == 0 {
+                index * SISA_STEP[range]
+            } else {
+                SISA_FIRST_VALUE[range] + (index - SISA_FIRST_INDEX[range]) * SISA_STEP[range]
+            };
+        }
+    }
+    SISA_UNKNOWN
+}
+
 /// Whether the decoded value `x` meets the number rule for a printed value `p` with
 /// `digits` significant digits: `|x - p| <= 0.51 * 10^(E-digits)`, where `E` is the
 /// printed exponent (D9 of the record of RR-29 and 19147 of RR-13: the last printed
@@ -1035,13 +1123,16 @@ pub fn nav_value_matches(x: f64, p: &NavValue, digits: i32) -> bool {
 
 /// One record of a navigation file. GPS: 29 values (template (f)), `prn` the PRN, `toc`
 /// the time of clock. GLONASS: 15 values (template (g)), `prn` the slot, `toc` the time of
-/// ephemeris in UTC (`src/rinex.c:2953-2958`).
+/// ephemeris in UTC (`src/rinex.c:2953-2958`). Galileo of the 3.04 file: 29 values (template
+/// (h): f0 f1 f2, iode, crs, deln, M0, cuc, e, cus, sqrt(A), toes, cic, OMG0, cis, i0, crc, omg,
+/// OMGd, idot, code, week, 0, the SISA in m, svh, BGD E5a/E1, BGD E5b/E1, the transmission time,
+/// 0; `src/rinex.c:2815-2893`), `prn` the PRN, `toc` the time of clock in GPS time.
 pub struct RecordText {
     pub prn: u8,
     /// Year (4 digits), month, day, hour, minute, second of the time on line 1 (`toc` of
-    /// GPS, the time of ephemeris in UTC for GLONASS).
+    /// GPS and Galileo, the time of ephemeris in UTC for GLONASS).
     pub toc: [f64; 6],
-    /// The values in the order of template (f) (29 values) or (g) (15 values).
+    /// The values in the order of template (f) or (h) (29 values) or (g) (15 values).
     pub values: Vec<NavValue>,
 }
 
@@ -1207,24 +1298,53 @@ fn parse_record_line_1(
     Ok(RecordText { prn, toc, values })
 }
 
-/// Rule F5: line 2 to 8 of a record: 3 blanks, then the values (template (f)).
-fn parse_record_line(line: &str, number: usize, count: usize) -> Result<Vec<NavValue>, String> {
-    if line.len() < NAV_LINE_INDENT || !line[..NAV_LINE_INDENT].bytes().all(|b| b == b' ') {
-        return Err(fail(
-            "F5",
-            number,
-            "a value line does not start with 3 blanks",
-        ));
+/// The fixed texts of a value line of a navigation record: the reason for each of the three
+/// checks (the indent, the number of values, a value that does not parse). The rule id comes
+/// with them.
+struct ValueLineRule {
+    rule: &'static str,
+    reasons: [&'static str; 3],
+}
+
+/// Rule F5: the value lines of a record of version 2.11 (template (f) and (g)).
+const VALUE_LINE_211: ValueLineRule = ValueLineRule {
+    rule: "F5",
+    reasons: [
+        "a value line does not start with 3 blanks",
+        "a value line has another number of values",
+        "a value does not parse",
+    ],
+};
+
+/// Rule F8: the value lines of a record of version 3.04 (template (h)).
+const VALUE_LINE_304: ValueLineRule = ValueLineRule {
+    rule: "F8",
+    reasons: [
+        "a value line does not start with 4 blanks",
+        "a value line has another number of values",
+        "a value does not parse",
+    ],
+};
+
+/// A value line of a record (lines 2 to 8, or 2 to 4 for GLONASS): `indent` blanks, then
+/// `count` values. The one owner of this check for every version: the indent, the rule id
+/// and the reason texts are data (`rule`).
+fn parse_record_line(
+    line: &str,
+    number: usize,
+    count: usize,
+    indent: usize,
+    rule: &ValueLineRule,
+) -> Result<Vec<NavValue>, String> {
+    if line.len() < indent || !line[..indent].bytes().all(|b| b == b' ') {
+        return Err(fail(rule.rule, number, rule.reasons[0]));
     }
     parse_nav_tokens(
-        &line[NAV_LINE_INDENT..],
+        &line[indent..],
         count,
-        "F5",
+        rule.rule,
         number,
-        [
-            "a value line has another number of values",
-            "a value does not parse",
-        ],
+        [rule.reasons[1], rule.reasons[2]],
     )
 }
 
@@ -1271,7 +1391,13 @@ fn parse_nav_records(
         let first_number = header_end + record_index * record_lines + 1;
         let mut parsed = parse_record_line_1(record[0], first_number, values_per_line[0])?;
         for (offset, line) in record.iter().enumerate().skip(1) {
-            let values = parse_record_line(line, first_number + offset, values_per_line[offset])?;
+            let values = parse_record_line(
+                line,
+                first_number + offset,
+                values_per_line[offset],
+                NAV_LINE_INDENT,
+                &VALUE_LINE_211,
+            )?;
             parsed.values.extend(values);
         }
         records.push(parsed);
@@ -1323,8 +1449,9 @@ pub fn gnav_tof_value(tof: Time) -> f64 {
 
 /// Parses a RINEX 2.11 GLONASS navigation file as convbin writes it (template (g) of
 /// section 10 of `testdata/reference/commands.txt`; `src/rinex.c:2903-2931` and
-/// `src/rinex.c:2939-2987`), with the rules V1 and F2 to F5 of `parse_nav_211` (F2 is an ION line, which this file does not have). The file
-/// has no ION line, and the parser takes no other header line into account.
+/// `src/rinex.c:2939-2987`), with the rules V1 and F2 to F5 of `parse_nav_211` (F2 is an ION
+/// line, which this file does not have). The file has no ION line, and the parser takes no
+/// other header line into account.
 pub fn parse_gnav_211(text: &str) -> Result<GnavText, String> {
     let lines = split_lines(text)?;
     let header = parse_nav_header(&lines)?;
@@ -1333,6 +1460,153 @@ pub fn parse_gnav_211(text: &str) -> Result<GnavText, String> {
         records,
         lines_left,
     })
+}
+
+// ---------------------------------------------------------------------------------
+// The 3.04 navigation file (task RR-31)
+// ---------------------------------------------------------------------------------
+
+/// The first letters of a record of the 3.04 file: `sat2code` writes G, R, E, S, J, C and I
+/// (`src/rinex.c:188-202`). The order is the one of the counts of the record file.
+pub const NAV_304_LETTERS: [char; 7] = ['G', 'R', 'E', 'S', 'J', 'C', 'I'];
+/// The letter of a Galileo record (`src/rinex.c:194`).
+const GALILEO_LETTER: char = 'E';
+/// Lines of a Galileo record of version 3.04: the same as a GPS record of version 2.11, with
+/// the 4 blanks of `sep` in place of 3 (`src/rinex.c:2799-2894`, template (h)).
+const GALILEO_RECORD_LINES: usize = NAV_RECORD_LINES;
+/// Blank columns that start lines 2 to 8 of a 3.04 record: `sep` is 4 blanks
+/// (`src/rinex.c:2805`).
+const NAV_304_LINE_INDENT: usize = 4;
+/// Columns (counted from 0) of the code `%-3s` and of the PRN in it (`src/rinex.c:2803`).
+const NAV_304_PRN_AT: usize = 1;
+const NAV_304_CODE_END: usize = 3;
+/// Columns (counted from 0) of the time of clock on line 1: columns 5 to 23 (template (h)).
+const NAV_304_TOC_AT: usize = 4;
+const NAV_304_TOC_END: usize = 23;
+/// Width of the year `%04.0f` (`src/rinex.c:2803`).
+const NAV_304_YEAR_WIDTH: usize = 4;
+
+/// The parsed 3.04 navigation file: only what the checks of Galileo need.
+pub struct Nav304Text {
+    /// The first letter of every record, in file order (G R E S J C I).
+    pub letters: Vec<char>,
+    /// The `E` records, in file order, with their 29 values (template (h)).
+    pub galileo: Vec<RecordText>,
+}
+
+/// Rule F7: line 1 of a Galileo record (template (h), `src/rinex.c:2803-2804`): the code
+/// `E` and a PRN of 2 digits in columns 1 to 3, a blank, the time of clock in columns 5 to
+/// 23 split at blanks (the year of 4 digits, then 5 fields of 2 digits; `%04.0f` and
+/// `%02.0f` have no decimals), then 3 values.
+fn parse_galileo_line_1(line: &str, number: usize) -> Result<RecordText, String> {
+    if line.len() <= NAV_304_TOC_END {
+        return Err(fail("F7", number, "the first line is short"));
+    }
+    let prn_text = &line[NAV_304_PRN_AT..NAV_304_CODE_END];
+    let prn = digits(prn_text)
+        .filter(|prn| (1..=NAV_PRN_MAX).contains(prn))
+        .and_then(|prn| u8::try_from(prn).ok());
+    let Some(prn) = prn else {
+        return Err(fail("F7", number, "the PRN is not 2 digits from 1 to 99"));
+    };
+    if line.as_bytes()[NAV_304_CODE_END] != b' ' {
+        return Err(fail("F7", number, "the column after the code is not blank"));
+    }
+    let fields: Vec<&str> = line[NAV_304_TOC_AT..NAV_304_TOC_END]
+        .split_whitespace()
+        .collect();
+    if fields.len() != NAV_TOC_FIELDS {
+        return Err(fail("F7", number, "the time of clock has not 6 fields"));
+    }
+    let mut toc = [0.0; NAV_TOC_FIELDS];
+    for (index, (value, field)) in toc.iter_mut().zip(&fields).enumerate() {
+        let (width, reason) = match index {
+            0 => (NAV_304_YEAR_WIDTH, "the year is not 4 digits"),
+            i if i + 1 == NAV_TOC_FIELDS => (EPOCH_PAIR_WIDTH, "the second is not 2 digits"),
+            _ => (EPOCH_PAIR_WIDTH, "a time field is not 2 digits"),
+        };
+        let parsed = digits(field).filter(|_| field.len() == width);
+        let Some(parsed) = parsed else {
+            return Err(fail("F7", number, reason));
+        };
+        *value = parsed as f64;
+    }
+    let values = parse_nav_tokens(
+        &line[NAV_304_TOC_END..],
+        NAV_VALUES_PER_LINE[0],
+        "F7",
+        number,
+        [
+            "line 1 does not hold 3 values",
+            "a value of line 1 does not parse",
+        ],
+    )?;
+    Ok(RecordText { prn, toc, values })
+}
+
+/// Rules F6 to F8: the body of a 3.04 navigation file. A line that starts with a blank
+/// continues the record above it; any other line starts a record with its first letter, one
+/// of G R E S J C I (F6). An `E` record must have 8 lines (F6) and is parsed (F7 line 1, F8
+/// the value lines); the records of the other letters are only counted. `header_end` is the
+/// index of the first body line.
+fn parse_nav_304_body(lines: &[&str], header_end: usize) -> Result<Nav304Text, String> {
+    let body = &lines[header_end..];
+    let mut parsed = Nav304Text {
+        letters: Vec::new(),
+        galileo: Vec::new(),
+    };
+    let mut start = 0;
+    while start < body.len() {
+        let number = header_end + start + 1;
+        let first = body[start].chars().next();
+        let Some(letter) = first.filter(|letter| NAV_304_LETTERS.contains(letter)) else {
+            let reason = if first == Some(' ') {
+                "a record starts with a blank line"
+            } else {
+                "the first letter of a record is not G R E S J C I"
+            };
+            return Err(fail("F6", number, reason));
+        };
+        let mut end = start + 1;
+        while end < body.len() && body[end].starts_with(' ') {
+            end += 1;
+        }
+        parsed.letters.push(letter);
+        if letter == GALILEO_LETTER {
+            if end - start != GALILEO_RECORD_LINES {
+                return Err(fail("F6", number, "an E record has not 8 lines"));
+            }
+            let mut record = parse_galileo_line_1(body[start], number)?;
+            for offset in 1..GALILEO_RECORD_LINES {
+                let values = parse_record_line(
+                    body[start + offset],
+                    number + offset,
+                    NAV_VALUES_PER_LINE[offset],
+                    NAV_304_LINE_INDENT,
+                    &VALUE_LINE_304,
+                )?;
+                record.values.extend(values);
+            }
+            parsed.galileo.push(record);
+        }
+        start = end;
+    }
+    Ok(parsed)
+}
+
+/// Parses a RINEX 3.04 navigation file as convbin writes it (template (h) of section 10 of
+/// `testdata/reference/commands.txt`; `src/rinex.c:2799-2894`), for the Galileo records:
+///
+/// * V1 bytes and line ends; F2 an ION line of the 2.11 kind in the header (the 3.04 file
+///   has none); F3 the end of the header;
+/// * F6 the structure of the body (the first letter of a record, 8 lines for an `E`
+///   record); F7 line 1 of an `E` record; F8 the value lines of an `E` record.
+///
+/// The error text starts with the rule id and names the line number.
+pub fn parse_nav_304(text: &str) -> Result<Nav304Text, String> {
+    let lines = split_lines(text)?;
+    let header = parse_nav_header(&lines)?;
+    parse_nav_304_body(&lines, header.end)
 }
 
 // ---------------------------------------------------------------------------------
@@ -1421,6 +1695,26 @@ pub fn read_gnav_211(path: &Path) -> GnavText {
             "F4" => rule_panic("GLONASS navigation file", path, &error),
             "F5" => rule_panic("GLONASS navigation file", path, &error),
             _ => rule_panic("GLONASS navigation file", path, &error),
+        },
+    }
+}
+
+/// Reads and parses a 3.04 navigation file. Panics as `read_nav_211` does, with the rule ids
+/// V1, F2, F3 and F6 to F8 on lines of their own.
+pub fn read_nav_304(path: &Path) -> Nav304Text {
+    let bytes = read_bytes(path, "3.04 navigation file");
+    let text = ascii_text(bytes, path, "3.04 navigation file");
+    match parse_nav_304(&text) {
+        Ok(parsed) => parsed,
+        // The rule id is the first word of the error text.
+        Err(error) => match error.split(' ').next().unwrap_or_default() {
+            "V1" => rule_panic("3.04 navigation file", path, &error),
+            "F2" => rule_panic("3.04 navigation file", path, &error),
+            "F3" => rule_panic("3.04 navigation file", path, &error),
+            "F6" => rule_panic("3.04 navigation file", path, &error),
+            "F7" => rule_panic("3.04 navigation file", path, &error),
+            "F8" => rule_panic("3.04 navigation file", path, &error),
+            _ => rule_panic("3.04 navigation file", path, &error),
         },
     }
 }
