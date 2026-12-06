@@ -8,7 +8,9 @@
 //! call chain is `procpos` and `inputobs` (`src/postpos.c`), `rtkpos` (`src/rtkpos.c:2374`),
 //! `pntpos` (`src/pntpos.c:646`) with `satposs`, `estpos`, `raim_fde`, `estvel` (`:598`) and
 //! `resdop` (`:549`), and `outsols` with `outpos` (`src/solution.c:1725`, `:1234`). The runs
-//! are in `testdata/reference/commands.txt`, sections 9 and 12.
+//! are in `testdata/reference/commands.txt`, sections 9 and 12. The test W1 has no stored C
+//! value: its expected value is the C rule that such a record gives no row, so the velocity
+//! equals the one of the same epoch without that Doppler.
 //!
 //! Known difference K8: C stores the Doppler as `float` (`src/rinex.c:924`). Each Doppler is
 //! cast to `f32` and back before the solve, so the input of both programs is the same value.
@@ -252,8 +254,9 @@ fn solve_first_epoch(epoch: &ObsEpoch) -> Solution {
 /// gives (`SatObs::doppler`, C `src/rinex.c:1034-1036`; O1 of `obs.rs`), also in the engine:
 /// `Spp::solve` passes the selection of the epoch. A record whose selected code has a
 /// pseudorange and no Doppler, and whose other code of the frequency index 0 has a Doppler
-/// that is far off, gives no row. The expected velocity is the one of the same epoch without
-/// any Doppler of that record.
+/// that is far off, gives no row (`D[0]` stays 0 from the reset of the record,
+/// `src/rinex.c:843`, and `resdop` skips the record, `src/pntpos.c:565`). The expected
+/// velocity is the one of the same epoch without any Doppler of that record.
 #[test]
 fn a_doppler_of_another_code_than_the_selected_one_is_not_used() {
     let epoch = &clean_epochs()[0];
