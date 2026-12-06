@@ -252,8 +252,8 @@ impl Rtk {
     /// the filter (2203), by the single point position (`src/pntpos.c:693-695`), or `None`
     /// after the zero velocity of a position without a velocity. `time` is the C `sol.time`:
     /// the observation time minus the clock bias when the single point position of this call
-    /// converged, the observation time when it did not (`src/pntpos.c:441` and `663`) or was skipped
-    /// (`src/rtkpos.c:2382`). `clock_bias` and `time_offsets` are those of the last single
+    /// converged, the observation time when it did not (`src/pntpos.c:441` and `663`) or was
+    /// skipped (`src/rtkpos.c:2382`). `clock_bias` and `time_offsets` are those of the last single
     /// point position that converged, in this call or an earlier one (C `dtr`,
     /// `src/pntpos.c:442-448`). `raim_excluded` is `None` when the single point position of
     /// this call did not run RAIM, failed, or was skipped.
