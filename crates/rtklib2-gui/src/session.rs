@@ -39,6 +39,7 @@ use rtklib2_formats::ubx::{Frame, FrameReader, Message, ReaderStats};
 use rtklib2_stream::Error;
 use rtklib2_stream::serial::{SerialPort, SerialSettings};
 
+use crate::live_spp::{SppFeed, SppRun, SppUpdate};
 use crate::message::Decoded;
 use crate::recorder::Recorder;
 
@@ -384,6 +385,10 @@ pub(crate) enum Event {
     },
     /// The recording failed and stopped; the connection goes on.
     RecordingFailed(String),
+    /// The live rtklib2 SPP session gave events or changed its counters (RR-34). At most
+    /// one for each read, sent after the reports and before the counters of the stream.
+    /// It is no message: it does not count in the message counts.
+    Spp(SppUpdate),
     /// The connection ended. The text says why. This is the last event.
     Disconnected(String),
 }
@@ -398,6 +403,11 @@ pub(crate) enum Command {
     StartRecording(PathBuf),
     /// Stop the recording and flush the file.
     StopRecording,
+    /// Start the live SPP session of this run. It only reads the frames; it writes
+    /// nothing. A running session is dropped first (RR-34).
+    StartSpp(SppRun),
+    /// Drop the live SPP session (RR-34).
+    StopSpp,
     /// End the connection.
     Disconnect,
 }
@@ -483,6 +493,9 @@ pub(crate) struct SessionCore {
     /// the joined entry marks more later VALGET reports as not certain, never fewer, so
     /// a late answer or a late ACK of an earlier poll can never be taken as certain.
     unanswered: Vec<(u8, u8)>,
+    /// The live SPP session; `None` while the switch of the view is off (RR-34). It gets
+    /// every frame and writes nothing.
+    spp: Option<SppFeed>,
 }
 
 impl SessionCore {
@@ -497,7 +510,25 @@ impl SessionCore {
             waiting: None,
             open_poll: None,
             unanswered: Vec::new(),
+            spp: None,
         }
+    }
+
+    /// Starts the live SPP session of `run` with an empty store; a running one is dropped.
+    pub(crate) fn start_spp(&mut self, run: SppRun) {
+        self.spp = Some(SppFeed::new(run));
+    }
+
+    /// Drops the live SPP session.
+    pub(crate) fn stop_spp(&mut self) {
+        self.spp = None;
+    }
+
+    /// The update of the live SPP session for the frames since the last call, or `None`
+    /// when there is no session, no event and no change of the counters. `arrived` is
+    /// the time of the read.
+    pub(crate) fn take_spp_update(&mut self, arrived: Instant) -> Option<SppUpdate> {
+        self.spp.as_mut()?.take_update(arrived)
     }
 
     /// Makes the frame of `request` and puts it at the end of the send queue. Returns
@@ -605,6 +636,9 @@ impl SessionCore {
             }
             received.reports.extend(self.finish_poll(now));
             received.decoded.push(Decoded::from_frame(&frame));
+            if let Some(feed) = self.spp.as_mut() {
+                feed.push_frame(&frame);
+            }
         }
         received
     }
@@ -916,6 +950,8 @@ impl<L: ByteLink> Session<L> {
                 }
             }
             Command::StopRecording => self.stop_recording(),
+            Command::StartSpp(run) => self.core.start_spp(run),
+            Command::StopSpp => self.core.stop_spp(),
             Command::Disconnect => return Flow::Stop("Disconnected".to_owned()),
         }
         Flow::Continue
@@ -959,6 +995,12 @@ impl<L: ByteLink> Session<L> {
         // The end of a request must arrive, and after the message that gave it.
         for report in received.reports {
             self.sink.send_reliable(Event::Report(report));
+        }
+        // At most one update for each read. It is lossy: a full channel drops it and
+        // counts it, and the read loop and the recorder never wait for the window. The
+        // next update carries the store and the counters again (RR-34, D4).
+        if let Some(update) = self.core.take_spp_update(arrived) {
+            self.sink.send_lossy(Event::Spp(update));
         }
         let (bytes_read, reader) = self.core.counters();
         let stats = StreamStats {
