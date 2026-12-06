@@ -319,10 +319,12 @@ pub(crate) struct VarianceTerms {
 ///
 /// The factor `fact` is the code error ratio of the frequency for code, and for phase the
 /// ratio of the frequency to the ratio of the first frequency (413-415). The options check
-/// does not reject an error ratio of 0: then C divides by it and so does this function. A
-/// phase ratio of 0 for the first frequency gives NaN (0/0) for the phase of every
-/// frequency, and a first ratio of 0 with another ratio above 0 gives infinity; the
-/// variance is then NaN or infinity, with no error. A code ratio of 0 gives the factor 0.
+/// does not reject an error ratio of 0: then C divides by it and so does this function.
+/// With `error_ratio[0]` of 0, a phase value of the first frequency (ratio 0) gives NaN
+/// (0/0), and a phase value of a frequency with a ratio above 0 gives an infinite factor and
+/// so an infinite variance (NaN when an error term is 0, since `inf*0` is NaN). A code ratio
+/// of 0 gives the factor 0: the variance keeps the baseline, clock and SNR terms. No error
+/// is reported.
 ///
 /// The SNR enters as the C `float` converted to `double`. The order of the operations is the
 /// one of C: `2.0*(a*a+b*b/sinel/sinel+c*c)+d*d`.
