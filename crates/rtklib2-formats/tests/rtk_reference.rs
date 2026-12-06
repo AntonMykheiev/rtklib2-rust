@@ -800,32 +800,49 @@ fn rtk_views_agree_with_the_c_status_file() {
     }
 }
 
-/// Test T2, rule R2 (RR-75): the double differences of `gps_nodyn` against the `3 sat=` lines
-/// of `rtk_gps_nodyn_trace.txt` (C `src/rtkpos.c:1418-1420`): the count, the keys, the lock,
-/// the pass split (`n` rows of `Iteration(0)`, then `n` of `PostFit`: the C order, `commands.txt`
-/// (t)), and the numbers within the `TRACE_*` bounds. The sums are the counts of the stored
-/// file: 2440 and 2440 (record of RR-75, F9). Information: the largest difference of each field.
+/// Test T2, rule R2 (RR-75) and rule R4 (RR-69): the double differences of `gps_nodyn` and of
+/// `gps_niter` (`pos2-niter` 3) against the `3 sat=` lines of `rtk_<run>_trace.txt` (C
+/// `src/rtkpos.c:1418-1420`): the count, the keys, the lock, the pass split (`n` rows of each
+/// `Iteration(k)`, then `n` of `PostFit`: the C order, `commands.txt` (t); helper
+/// `assert_double_differences`, unchanged), and the numbers within the `TRACE_*` bounds. The
+/// sums of the rows per pass label are the counts of the stored files: `gps_nodyn` 2440 and
+/// 2440 (record of RR-75, F9), `gps_niter` 2440 for each of `Iteration(0)`, `Iteration(1)`,
+/// `Iteration(2)` and `PostFit` (9760 lines, record of RR-69, F1 and F6). Information: the
+/// largest difference of each field.
 #[test]
 fn rtk_double_differences_agree_with_the_c_trace() {
-    let run = read_rtk_run("gps_nodyn");
-    let trace = parse_rtk_trace_extract(&read_rtk_run_file("gps_nodyn", "_trace.txt"));
-    assert_eq!(trace.len(), EPOCHS);
-    let mut rtk = Rtk::new(gps_pair_options(&run)).expect("valid options");
-    assert_eq!(rtk.options().iterations, 1);
-    let mut largest = FieldLargest::default();
-    let (mut iteration, mut post_fit) = (0, 0);
-    for (index, (rover, c)) in run.rover.iter().zip(&trace).enumerate() {
-        let base = run.base_epoch(index).expect("a base epoch");
-        let _ = rtk.solve(rover, base, &run.base_position, &run.nav);
-        let rows = rtk.double_differences();
+    let runs: [(&str, &[usize]); 2] = [("gps_nodyn", &[2440, 2440]), ("gps_niter", &[2440; 4])];
+    for (name, sums) in runs {
+        let run = read_rtk_run(name);
+        let trace = parse_rtk_trace_extract(&read_rtk_run_file(name, "_trace.txt"));
+        assert_eq!(trace.len(), EPOCHS);
+        let mut rtk = Rtk::new(gps_pair_options(&run)).expect("valid options");
         let iterations = rtk.options().iterations;
-        assert_double_differences("gps_nodyn: ", index, rows, iterations, c, &mut largest);
-        let in_pass = |pass| rows.iter().filter(|row| row.pass == pass).count();
-        iteration += in_pass(DoubleDifferencePass::Iteration(0));
-        post_fit += in_pass(DoubleDifferencePass::PostFit);
+        assert_eq!(iterations as usize + 1, sums.len(), "{name}: iterations");
+        let mut largest = FieldLargest::default();
+        let mut counts = vec![0; sums.len()];
+        for (index, (rover, c)) in run.rover.iter().zip(&trace).enumerate() {
+            let base = run.base_epoch(index).expect("a base epoch");
+            let _ = rtk.solve(rover, base, &run.base_position, &run.nav);
+            let rows = rtk.double_differences();
+            assert_double_differences(
+                &format!("{name}: "),
+                index,
+                rows,
+                iterations,
+                c,
+                &mut largest,
+            );
+            let passes = (0..iterations)
+                .map(DoubleDifferencePass::Iteration)
+                .chain([DoubleDifferencePass::PostFit]);
+            for (count, pass) in counts.iter_mut().zip(passes) {
+                *count += rows.iter().filter(|row| row.pass == pass).count();
+            }
+        }
+        assert_eq!(counts, sums, "{name}: rows per pass");
+        largest.print(name);
     }
-    assert_eq!((iteration, post_fit), (2440, 2440));
-    largest.print("gps_nodyn");
 }
 
 /// Test T3, rule R3 (RR-75; C 2374-2382, 2402-2404, 2412-2416): `output_single` on, a base
