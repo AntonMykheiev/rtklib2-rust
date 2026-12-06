@@ -120,6 +120,17 @@ pub(crate) fn invert(n: usize, m: &[f64]) -> Option<Vec<f64>> {
     Some(out)
 }
 
+/// [`invert`], and `None` also when a value of the inverse is not finite.
+///
+/// This is the rule of known difference K11 for every caller that inverts with LU of
+/// `nalgebra` in place of C `matinv` (`src/rtkcmn.c:1386`): C does not test the values, and
+/// a NaN or infinity would spread through the later sums. Callers: the least squares of
+/// the single point position (`spp`) and the measurement update of the RTK filter
+/// (`rtk::filter`).
+pub(crate) fn invert_finite(n: usize, m: &[f64]) -> Option<Vec<f64>> {
+    invert(n, m).filter(|inverse| inverse.iter().all(|value| value.is_finite()))
+}
+
 /// Returns the dilution of precision of the satellites with the look angles `azel`
 /// (`(azimuth, elevation)`, rad) that are not below `elevation_mask` (rad).
 ///
@@ -454,6 +465,17 @@ mod tests {
         assert_eq!(inverse.iter().filter(|v| **v != 0.0).count(), 5);
     }
 
+    /// An inverse with a value that is not finite is refused: the inverse of the
+    /// smallest-normal-over-8 1x1 matrix overflows to infinity. A normal matrix gives the
+    /// inverse of `invert` (the 1/3 case of the test above).
+    #[test]
+    fn invert_finite_refuses_an_inverse_that_is_not_finite() {
+        assert!(invert(1, &[f64::MIN_POSITIVE / 8.0]).is_some_and(|v| v[0].is_infinite()));
+        assert_eq!(invert_finite(1, &[f64::MIN_POSITIVE / 8.0]), None);
+        assert_eq!(invert_finite(1, &[3.0]), invert(1, &[3.0]));
+        assert_eq!(invert_finite(2, &[1.0, 2.0, 2.0, 4.0]), None);
+    }
+
     /// A matrix that cannot be inverted gives `None`: a zero pivot (rank 1 and a zero row),
     /// and a length that is not `n * n` (no panic).
     #[test]
@@ -466,5 +488,17 @@ mod tests {
         assert_eq!(invert(2, &[1.0, 0.0, 0.0]), None);
         assert_eq!(invert(2, &[1.0; 5]), None);
         assert_eq!(invert(3, &[]), None);
+    }
+
+    #[test]
+    fn invert_gives_a_result_of_the_exact_capacity() {
+        // Rule 9 (b): the buffer of the inverse has the capacity of its length.
+        let n = 36;
+        let identity: Vec<f64> = (0..n * n)
+            .map(|k| if k / n == k % n { 1.0 } else { 0.0 })
+            .collect();
+        let inverse = invert(n, &identity).unwrap();
+        assert_eq!(inverse.len(), 1296);
+        assert_eq!(inverse.capacity(), 1296);
     }
 }
