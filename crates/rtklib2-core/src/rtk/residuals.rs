@@ -14,13 +14,18 @@
 //! open question Q4 of epic RR-62), the `icbias` terms of GLONASS and SBAS (S5), and the
 //! earth tide (`tidecorr`, outside milestone 1).
 //!
-//! # Known differences from C
+//! # Notes on the C arrays
 //!
-//! * A record that `zdres` skips because the geometric distance is not above 0 (C line 1053)
-//!   has no unit vector here; C has written it already. Nobody reads it: the record has no
-//!   residual.
-//! * A satellite without a look angle has the elevation 0.0 in [`common_satellites`], as the
-//!   C array `azel` that starts with zeros (`src/rtkpos.c:1996`).
+//! * `zdres` writes the unit vector `e` through `geodist` (`src/rtkcmn.c:3599-3609`). `geodist`
+//!   returns -1.0 at line 3604, before it writes `e`, when the norm of the satellite position
+//!   is below `RE_WGS84`; `satposs` sets the position of a record without a satellite state
+//!   to 0.0 (`src/ephemeris.c:792`), so such a record has no `e` in C (the array holds old
+//!   memory) and no look angles, as here. `e` is written (3605-3607) and the record is still
+//!   skipped at line 1053 only when the norm is not below `RE_WGS84` and the distance is not
+//!   above 0 (the satellite is at the receiver). Then C has `e` but no `azel`; here the
+//!   record has no [`Look`]. Nobody reads `e` of a record without residuals.
+//! * A satellite without look angles has the elevation 0.0 in [`common_satellites`]: this is
+//!   the C behaviour, the array `azel` starts with zeros (`src/rtkpos.c:1996`).
 
 use super::filter::Measurement;
 use super::state::{MAX_FREQUENCIES, ObsRecord, StateKey, States, Tracks};
@@ -87,6 +92,13 @@ const EFACT_CMP: f64 = 1.0;
 const EFACT_IRN: f64 = 1.5;
 /// Error factor of SBAS. C: `EFACT_SBS`, `src/rtklib.h:127`.
 const EFACT_SBS: f64 = 3.0;
+
+/// The number of frequency slots in use. C: `NF(opt)` (`src/rtkpos.c:79`) without the
+/// ionosphere-free combination; the slots of the record have 4 places.
+fn frequency_slots(options: &RtkOptions) -> usize {
+    // Seam S4-8 (RR-70): with the ionosphere-free combination C `NF(opt)` is 1.
+    options.frequencies.min(MAX_FREQUENCIES)
+}
 
 /// The look angles of a satellite from a receiver. C: `e` and `azel` of `zdres`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -222,7 +234,9 @@ fn record_difference(
     let dant = NO_ANTENNA_CORRECTION; // 1067-1069, S6
     let channel = nav.glonass_channel(record.satellite);
     let system = record.satellite.system();
-    let slots = options.frequencies.min(MAX_FREQUENCIES);
+    let slots = frequency_slots(options);
+    // Seam S4-8 (RR-70): the ionosphere-free branch of `zdres_sat` (968-989) makes one
+    // combined phase and code residual from slot 0 and a second slot, here.
     // zdres_sat, 991-1003; the SNR mask of 995-997 is S6
     for (slot, code) in record.code.iter().take(slots).enumerate() {
         let Some(frequency) = code.and_then(|c| c.carrier_frequency(system, channel)) else {
@@ -313,18 +327,28 @@ pub(crate) struct VarianceTerms {
     pub(crate) code: bool,
 }
 
-/// The variance of one measurement of one receiver (m^2). C: `varerr`,
-/// `src/rtkpos.c:401-447`, without the ionosphere-free factor (445, S4-8) and without the
-/// receiver standard deviation term (440-443, `err[7]`, open question Q4).
+/// The variance of the single difference (rover minus base) of one satellite and one
+/// measurement (m^2). C: `varerr`, `src/rtkpos.c:401-447`: the factor 2.0 of line 434 and the
+/// two SNR terms of lines 437-438 (rover and base) count both receivers. It is without the
+/// ionosphere-free factor (445, S4-8) and without the receiver standard deviation term
+/// (440-443, `err[7]`, open question Q4).
 ///
 /// The factor `fact` is the code error ratio of the frequency for code, and for phase the
 /// ratio of the frequency to the ratio of the first frequency (413-415). The options check
-/// does not reject an error ratio of 0: then C divides by it and so does this function.
-/// With `error_ratio[0]` of 0, a phase value of the first frequency (ratio 0) gives NaN
-/// (0/0), and a phase value of a frequency with a ratio above 0 gives an infinite factor and
-/// so an infinite variance (NaN when an error term is 0, since `inf*0` is NaN). A code ratio
-/// of 0 gives the factor 0: the variance keeps the baseline, clock and SNR terms. No error
-/// is reported.
+/// does not reject an error ratio of 0: then C divides by it and so does this function, and
+/// it reports no error. With `e0 = error_ratio[0]` and `ef = error_ratio[frequency]`:
+///
+/// * Phase with `e0 = 0`: `fact` is `0/0 = NaN` when `ef = 0` (so for the first frequency),
+///   and `ef/0 = +inf` when `ef > 0`. A NaN `fact` gives a NaN variance whatever the error
+///   terms are (`NaN*0` is NaN). An infinite `fact` gives `a = inf*phase_error` and
+///   `b = inf*phase_error_elevation` (lines 429-430): the variance is `+inf` when both
+///   options are above 0, and NaN when one of them is 0 (`inf*0` is NaN, and the NaN is in
+///   the sum of line 434).
+/// * Code with `ef = 0`, and phase with `ef = 0` and `e0 > 0`: `fact` is 0, so `a` and `b`
+///   are 0 and the variance is `2.0*(c*c)+d*d`; the SNR term (line 436, `e=fact*err[6]`) is
+///   0 too, so it adds 0.0. Code with `ef > 0` and `e0 = 0` is not affected: code does not
+///   divide (line 413).
+/// * An `snr_error` of 0 skips the SNR term (line 435, `err[6]>0`).
 ///
 /// The SNR enters as the C `float` converted to `double`. The order of the operations is the
 /// one of C: `2.0*(a*a+b*b/sinel/sinel+c*c)+d*d`.
@@ -351,6 +375,8 @@ pub(crate) fn measurement_variance(options: &RtkOptions, terms: &VarianceTerms) 
     let b = fact * options.phase_error_elevation;
     let c = options.phase_error_baseline * terms.baseline / BASELINE_UNIT;
     let d = CLIGHT * options.clock_stability * terms.dt;
+    // Seam S4-8 (RR-70): the ionosphere-free factor `SQR(3.0)` of line 445 multiplies `var`
+    // at the end of this function.
     let mut var = DIFFERENCE_FACTOR * (a * a + b * b / sinel / sinel + c * c) + d * d;
     if options.snr_error > 0.0 {
         let e = fact * options.snr_error;
@@ -498,8 +524,9 @@ pub(crate) struct DoubleDifferences {
 /// has none. The residual is reduced by the bias terms with the values of `states`. The
 /// limit of the outlier test is `maxinno*threshadj`, with `threshadj` 10 when the variance
 /// of one of the two bias states is exactly the square of `bias_std` (1365-1373; the square
-/// is computed as C does, `std*std`). Note: with a `bias_std` of 0 and a bias state that is
-/// not held, the variance 0.0 is equal to the square, as in C.
+/// is computed as C does, `std*std`). Note: with a `bias_std` of 0 and a bias state with the
+/// variance 0.0 (also a state that is not held and has no kept variance), the variance is
+/// equal to the square, as in C.
 ///
 /// `Ri` and `Rj` come from [`measurement_variance`] with the rover elevation (1384-1391);
 /// a phase row has 0.01 added to `Ri` when the rover record of the first satellite has the
@@ -516,7 +543,7 @@ pub(crate) fn double_differences(
     build_rows: bool,
 ) -> DoubleDifferences {
     let options = input.options;
-    let slots = options.frequencies.min(MAX_FREQUENCIES);
+    let slots = frequency_slots(options);
     let position = [0, 1, 2].map(|k| input.states.value(StateKey::Position(k)));
     let mut diff = [0.0; 3];
     for (out, (x, rb)) in diff
@@ -646,7 +673,7 @@ fn pair_row(
         return None; // 1270
     }
     let options = input.options;
-    let slots = options.frequencies.min(MAX_FREQUENCIES);
+    let slots = frequency_slots(options);
     let ((iu_i, _), (iu_j, _)) = (input.pairs[i], input.pairs[j]);
     let (sat_i, sat_j) = (input.records[iu_i].satellite, input.records[iu_j].satellite);
     let (freq_i, freq_j) = (
@@ -1647,36 +1674,223 @@ mod tests {
         assert_eq!(phase, [(g(2), g(5), L)]);
     }
 
-    /// Rule 3, C 1227, 1384-1391: the baseline length (3, 4, 0 against the base at the
-    /// origin: 5 m) and `err[3]` of 10000 give `c=5`, so `Ri = 2*(0.5^2+5^2) = 50.5`;
-    /// `dt` and the SNR of the tracks go to `varerr` (the value is the one of
-    /// `measurement_variance` for the same terms, tested above).
+    /// Rule 3, C 1227 and 1384-1391: the baseline length (3, 4, 0 against the base at the
+    /// origin: 5 m) with `err[3]` of 10000 gives `c=5`; `dt` of 2 s with a clock stability of
+    /// 1e-9 gives `d=CLIGHT*1e-9*2`; the SNR of the track of each satellite (rover 40.3 and
+    /// base 45.7 as C `float` for G02, none for G01) gives the SNR term with `err[6]` 0.5 and
+    /// `err[5]` 52. The reference G02 (60 degrees) has `Ri` 55.62372230117235 and G01 has
+    /// `Rj` 79295.5191251272 (the SNR 0.0 gives a large term). Both numbers are the C formula
+    /// of lines 429-438 worked out in double precision outside the code.
     #[test]
     fn baseline_time_difference_and_snr_reach_the_variance() {
         let mut case = Case::new(&[(g(1), 30.0), (g(2), 60.0)]);
         case.options.phase_error_baseline = 10000.0;
-        assert_eq!(case.run(true).reference_variances[0], 50.5);
-        case.options.phase_error_baseline = 0.0;
         case.options.clock_stability = 1e-9;
         case.options.snr_error = 0.5;
         case.dt = 2.0;
         case.track(g(2)).snr_rover[0] = 40.3;
         case.track(g(2)).snr_base[0] = 45.7;
         let out = case.run(true);
-        let expected = measurement_variance(
-            &case.options,
-            &VarianceTerms {
-                system: System::Gps,
-                elevation: 60.0 * D2R,
-                snr_rover: 40.3,
-                snr_base: 45.7,
-                baseline: 5.0,
-                dt: 2.0,
-                frequency: 0,
-                code: false,
-            },
+        close(out.reference_variances[0], 55.62372230117235);
+        close(out.satellite_variances[0], 79295.5191251272);
+    }
+
+    /// C 1384-1391 and 434: `Ri` uses the rover elevation of the reference i (60 degrees) and
+    /// `Rj` that of the other satellite j (30 degrees) with `err[2]` of 0.25. Phase:
+    /// `2*(0.5^2 + 0.25^2/sin^2)`: 0.6666666666666667 at 60 degrees (`sin^2` is 0.75) and
+    /// 1.0000000000000002 at 30 degrees; code (fact 300): 60000.0 and 90000.00000000001.
+    /// The numbers are worked out in double precision outside the code.
+    #[test]
+    fn each_variance_uses_the_elevation_of_its_own_satellite() {
+        let mut case = Case::new(&[(g(1), 30.0), (g(2), 60.0)]);
+        case.options.phase_error_elevation = 0.25;
+        let out = case.run(true);
+        close(out.reference_variances[0], 0.6666666666666667);
+        close(out.satellite_variances[0], 1.0000000000000002);
+        close(out.reference_variances[1], 60000.0);
+        close(out.satellite_variances[1], 90000.00000000001);
+    }
+
+    /// The second frequency: `frequencies` 2 with `error_ratio` 300 and 150. Slot 1 has the
+    /// rover phase `30+0.5k`, the code `40+0.5k`, the base 30 and 40, and the frequency
+    /// CLIGHT/2, so `CLIGHT/freq` is 2.0; the bias states of slot 1 have the value 0 and the
+    /// variance 1. The double difference of the reference i and j in slot 1 is
+    /// `0.5*(k_i-k_j)`. Phase `fact` of slot 1 is 150/300 = 0.5: `Ri = 2*(0.5*0.5)^2 =
+    /// 0.125`; code `fact` 150: `Ri = 2*(150*0.5)^2 = 11250`.
+    fn two_frequencies(list: &[(Satellite, f64)]) -> Case {
+        let mut case = Case::new(list);
+        case.options.frequencies = 2;
+        case.options.error_ratio = [300.0, 150.0, 300.0, 300.0];
+        for (k, (satellite, _)) in list.iter().enumerate() {
+            let offset = 0.5 * k as f64;
+            case.rover[k].phase[1] = Some(30.0 + offset);
+            case.rover[k].code[1] = Some(40.0 + offset);
+            case.rover[k].frequency[1] = Some(CLIGHT / 2.0);
+            case.base[k].phase[1] = Some(30.0);
+            case.base[k].code[1] = Some(40.0);
+            case.states.init(StateKey::Bias(1, *satellite), 0.0, 1.0);
+        }
+        case
+    }
+
+    fn track_two(case: &mut Case, satellite: Satellite) -> &mut super::super::state::SatTrack {
+        case.tracks.track_mut(satellite, 2, 20, 0)
+    }
+
+    /// B1, C 1254-1255 and 1313-1325: with two frequencies the rows of a group are phase
+    /// slot 0, phase slot 1, code slot 0, code slot 1 (not L1, P1, L2, P2). The slot-1 phase
+    /// row has the keys `Bias(1,i)` and `Bias(1,j)` with `CLIGHT/freq` of slot 1 (2 and -2),
+    /// and `v = 0.5 - (2*1 - 2*0.5) = -0.5` with the biases 1 and 0.5 of slot 1 (G03 has 0: `-0.5 - 2 = -2.5`) (the biases of
+    /// slot 0 are 0, so slot 0 does not change). `Ri` follows the slot: 0.5, 0.125, 45000,
+    /// 11250. The lock and the bias state of the trace row are those of slot 1.
+    #[test]
+    fn two_frequencies_make_rows_in_the_c_order_with_the_slot_data() {
+        let mut case = two_frequencies(&[(g(1), 30.0), (g(2), 60.0), (g(3), 45.0)]);
+        case.states.init(StateKey::Bias(1, g(2)), 1.0, 1.0);
+        case.states.init(StateKey::Bias(1, g(1)), 0.5, 2.0);
+        track_two(&mut case, g(1)).lock = [5, 7, 0, 0];
+        let out = case.run(true);
+        let slots =
+            |kind, frequency| [(g(2), g(1), kind, frequency), (g(2), g(3), kind, frequency)];
+        let expected: Vec<_> = [(L, 0), (L, 1), (P, 0), (P, 1)]
+            .into_iter()
+            .flat_map(|(kind, frequency)| slots(kind, frequency))
+            .collect();
+        let seen: Vec<_> = out
+            .trace
+            .iter()
+            .map(|r| (r.reference, r.satellite, r.kind, r.frequency))
+            .collect();
+        assert_eq!(seen, expected);
+        assert_eq!(out.group_sizes, [2, 2, 2, 2]);
+        let ri = [0.5, 0.5, 0.125, 0.125, 45000.0, 45000.0, 11250.0, 11250.0];
+        assert_eq!(out.reference_variances, ri);
+        // slot 1 phase row of G01: rows[2]
+        let row = &out.rows[2];
+        assert_eq!(row.v, -0.5);
+        assert_eq!(out.rows[3].v, -2.5);
+        assert_eq!(
+            row.h[3..],
+            [
+                (StateKey::Bias(1, g(2)), 2.0),
+                (StateKey::Bias(1, g(1)), -2.0)
+            ]
         );
-        assert_eq!(out.reference_variances[0], expected);
-        assert!(expected > 0.5);
+        assert_eq!((out.trace[2].lock, out.trace[0].lock), (7, 5));
+        assert_eq!((out.trace[2].bias, out.trace[2].bias_variance), (0.5, 2.0));
+        assert_eq!(out.rows[0].v, 0.25); // slot 0 has the biases 0
+        assert_eq!(out.rows[6].v, 0.5); // slot 1 code: no bias term
+        assert_eq!(out.rows[6].h.len(), 3);
+        let t = case.tracks.get(g(1)).unwrap();
+        assert_eq!(t.phase_residual[..2], [Some(0.25), Some(-0.5)]);
+        assert_eq!(t.code_residual[..2], [Some(0.25), Some(0.5)]);
+        assert_eq!(t.valid[..2], [true, true]);
+    }
+
+    /// B1, C 1393: the half-cycle bit only in slot 1 of the reference record adds 0.01 to the
+    /// slot-1 phase `Ri` only (0.125 + 0.01); slot 0 phase and both code rows stay.
+    #[test]
+    fn a_half_cycle_flag_in_slot_1_changes_the_slot_1_phase_variance_only() {
+        let mut case = two_frequencies(&[(g(1), 30.0), (g(2), 60.0)]);
+        case.records[1].lli[1] = 0x02;
+        let out = case.run(true);
+        assert_eq!(
+            out.reference_variances,
+            [0.5, 0.125 + 0.01, 45000.0, 11250.0]
+        );
+        assert_eq!(out.satellite_variances, [0.5, 0.125, 45000.0, 11250.0]);
+    }
+
+    /// B1, C 1263-1264: a slip bit only in slot 1 of G02 (80 degrees, the highest) changes
+    /// the reference of slot 1 to G01 (the first valid one, 40 degrees) for phase and code;
+    /// slot 0 keeps G02.
+    #[test]
+    fn a_slip_bit_in_slot_1_changes_the_slot_1_reference_only() {
+        let mut case = two_frequencies(&[(g(1), 40.0), (g(2), 80.0)]);
+        track_two(&mut case, g(2)).slip[1] = 1;
+        let out = case.run(true);
+        let seen: Vec<_> = out
+            .trace
+            .iter()
+            .map(|r| (r.kind, r.frequency, r.reference))
+            .collect();
+        assert_eq!(
+            seen,
+            [(L, 0, g(2)), (L, 1, g(1)), (P, 0, g(2)), (P, 1, g(1))]
+        );
+    }
+
+    /// B1, C 1375-1381: a slot-1 phase residual of 8.5 (`0.5 - (22 - 30)`, limit 5) is
+    /// rejected; only `valid[1]`, `reject_count[1]` and `phase_residual[1]` of the other
+    /// satellite change; slot 0 and the slot-1 code row are as without the outlier.
+    #[test]
+    fn an_outlier_in_slot_1_writes_slot_1_only() {
+        let mut case = two_frequencies(&[(g(1), 30.0), (g(2), 60.0)]);
+        case.rover[0].phase[1] = Some(22.0);
+        let out = case.run(true);
+        assert_eq!(out.group_sizes, [1, 0, 1, 1]);
+        let t = case.tracks.get(g(1)).unwrap();
+        assert_eq!(t.reject_count[..2], [0, 1]);
+        assert_eq!(t.valid[..2], [true, false]);
+        assert_eq!(t.phase_residual[..2], [Some(0.25), Some(8.5)]);
+        assert_eq!(t.code_residual[..2], [Some(0.25), Some(0.5)]);
+        assert_eq!(
+            case.events,
+            [RtkEvent::OutlierRejected {
+                reference: g(2),
+                satellite: g(1),
+                kind: L,
+                frequency: 1,
+                residual: 8.5
+            }]
+        );
+    }
+
+    /// N6, C 766-785 and 623-635: a GLONASS satellite with a record of the navigation data
+    /// has the channel of the first record (`fcn=nav->geph[i].frq`, line 778). Channel 3 gives
+    /// G1 `1.602e9 + 0.5625e6*3 = 1603687500` Hz and G2 `1.246e9 + 0.4375e6*3 = 1247312500`
+    /// Hz (`FREQ1_GLO`, `DFRQ1_GLO`, `FREQ2_GLO`, `DFRQ2_GLO`, `src/rtklib.h:110-113`).
+    #[test]
+    fn a_glonass_channel_from_the_navigation_data_gives_the_fdma_frequency() {
+        use crate::ephemeris::GlonassEphemeris;
+        let rr = geodetic_to_ecef(&geodetic());
+        let high = state(point(&rr, 0.2, 0.8), 0.0, 0);
+        let satellite = sat(System::Glonass, 5);
+        let mut navigation = nav();
+        navigation.insert_glonass(GlonassEphemeris {
+            satellite,
+            iode: 1,
+            channel: 3,
+            svh: 0,
+            sva: None,
+            age: 0,
+            flags: None,
+            toe: epoch(),
+            tof: epoch(),
+            position: [0.0; 3],
+            velocity: [0.0; 3],
+            acceleration: [0.0; 3],
+            taun: 0.0,
+            gamn: 0.0,
+            dtaun: None,
+        });
+        let mut glonass = record(satellite);
+        glonass.code = [Some(Code::L1C), Some(Code::L2P), None, None];
+        let mut two = options();
+        two.frequencies = 2;
+        let out = zero_difference(
+            Receiver::Rover,
+            core::slice::from_ref(&glonass),
+            &[Some(high)],
+            &rr,
+            &two,
+            &navigation,
+        )
+        .unwrap();
+        let r = expected_range(&rr, &high);
+        let (f1, f2) = (1_603_687_500.0, 1_247_312_500.0);
+        assert_eq!(out[0].frequency, [Some(f1), Some(f2), None, None]);
+        assert_eq!(out[0].phase[0], Some(1.0e8 * CLIGHT / f1 - r - 0.0));
+        assert_eq!(out[0].phase[1], Some(7.0e7 * CLIGHT / f2 - r - 0.0));
     }
 }
