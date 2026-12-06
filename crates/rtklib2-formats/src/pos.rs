@@ -84,6 +84,7 @@
 //!     age: None,
 //!     ratio: None,
 //!     raim_excluded: None,
+//!     velocity: None,
 //! };
 //! writer.write(&solution)?;
 //! let text = String::from_utf8(writer.into_inner()).unwrap();
@@ -407,6 +408,7 @@ mod tests {
             age: None,
             ratio: None,
             raim_excluded: None,
+            velocity: None,
         }
     }
 
