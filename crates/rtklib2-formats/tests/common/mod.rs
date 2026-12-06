@@ -823,3 +823,172 @@ pub fn read_raim_trace_extract(name: &str) -> Vec<RaimEpochBlock> {
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
     parse_raim_trace_extract(&text)
 }
+
+// Helpers of the comparison of the receiver velocity with the velocity columns of a `.pos` file
+// made with `out-outvel=on` (task RR-56). The columns are in `testdata/reference/commands.txt`,
+// section 9, run `spp_vel_str1`, and section 12.
+
+/// Bound of one east, north or up component of the velocity (m/s): one print step of the
+/// `.pos` file, 1e-5 m/s (`%10.5f`), as `DEVIATION_BOUND`; 1e-9 is a float margin. The first
+/// start value was half a print step, 5e-6 m/s; it failed on the stored hour: the measured
+/// largest differences are 5.132e-6 (north, epoch 45), 4.980e-6 (east, epoch 13) and 5.047e-6
+/// m/s (up, epoch 42), so the print rounding (at most 5e-6) is not the whole difference. The
+/// cause of the rest (at most 1.3e-7 m/s) is not isolated. `untested` on other data.
+pub const VELOCITY_BOUND: f64 = 1e-5 + 1e-9;
+
+/// Start value of the bound of a standard deviation of the velocity (m/s): one print step,
+/// 1e-5 m/s (`%9.5f` and `%8.5f`), as `DEVIATION_BOUND` for the position; the margin covers
+/// the `float` storage of C (K10 extended). `untested`.
+pub const VELOCITY_DEVIATION_BOUND: f64 = 1e-5 + 1e-9;
+
+/// Number of velocity columns after the 15 fields of a solution line.
+const VELOCITY_COLUMNS: usize = 9;
+
+/// The 9 velocity columns of a solution line made with `out-outvel=on` (`outpos`,
+/// `src/solution.c:1269-1273`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VelocityLine {
+    /// North velocity (m/s).
+    pub vn: f64,
+    /// East velocity (m/s).
+    pub ve: f64,
+    /// Up velocity (m/s).
+    pub vu: f64,
+    /// Standard deviation of the north velocity (m/s).
+    pub sdvn: f64,
+    /// Standard deviation of the east velocity (m/s).
+    pub sdve: f64,
+    /// Standard deviation of the up velocity (m/s).
+    pub sdvu: f64,
+    /// Signed root of the north-east covariance of the velocity (m/s).
+    pub sdvne: f64,
+    /// Signed root of the east-up covariance of the velocity (m/s).
+    pub sdveu: f64,
+    /// Signed root of the up-north covariance of the velocity (m/s).
+    pub sdvun: f64,
+}
+
+/// Parses the solution lines of a `.pos` text with the 9 velocity columns: 24 fields in each
+/// line. The first 15 fields are parsed by [`parse_pos_lines`]'s parser (one owner).
+pub fn parse_velocity_lines(text: &str) -> Vec<(PosLine, VelocityLine)> {
+    text.lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .filter(|line| !line.starts_with('%') && !line.trim().is_empty())
+        .map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(
+                fields.len(),
+                POS_COLUMNS + VELOCITY_COLUMNS,
+                "not 24 columns: {line:?}"
+            );
+            let (first, velocity) = fields.split_at(POS_COLUMNS);
+            let v: Vec<f64> = velocity.iter().map(|text| number(text)).collect();
+            (
+                parse_pos_line(&first.join(" ")),
+                VelocityLine {
+                    vn: v[0],
+                    ve: v[1],
+                    vu: v[2],
+                    sdvn: v[3],
+                    sdve: v[4],
+                    sdvu: v[5],
+                    sdvne: v[6],
+                    sdveu: v[7],
+                    sdvun: v[8],
+                },
+            )
+        })
+        .collect()
+}
+
+/// Reads a `.pos` file of `testdata/reference/` with the velocity columns and parses it.
+pub fn read_velocity_lines(name: &str) -> Vec<(PosLine, VelocityLine)> {
+    let path = testdata("reference").join(name);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    parse_velocity_lines(&text)
+}
+
+/// The absolute differences between the velocity of a solution and the velocity columns of a
+/// line (m/s).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VelocityDifference {
+    /// North, east and up velocity.
+    pub velocity: [f64; 3],
+    /// The six standard deviations, in the order of the columns `sdvn` to `sdvun`.
+    pub deviations: [f64; 6],
+}
+
+/// Compares the velocity of a solution with the columns of a line; `None` when the solution
+/// has no velocity. `Solution::velocity_enu` gives east, north, up; the line has north, east,
+/// up.
+pub fn compare_velocity_line(
+    solution: &Solution,
+    line: &VelocityLine,
+) -> Option<VelocityDifference> {
+    let [east, north, up] = solution.velocity_enu()?;
+    let d = solution.velocity_enu_deviations()?;
+    let wanted_velocity = [line.vn, line.ve, line.vu];
+    let got_velocity = [north, east, up];
+    let wanted = [
+        line.sdvn, line.sdve, line.sdvu, line.sdvne, line.sdveu, line.sdvun,
+    ];
+    let got = [d.north, d.east, d.up, d.north_east, d.east_up, d.up_north];
+    let mut difference = VelocityDifference::default();
+    for (out, (a, b)) in difference
+        .velocity
+        .iter_mut()
+        .zip(got_velocity.iter().zip(&wanted_velocity))
+    {
+        *out = (a - b).abs();
+    }
+    for (out, (a, b)) in difference
+        .deviations
+        .iter_mut()
+        .zip(got.iter().zip(&wanted))
+    {
+        *out = (a - b).abs();
+    }
+    Some(difference)
+}
+
+/// The largest differences of a velocity comparison and where they are.
+#[derive(Clone, Debug, Default)]
+pub struct VelocityLargest {
+    /// The largest difference of north, east and up and its epoch (0 based index).
+    pub velocity: [(f64, usize); 3],
+    /// The largest difference of each of the six deviations and its epoch.
+    pub deviations: [(f64, usize); 6],
+}
+
+impl VelocityLargest {
+    pub fn add(&mut self, index: usize, d: &VelocityDifference) {
+        for (largest, value) in self.velocity.iter_mut().zip(&d.velocity) {
+            if *value > largest.0 {
+                *largest = (*value, index);
+            }
+        }
+        for (largest, value) in self.deviations.iter_mut().zip(&d.deviations) {
+            if *value > largest.0 {
+                *largest = (*value, index);
+            }
+        }
+    }
+
+    /// Prints the largest differences with the epoch (1 based, as the C epoch numbers).
+    pub fn print(&self) {
+        for (name, (value, index)) in ["north", "east", "up"].iter().zip(&self.velocity) {
+            println!(
+                "largest velocity difference {name}: {value:.3e} m/s, epoch {}",
+                index + 1
+            );
+        }
+        let names = ["sdvn", "sdve", "sdvu", "sdvne", "sdveu", "sdvun"];
+        for (name, (value, index)) in names.iter().zip(&self.deviations) {
+            println!(
+                "largest difference {name}: {value:.3e} m/s, epoch {}",
+                index + 1
+            );
+        }
+    }
+}

@@ -1,0 +1,221 @@
+//! Comparison of the receiver velocity of `rtklib2-core` with the velocity columns of the stored
+//! output of the C program `rnx2rtkp` built from the reference commit (task RR-56).
+//!
+//! Source of the expected values: `testdata/reference/spp_vel_str1.pos` (one hour of the station
+//! STR1, `out-outvel=on`) and `spp_raim_vel_fault.pos` (the fault file with RAIM and
+//! `out-outvel=on`), `spp_multi_str1.pos` and `spp_raim_on_fault.pos` (the 15 fields that the
+//! premises compare), and `spp_raim_on_fault_trace.txt` (the lines `excluded by raim`). The C
+//! call chain is `procpos` and `inputobs` (`src/postpos.c`), `rtkpos` (`src/rtkpos.c:2374`),
+//! `pntpos` (`src/pntpos.c:646`) with `satposs`, `estpos`, `raim_fde`, `estvel` (`:598`) and
+//! `resdop` (`:549`), and `outsols` with `outpos` (`src/solution.c:1725`, `:1234`). The runs
+//! are in `testdata/reference/commands.txt`, sections 9 and 12.
+//!
+//! Known difference K8: C stores the Doppler as `float` (`src/rinex.c:924`). Each Doppler is
+//! cast to `f32` and back before the solve, so the input of both programs is the same value.
+
+mod common;
+
+use common::Largest;
+use common::{
+    PosLine, RaimEpochBlock, VELOCITY_BOUND, VELOCITY_DEVIATION_BOUND, VelocityLargest,
+    VelocityLine, assert_pos_line, compare_velocity_line, parse_pos_lines, print_largest,
+    read_raim_trace_extract, read_velocity_lines, testdata,
+};
+use rtklib2_core::Error;
+use rtklib2_core::ephemeris::Navigation;
+use rtklib2_core::obs::ObsEpoch;
+use rtklib2_core::sat::{Satellite, System};
+use rtklib2_core::spp::{Solution, Spp, SppOptions};
+use rtklib2_formats::rinex::{read_nav_file, read_obs_file};
+use std::sync::OnceLock;
+
+/// Number of epochs and of solution lines of the clean hour.
+const CLEAN_EPOCHS: usize = 120;
+
+/// Number of epochs and of solution lines of the fault file.
+const FAULT_EPOCHS: usize = 20;
+
+/// Number of epochs of the fault file in which RAIM leaves out G12: the epochs 6 to 15
+/// (`commands.txt`, section 11).
+const RAIM_EPOCHS: usize = 10;
+
+/// The satellite that RAIM leaves out: G12.
+const FAULT_PRN: u8 = 12;
+
+/// The systems of the runs: `-sys G,R,E,J,C`.
+const SYSTEMS: [System; 5] = [
+    System::Gps,
+    System::Glonass,
+    System::Galileo,
+    System::Qzss,
+    System::BeiDou,
+];
+
+fn nav() -> &'static Navigation {
+    static NAV: OnceLock<Navigation> = OnceLock::new();
+    NAV.get_or_init(|| {
+        read_nav_file(testdata("rinex").join("STR100AUS_R_20263000000_01D_MN.rnx"))
+            .expect("stored navigation file")
+    })
+}
+
+/// The epochs of an observation file with each Doppler cast to `f32` and back (K8).
+fn epochs_with_float_dopplers(name: &str) -> Vec<ObsEpoch> {
+    let mut epochs = read_obs_file(testdata("rinex").join(name))
+        .expect("stored observation file")
+        .epochs;
+    for sat in epochs
+        .iter_mut()
+        .flat_map(|epoch| epoch.satellites.iter_mut())
+    {
+        for signal in &mut sat.signals {
+            signal.doppler = signal.doppler.map(|doppler| f64::from(doppler as f32));
+        }
+    }
+    epochs
+}
+
+fn clean_epochs() -> &'static [ObsEpoch] {
+    static EPOCHS: OnceLock<Vec<ObsEpoch>> = OnceLock::new();
+    EPOCHS.get_or_init(|| epochs_with_float_dopplers("STR100AUS_R_20263000000_01H_30S_MO.rnx"))
+}
+
+fn fault_epochs() -> &'static [ObsEpoch] {
+    static EPOCHS: OnceLock<Vec<ObsEpoch>> = OnceLock::new();
+    EPOCHS.get_or_init(|| epochs_with_float_dopplers("str1_raim_fault.rnx"))
+}
+
+fn pos_lines(name: &str) -> Vec<PosLine> {
+    let path = testdata("reference").join(name);
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    parse_pos_lines(&text)
+}
+
+/// One `Spp` with the systems of the runs over the epochs in order.
+fn run(raim: bool, epochs: &[ObsEpoch]) -> Vec<Result<Solution, Error>> {
+    let mut options = SppOptions::default();
+    options.systems = SYSTEMS.to_vec();
+    options.raim = raim;
+    let mut spp = Spp::new(options);
+    epochs.iter().map(|epoch| spp.solve(epoch, nav())).collect()
+}
+
+/// The numbers of one comparison, for the print.
+struct Compared {
+    epochs: usize,
+    without_velocity: usize,
+    largest: VelocityLargest,
+}
+
+/// Rules 1 and 2: the premise that the 15 fields of the velocity file equal those of the file
+/// of the earlier run, then, for each epoch, the position values of R16, `velocity` is `Some`
+/// and the velocity and its deviations are within the bounds of the velocity columns.
+fn compare_velocity(
+    name: &str,
+    results: &[Result<Solution, Error>],
+    lines: &[(PosLine, VelocityLine)],
+    earlier: &[PosLine],
+) -> Compared {
+    // Premises: one solution for each line, and the 15 fields are those of the earlier run.
+    assert_eq!(
+        results.len(),
+        lines.len(),
+        "{name}: one solution for each line"
+    );
+    assert_eq!(
+        earlier.len(),
+        lines.len(),
+        "{name}: lines of the earlier run"
+    );
+    for (index, ((pos, _), earlier_pos)) in lines.iter().zip(earlier).enumerate() {
+        assert_eq!(pos, earlier_pos, "{name}: epoch {index}: the 15 fields");
+    }
+    let context = format!("{name}: ");
+    let mut position = Largest::default();
+    let mut compared = Compared {
+        epochs: 0,
+        without_velocity: 0,
+        largest: VelocityLargest::default(),
+    };
+    for (index, (result, (pos, velocity))) in results.iter().zip(lines).enumerate() {
+        let solution = result
+            .as_ref()
+            .unwrap_or_else(|error| panic!("{name}: epoch {index}: {error:?}"));
+        assert_pos_line(&context, index, solution, pos, &mut position);
+        compared.epochs += 1;
+        let Some(difference) = compare_velocity_line(solution, velocity) else {
+            compared.without_velocity += 1;
+            continue;
+        };
+        compared.largest.add(index, &difference);
+        for (axis, value) in difference.velocity.iter().enumerate() {
+            assert!(
+                *value <= VELOCITY_BOUND,
+                "{name}: epoch {index}: velocity axis {axis} differs by {value}"
+            );
+        }
+        for (column, value) in difference.deviations.iter().enumerate() {
+            assert!(
+                *value <= VELOCITY_DEVIATION_BOUND,
+                "{name}: epoch {index}: velocity deviation {column} differs by {value}"
+            );
+        }
+    }
+    print_largest(&position);
+    println!(
+        "{name}: compared epochs: {}, epochs with velocity None: {}",
+        compared.epochs, compared.without_velocity
+    );
+    compared.largest.print();
+    assert_eq!(
+        compared.without_velocity, 0,
+        "{name}: C has a velocity in every epoch"
+    );
+    compared
+}
+
+/// Rule 1: the velocity of the clean hour agrees with `spp_vel_str1.pos` in every epoch.
+#[test]
+fn the_velocity_of_the_clean_hour_agrees_with_c() {
+    let epochs = clean_epochs();
+    assert_eq!(epochs.len(), CLEAN_EPOCHS);
+    let lines = read_velocity_lines("spp_vel_str1.pos");
+    assert_eq!(lines.len(), CLEAN_EPOCHS);
+    let earlier = pos_lines("spp_multi_str1.pos");
+    let results = run(false, epochs);
+    compare_velocity("spp_vel_str1.pos", &results, &lines, &earlier);
+}
+
+/// Rule 2: the velocity after RAIM agrees with `spp_raim_vel_fault.pos` in every epoch, and
+/// `raim_excluded` is the satellite of the line `excluded by raim` of the epoch.
+#[test]
+fn the_velocity_with_raim_agrees_with_c() {
+    let epochs = fault_epochs();
+    assert_eq!(epochs.len(), FAULT_EPOCHS);
+    let lines = read_velocity_lines("spp_raim_vel_fault.pos");
+    assert_eq!(lines.len(), FAULT_EPOCHS);
+    let earlier = pos_lines("spp_raim_on_fault.pos");
+    let results = run(true, epochs);
+    // Premise: the excluded satellite of each epoch is the one of the C trace extract.
+    let blocks: Vec<RaimEpochBlock> = read_raim_trace_extract("spp_raim_on_fault_trace.txt");
+    assert_eq!(blocks.len(), FAULT_EPOCHS);
+    let fault = Satellite::new(System::Gps, FAULT_PRN).expect("valid satellite");
+    let mut excluded = 0;
+    for (index, (result, block)) in results.iter().zip(&blocks).enumerate() {
+        let solution = result
+            .as_ref()
+            .unwrap_or_else(|error| panic!("epoch {index}: {error:?}"));
+        let wanted = block.excluded.as_ref().map(|(_, satellite)| *satellite);
+        assert_eq!(
+            solution.raim_excluded, wanted,
+            "epoch {index}: raim_excluded"
+        );
+        if wanted.is_some() {
+            assert_eq!(wanted, Some(fault), "epoch {index}");
+            excluded += 1;
+        }
+    }
+    assert_eq!(excluded, RAIM_EPOCHS);
+    compare_velocity("spp_raim_vel_fault.pos", &results, &lines, &earlier);
+}
