@@ -46,16 +46,17 @@
 //!
 //! These buffers take `8 * max` of these four numbers in bytes. The count leaves out: the
 //! store, the caller's rows and `R`, the list of the keys, the work memory of the inversion
-//! inside `geometry::invert` (a copy of `Q` and the inverse matrix of `nalgebra`, each
-//! `m x m`, and the pivot list of the LU), and the overhead of the allocator. GPS only with
+//! inside `geometry::invert` (the copy of `Q` and the inverse, each `m x m`, and the pivot
+//! and scale lists of `m` values), and the overhead of the allocator. GPS only with
 //! 10 satellites, L1 and L2, with dynamics (n = 29, m = 36): the first number is the
 //! largest, 5550 values, 44400 bytes. 40 satellites of four systems (n = 89, m = 144): the
 //! first is again the largest, 75114 values, 600912 bytes.
 //!
 //! # Known differences from C
 //!
-//! K11: the inverse of the measurement update is the LU of `nalgebra`, not `matinv`; the last
-//! bits can differ. D12: events have no length limit (C `MAXERRMSG`, `src/rtklib.h:290`).
+//! K11: the inverse of the measurement update is C `matinv`; `geometry::invert_finite` gives
+//! `None` (an error) for an inverse with a value that is not finite, where C goes on.
+//! D12: events have no length limit (C `MAXERRMSG`, `src/rtklib.h:290`).
 //!
 //! D14: only the bits 0 and 1 of the LLI are read. C puts the bits 0x40 and 0x80 of a decoder
 //! into the saved rover LLI by the OR of line 719 (`src/rtkpos.c`), and only in a forward run

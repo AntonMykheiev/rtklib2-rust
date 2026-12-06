@@ -30,12 +30,12 @@
 //!
 //! Known differences from C: K10 (the covariances of the position and of the velocity are
 //! kept as `f64`, see [`Solution::covariance`] and [`Velocity::covariance`]), K11 (the
-//! reduced system and the LU decomposition of `nalgebra` in place of the nine states and
-//! `matinv`, and the four states of the velocity; the last bits can differ), K13 (two records
-//! of one satellite side by side in a RAIM trial, also for the velocity, see [`Spp::solve`]),
-//! K14 (the satellite velocity is a difference over 1 ms, see [`Spp::solve`]) and D5 (no
-//! velocity where C prints 0, see [`Solution::velocity`]). The other differences are named at
-//! the items: [`Spp::solve`] and [`dops`].
+//! reduced system in place of the nine states, and the four states of the velocity; the
+//! inverse is C `matinv`, and a value of it that is not finite is an error, where C goes
+//! on), K13 (two records of one satellite side by side in a RAIM trial, also for the
+//! velocity, see [`Spp::solve`]), K14 (the satellite velocity is a difference over 1 ms,
+//! see [`Spp::solve`]) and D5 (no velocity where C prints 0, see [`Solution::velocity`]).
+//! The other differences are named at the items: [`Spp::solve`] and [`dops`].
 //!
 //! NavIC follows the rules of the C functions `prange`, `varerr` and `satexclude`. The
 //! checks against the output of the C program have no NavIC satellite: the stored runs leave
@@ -1103,10 +1103,9 @@ impl Spp {
     ///   limit.
     /// * The chi-square test of `valsol` (`src/pntpos.c:382-385`) only writes a warning
     ///   in C and is not ported.
-    /// * The states are solved with an LU decomposition of `nalgebra` (partial
-    ///   pivoting) in place of the LU of C `matinv`; the last bits can differ.
-    ///   A normal matrix or an inverse with a value that is not finite gives
-    ///   [`Error::SingularMatrix`].
+    /// * The normal matrix is inverted as in C `matinv`, but with the reduced system
+    ///   of the states (K11). A normal matrix or an inverse with a value that is not
+    ///   finite gives [`Error::SingularMatrix`]; C goes on.
     /// * D5: [`Solution::velocity`] is `None` where C has no velocity result (fewer than 4
     ///   rows, `src/pntpos.c:611`; a failed least squares, 615; no convergence, 608-630). C
     ///   prints a velocity 0 and the standard deviations of the `qv` that C still holds: the

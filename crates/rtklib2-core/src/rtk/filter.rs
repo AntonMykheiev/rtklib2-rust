@@ -16,8 +16,9 @@
 //! infinite or NaN, C gets NaN (`0*inf`, `0*NaN`) and the port does not; this needs a `P`,
 //! `H` or `v` that is not finite, or a product that overflows to infinity.
 //!
-//! Known difference K11: the inverse of `H' P H + R` is the LU decomposition of `nalgebra`
-//! (`geometry::invert_finite`), not `matinv`; the last bits can differ.
+//! Known difference K11: the inverse of `H' P H + R` is C `matinv`
+//! (`geometry::invert_finite`); it gives `None` for an inverse with a value that is not
+//! finite, where C goes on.
 
 use super::state::{StateKey, States};
 use crate::coord::sum_products;
