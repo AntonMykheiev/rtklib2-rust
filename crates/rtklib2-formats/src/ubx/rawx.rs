@@ -25,13 +25,14 @@
 //!
 //! C drops a signal when `sig_idx` gives a negative index (`src/rcv/ublox.c:284-300`,
 //! `src/rcv/ublox.c:485-488`). The decoder ports the rule as the private function
-//! `sig_idx`. The reference build of `rnx2rtkp` and the one of `convbin` have `NFREQ=4`
-//! and `NEXOBS=3` (`testdata/reference/commands.txt`, section "Build of convbin", not
-//! the defaults 3 and 0 of `src/rtklib.h:159-164`). With these values `sig_idx` keeps
-//! every code that [`ids::signal`] gives for a signal of GPS, GLONASS, Galileo, QZSS,
-//! NavIC and SBAS, because the extra slots hold GPS and QZSS L2 CM, Galileo E1 B and E5b
-//! I and QZSS L1S (`src/rcv/ublox.c:289-297`) and every other code has a frequency index
-//! below 4 (`src/rtkcmn.c:611-706`, the last function is `code2freq_IRN`). It drops one
+//! `sig_idx`. The reference build of `rnx2rtkp` (`testdata/reference/commands.txt`,
+//! section 2, "Build command") and the one of `convbin` (section 10, "Build of convbin")
+//! have `NFREQ=4` and `NEXOBS=3`, not the defaults 3 and 0 of `src/rtklib.h:159-164`.
+//! With these values `sig_idx` keeps every code that [`ids::signal`] gives for a signal of
+//! GPS, GLONASS, Galileo, QZSS, NavIC and SBAS, because the extra slots hold GPS and QZSS
+//! L2 CM, Galileo E1 B and E5b I and QZSS L1S (`src/rcv/ublox.c:289-297`) and every other
+//! code has a frequency index below 4 (`src/rtkcmn.c:611-706`, the last function is
+//! `code2freq_IRN`). It drops one
 //! case: BeiDou `1P` and `1D` (sigId 5 and 6), because the frequency index of BeiDou B1C
 //! is 4 (`src/rtkcmn.c:690`). The decoder drops them too. It also drops a signal that
 //! [`ids::signal`] does not list, as C does (`CODE_NONE` has no frequency index).
@@ -1504,8 +1505,8 @@ mod tests {
             (System::BeiDou, Code::L5P, Some(2)),  // src/rtkcmn.c:688
             (System::BeiDou, Code::L5D, Some(2)),  // src/rtkcmn.c:688
             (System::BeiDou, Code::L6I, Some(3)),  // src/rtkcmn.c:689
-            (System::BeiDou, Code::L1P, None),     // index 4: src/rtkcmn.c:690, ublox.c:299
-            (System::BeiDou, Code::L1D, None),     // index 4: src/rtkcmn.c:690, ublox.c:299
+            (System::BeiDou, Code::L1P, None),     // index 4: src/rtkcmn.c:690, src/rcv/ublox.c:299
+            (System::BeiDou, Code::L1D, None),     // index 4: src/rtkcmn.c:690, src/rcv/ublox.c:299
             (System::Navic, Code::L5A, Some(0)),   // src/rtkcmn.c:701
             (System::Navic, Code::L1C, Some(2)),   // src/rtkcmn.c:703
             (System::Sbas, Code::L1C, Some(0)),    // src/rtkcmn.c:675
