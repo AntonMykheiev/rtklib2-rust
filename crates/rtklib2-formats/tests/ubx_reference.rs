@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use common::PosLine;
-use convbin::{NavValue, Q_VALUES, SppCounts, SppRule};
+use convbin::{NavValue, Q_VALUES, RINEX_VERSION, SppCounts, SppRule, glonass_file_svh};
 use local_record::{
     LOCAL_FOLDER_PREFIX, LOCAL_RECORD, LocalRecord, RECORD_SYSTEM_ORDER, RECORD_SYSTEMS,
     ZEDF9P_20261205, ZEDF9P_20261205_COUNTS, data_set_files, local_file, quiet_panics,
@@ -24,7 +24,7 @@ use local_record::{
     spp_gre_pos_relative, ubx_log_relative,
 };
 use rtklib2_core::Error;
-use rtklib2_core::ephemeris::{GroupDelay, Navigation, ura_index};
+use rtklib2_core::ephemeris::{GlonassEphemeris, GroupDelay, Navigation, ura_index};
 use rtklib2_core::obs::ObsEpoch;
 use rtklib2_core::sat::System;
 use rtklib2_core::spp::Solution;
@@ -64,7 +64,7 @@ fn counts_per_system(
 }
 
 /// Rule R4: the block of the data set passes the rules P1 to P11 with the table, it
-/// lists the 9 files of section 10 of `testdata/reference/commands.txt`, and each file
+/// lists the 12 files of section 10 of `testdata/reference/commands.txt`, and each file
 /// is in the local folder with the size of its line. The SHA-256 values are checked by
 /// the tester, not by a test.
 ///
@@ -536,7 +536,7 @@ fn local_glonass_records() {
         same_gnav_value(eph.position[0] / M_TO_KM, pos_x);
         same_gnav_value(eph.velocity[0] / M_TO_KM, vel_x);
         same_gnav_value(eph.acceleration[0] / M_TO_KM, acc_x);
-        same_gnav_value(f64::from(eph.svh & 1), health);
+        same_gnav_value(f64::from(glonass_file_svh(eph.svh, RINEX_VERSION)), health);
         same_gnav_value(eph.position[1] / M_TO_KM, pos_y);
         same_gnav_value(eph.velocity[1] / M_TO_KM, vel_y);
         same_gnav_value(eph.acceleration[1] / M_TO_KM, acc_y);
@@ -1016,11 +1016,11 @@ fn local_qzss_records() {
     }
 }
 
-/// What differs between the runs 3, 4 and 5 of section 10 of
+/// What differs between the runs 3, 4, 5, 7 and 8 of section 10 of
 /// `testdata/reference/commands.txt` in the record and in the files: the place of the run in
 /// the counts N01 (the 2.11 file is the first value, the 3.04 file the second), N11 and N12
 /// (one value for each run, in the order of the runs), the id of the count of the solutions
-/// of each Q (N13, N14, N15), and the name of the solution file.
+/// of each Q (N13 to N15, N17, N18), and the name of the solution file.
 struct SppRunRecord {
     /// The place in N01 of the observation file that the run reads.
     epochs_at: usize,
@@ -1057,7 +1057,7 @@ const RUN_5: SppRunRecord = SppRunRecord {
 };
 
 /// The counts of a run from the record: N01 (epochs of the file), N11 (solutions), N12
-/// (epochs without a solution) and the count of the solutions of each Q (N13, N14 or N15);
+/// (epochs without a solution) and the count of the solutions of each Q (N13 to N15, N17 or N18);
 /// each id has the length of its entry in `ZEDF9P_20261205_COUNTS`.
 fn spp_counts(record: &LocalRecord, run: &SppRunRecord) -> SppCounts {
     let per_q = record.count(run.per_q_id);
@@ -1343,18 +1343,18 @@ fn local_observations_304() {
     }
 }
 
-/// Rules M0 to M4 (RR-35, Link C): the SPP engine of `rtklib2-core` with `systems`, on the
-/// 3.04 files of run 2 read by the library (`read_obs_file`, `read_nav_file`), against the
-/// `.pos` file and the counts of `run` (4 or 5). The pattern is `local_spp_rinex`. `shown`
-/// lists the systems that the solutions must use (M4). The 3.04 reader sets the code
+/// Rules M0 to M5 (RR-35, RR-77, Link C): the SPP engine with `systems`, on the 3.04 observation
+/// file of run 2 and the navigation file `nav_run` (run 2, 3.04, or run 6, 3.05), against the
+/// `.pos` file and the counts of `run` (4, 5, 7 or 8). The pattern is `local_spp_rinex`. `shown`
+/// lists the systems that M4 needs. M5A and M5 run for the 3.05 file only. The reader sets the code
 /// selection and sorts the satellites, so the engine reads the files as `rnx2rtkp` does.
-fn check_spp_304(run: &SppRunRecord, systems: &[System], shown: &[System]) {
+fn check_spp_304(run: &SppRunRecord, nav_run: &NavRun, systems: &[System], shown: &[System]) {
     quiet_panics();
     let folder = common::local_testdata_dir();
     let record_file = local_file(&folder, LOCAL_RECORD);
     let record = read_local_record(&record_file, ZEDF9P_20261205, &ZEDF9P_20261205_COUNTS);
     let obs_file = local_file(&folder, &rinex3_obs_relative(ZEDF9P_20261205));
-    let nav_file = local_file(&folder, &rinex3_nav_relative(ZEDF9P_20261205));
+    let nav_file = local_file(&folder, &(nav_run.relative)(ZEDF9P_20261205));
     let obs = read_obs_file(obs_file);
     let Ok(obs) = obs else {
         panic!("M0 the observation file cannot be read");
@@ -1368,13 +1368,13 @@ fn check_spp_304(run: &SppRunRecord, systems: &[System], shown: &[System]) {
         "M0A P-S2 two epochs are not more than DTTOL apart"
     );
 
-    // The records of the file per system, in the order of the record (N08). The reader
+    // The records of the file per system, in the order of the record (N08 or N19). The reader
     // keeps no SBAS record (doc of `SppOptions::systems`).
     let in_record = |system: System| {
         let place = RECORD_SYSTEM_ORDER
             .iter()
             .position(|listed| *listed == system);
-        place.map_or(0, |place| record.count("N08")[place])
+        place.map_or(0, |place| record.count(nav_run.records_id)[place])
     };
     let kepler_records: u64 = RECORD_SYSTEM_ORDER
         .iter()
@@ -1403,11 +1403,36 @@ fn check_spp_304(run: &SppRunRecord, systems: &[System], shown: &[System]) {
             .all(|epoch| epoch.code_selection.is_some()),
         "M0F an epoch of the reader has no code selection"
     );
+    assert!(
+        nav.glonass_ephemerides()
+            .iter()
+            .all(|eph| eph.dtaun.is_some() == nav_run.glonass_dtaun),
+        "M0G a GLONASS record has dtaun against the version of the file"
+    );
 
     // M1 to M3: the rules S1 to S3 of `compare_spp_run` on the results of the engine.
     let results = convbin::run_spp(convbin::options_of(systems), &obs.epochs, &nav);
     let lines = local_pos_lines(&folder, run);
-    check_spp_rules(&results, &lines, &spp_counts(&record, run));
+    let counts = spp_counts(&record, run);
+    check_spp_rules(&results, &lines, &counts);
+
+    // M5A and M5 (D7 of RR-77), 3.05 file only: the rules S1 to S3 must fail for an engine
+    // that drops the GLONASS `dtaun`, so the data shows the `dtaun` path.
+    if nav_run.glonass_dtaun {
+        assert!(
+            rebuilt_store(&nav, true) == nav,
+            "M5A the rebuilt store is not the store of the reader"
+        );
+        let without = convbin::run_spp(
+            convbin::options_of(systems),
+            &obs.epochs,
+            &rebuilt_store(&nav, false),
+        );
+        assert!(
+            convbin::compare_spp_run(&without, &lines, &counts).is_err(),
+            "M5 the rules S1 to S3 pass without the GLONASS dtaun"
+        );
+    }
 
     // M4: a system counts as shown when a solution uses one of its satellites (D5).
     let is_shown = |system: System| {
@@ -1444,6 +1469,7 @@ fn check_spp_304(run: &SppRunRecord, systems: &[System], shown: &[System]) {
 fn local_spp_304_gre() {
     check_spp_304(
         &RUN_4,
+        &NAV_RUN_2,
         &convbin::RUN_4_SYSTEMS,
         &[System::Glonass, System::Galileo],
     );
@@ -1456,6 +1482,7 @@ fn local_spp_304_gre() {
 fn local_spp_304_all() {
     check_spp_304(
         &RUN_5,
+        &NAV_RUN_2,
         &convbin::RUN_5_SYSTEMS,
         &[System::Glonass, System::Galileo, System::BeiDou],
     );
@@ -1518,4 +1545,177 @@ fn local_live_inputs_304() {
         !log.ephemerides_of(System::BeiDou).is_empty(),
         "B3C the log has no BeiDou record"
     );
+}
+
+/// What differs between the navigation files that Link C reads (runs 2 and 6 of section 10
+/// of `testdata/reference/commands.txt`): the file, the id of the count of its records per
+/// system, and whether the GLONASS records of the file have `dtaun`.
+struct NavRun {
+    /// The navigation file, relative to the local folder.
+    relative: fn(&str) -> String,
+    /// The id of the count of the records per system (N08 or N19).
+    records_id: &'static str,
+    /// Whether the file has line 5 of the GLONASS record and so `dtaun`: version 3.05 and
+    /// later (`src/rinex.c:1352`, `:2989`).
+    glonass_dtaun: bool,
+}
+
+/// Run 2: the 3.04 navigation file, no `dtaun`.
+const NAV_RUN_2: NavRun = NavRun {
+    relative: rinex3_nav_relative,
+    records_id: "N08",
+    glonass_dtaun: false,
+};
+
+/// Run 6: the 3.05 navigation file, with `dtaun`.
+const NAV_RUN_6: NavRun = NavRun {
+    relative: local_record::rinex305_nav_relative,
+    records_id: "N19",
+    glonass_dtaun: true,
+};
+
+/// Run 7: `-sys G,R,E` on the 3.04 observation file and the 3.05 navigation file (the
+/// places in N11 and N12 follow the order of the runs 3, 4, 5, 7, 8).
+const RUN_7: SppRunRecord = SppRunRecord {
+    epochs_at: 1,
+    run_at: 3,
+    per_q_id: "N17",
+    pos_relative: local_record::spp_gre_305nav_pos_relative,
+};
+
+/// Run 8: `-sys G,R,E,J,C` on the 3.04 observation file and the 3.05 navigation file.
+const RUN_8: SppRunRecord = SppRunRecord {
+    epochs_at: 1,
+    run_at: 4,
+    per_q_id: "N18",
+    pos_relative: local_record::spp_all_305nav_pos_relative,
+};
+
+/// A copy of the store of the reader, made with `Navigation::new` and `insert_glonass`; with
+/// `keep_dtaun` false every GLONASS record has `dtaun` `None`, as in a file below 3.05 (C
+/// then takes 0 as the group delay, `src/pntpos.c:86`).
+fn rebuilt_store(nav: &Navigation, keep_dtaun: bool) -> Navigation {
+    let mut rebuilt = Navigation::new(nav.ephemerides().to_vec(), nav.klobuchar().copied());
+    for record in nav.glonass_ephemerides() {
+        let mut record = record.clone();
+        if !keep_dtaun {
+            record.dtaun = None;
+        }
+        rebuilt.insert_glonass(record);
+    }
+    rebuilt
+}
+
+/// Rules M0 to M5 for run 7 (`rnx2rtkp -p 0 -sys G,R,E` on the 3.04 observation file and the
+/// 3.05 navigation file of run 6): the shown systems are GLONASS and Galileo. The run differs
+/// from run 4 only in the GLONASS `dtaun` and health (section 10 of
+/// `testdata/reference/commands.txt`, "Runs 6 to 8").
+#[test]
+#[ignore = "local data (Q3)"]
+fn local_spp_305nav_gre() {
+    check_spp_304(
+        &RUN_7,
+        &NAV_RUN_6,
+        &convbin::RUN_4_SYSTEMS,
+        &[System::Glonass, System::Galileo],
+    );
+}
+
+/// Rules M0 to M5 for run 8 (`rnx2rtkp -p 0 -sys G,R,E,J,C` on the 3.04 observation file and
+/// the 3.05 navigation file): the shown systems are GLONASS, Galileo and BeiDou.
+#[test]
+#[ignore = "local data (Q3)"]
+fn local_spp_305nav_all() {
+    check_spp_304(
+        &RUN_8,
+        &NAV_RUN_6,
+        &convbin::RUN_5_SYSTEMS,
+        &[System::Glonass, System::Galileo, System::BeiDou],
+    );
+}
+
+/// Rules GF0 to GF4B (RR-77, bridge GF): the GLONASS events of the log against the GLONASS
+/// records of the 3.05 navigation file of run 6, read by `read_nav_file`. Each event pairs
+/// with the record of the same satellite and the same whole seconds of `toe` (GF1A to GF1E:
+/// the file has one record for each event, `src/convrnx.c:1132-1136`; the decoder `toe` is a
+/// multiple of 900 s in UTC, `src/rcvraw.c:967-969`, then `utc2gpst` at `:970`). Then
+/// `dtaun` equals the value that C reads back from its own print (GF2B, exact: derivation
+/// D6 of RR-77), the health is the one that the 3.05 writer keeps (GF3A,
+/// `glonass_file_svh`) and the decoder sets no bit above 3 (GF3B), and `sva` and `flags`
+/// are equal (GF4A, GF4B; `src/rinex.c:2991-2993`, `:1353`, `:1355`).
+#[test]
+#[ignore = "local data (Q3)"]
+fn local_glonass_305() {
+    quiet_panics();
+    let folder = common::local_testdata_dir();
+    let record_file = local_file(&folder, LOCAL_RECORD);
+    let record = read_local_record(&record_file, ZEDF9P_20261205, &ZEDF9P_20261205_COUNTS);
+    let log_file = local_file(&folder, &ubx_log_relative(ZEDF9P_20261205));
+    let nav_file = local_file(
+        &folder,
+        &local_record::rinex305_nav_relative(ZEDF9P_20261205),
+    );
+    let log_bytes = std::fs::read(log_file);
+    assert!(log_bytes.is_ok(), "GF0 the log can be read");
+    let log = convbin::decode_ubx_log(&log_bytes.unwrap_or_default());
+    let nav = read_nav_file(nav_file);
+    let Ok(nav) = nav else {
+        panic!("GF0 the navigation file cannot be read");
+    };
+    assert!(
+        record.count("N19") == record.count("N08"),
+        "GF0A the 3.05 file has other record counts than the 3.04 file"
+    );
+
+    let events = log.glonass_ephemerides();
+    assert!(!events.is_empty(), "GF1 the log has no GLONASS event");
+    let place = RECORD_SYSTEM_ORDER
+        .iter()
+        .position(|listed| *listed == System::Glonass);
+    let in_file = place.map_or(0, |place| record.count("N19")[place]);
+    assert!(
+        as_record_count(events.len()) == in_file,
+        "GF1A the number of GLONASS events is not the number of R records of the file"
+    );
+    assert!(
+        nav.glonass_ephemerides().len() == events.len(),
+        "GF1B the reader does not keep every GLONASS record"
+    );
+    let owned: Vec<GlonassEphemeris> = events.iter().map(|eph| (*eph).clone()).collect();
+    assert!(
+        convbin::unique_glonass_toe(&owned),
+        "GF1C two GLONASS events have the same satellite and the same toe"
+    );
+    assert!(
+        convbin::unique_glonass_toe(nav.glonass_ephemerides()),
+        "GF1D two GLONASS records of the file have the same satellite and the same toe"
+    );
+
+    for eph in &events {
+        let found = nav
+            .glonass_ephemerides()
+            .iter()
+            .find(|rec| rec.satellite == eph.satellite && rec.toe.secs() == eph.toe.secs());
+        let Some(rec) = found else {
+            panic!("GF1E a GLONASS event has no record with its satellite and toe");
+        };
+        let Some(dtaun) = eph.dtaun else {
+            panic!("GF2A a GLONASS event has no dtaun");
+        };
+        assert!(
+            rec.dtaun == Some(convbin::c_round_nav(dtaun, convbin::NAV_DIGITS)),
+            "GF2B the dtaun of the file is not the printed dtaun of the event"
+        );
+        let kept = glonass_file_svh(eph.svh, convbin::RINEX_VERSION_305);
+        assert!(
+            rec.svh == kept,
+            "GF3A the health of the file is not the health that the 3.05 writer keeps"
+        );
+        assert!(
+            kept == eph.svh,
+            "GF3B the 3.05 file loses a health bit of the event"
+        );
+        assert!(rec.sva == eph.sva, "GF4A the accuracy index sva");
+        assert!(rec.flags == eph.flags, "GF4B the status flags");
+    }
 }

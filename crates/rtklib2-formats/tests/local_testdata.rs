@@ -422,11 +422,11 @@ fn record_reader_read_panics_with_p1_for_bytes_that_are_not_utf8() {
     assert!(!text.contains("bytes: ["), "{text}");
 }
 
-/// The files of a data set: 9 paths from the repository root, named from the set name,
+/// The files of a data set: 12 paths from the repository root, named from the set name,
 /// in strictly rising byte order (rule P8), as section 10 of
 /// `testdata/reference/commands.txt` lists them.
 #[test]
-fn record_reader_data_set_files_are_nine_paths_in_byte_order() {
+fn record_reader_data_set_files_are_twelve_paths_in_byte_order() {
     let files = local_record::data_set_files("s1");
     assert_eq!(
         files,
@@ -438,6 +438,9 @@ fn record_reader_data_set_files_are_nine_paths_in_byte_order() {
             "testdata-local/reference/s1_304.obs",
             "testdata-local/reference/s1_304_spp_all.pos",
             "testdata-local/reference/s1_304_spp_gre.pos",
+            "testdata-local/reference/s1_305.nav",
+            "testdata-local/reference/s1_305nav_spp_all.pos",
+            "testdata-local/reference/s1_305nav_spp_gre.pos",
             "testdata-local/reference/s1_spp_gps.pos",
             "testdata-local/ubx/s1.ubx",
         ]
@@ -454,8 +457,9 @@ fn record_reader_data_set_files_are_nine_paths_in_byte_order() {
     );
 }
 
-/// The table of the data set `zedf9p_20261205` has the 16 ids with the number of
-/// values of RR-26 comment 19211, NB2 (a table of the record, not a number of a file).
+/// The table of the data set `zedf9p_20261205` has the 19 ids with the number of
+/// values of RR-26 comment 19211, NB2, and of RR-77 (a table of the record, not a number
+/// of a file).
 #[test]
 fn record_reader_table_of_the_first_data_set() {
     assert_eq!(local_record::ZEDF9P_20261205, "zedf9p_20261205");
@@ -465,12 +469,15 @@ fn record_reader_table_of_the_first_data_set() {
         assert_eq!(*id, format!("N{:02}", index + 1));
     }
     let sizes: Vec<usize> = table.iter().map(|(_, n)| *n).collect();
-    assert_eq!(sizes, [2, 7, 7, 1, 7, 2, 2, 7, 2, 9, 3, 3, 7, 7, 7, 3]);
+    assert_eq!(
+        sizes,
+        [2, 7, 7, 1, 7, 2, 2, 7, 2, 9, 5, 5, 7, 7, 7, 3, 7, 7, 7]
+    );
 }
 
 /// The named path helpers of a data set give the file names of section 10 of
-/// `testdata/reference/commands.txt` (the variables `F`, `P3`, `P4` and `P5` and the log
-/// `testdata-local/ubx/<name>.ubx` of its script), written here by hand for the made-up
+/// `testdata/reference/commands.txt` (the variables `F`, `P3`, `P4`, `P5`, `P7` and `P8`
+/// and the log `testdata-local/ubx/<name>.ubx` of its script), written here by hand for the made-up
 /// set `s1`.
 #[test]
 fn record_reader_path_helpers_name_the_files_of_section_10() {
@@ -500,6 +507,18 @@ fn record_reader_path_helpers_name_the_files_of_section_10() {
     assert_eq!(
         local_record::spp_gps_pos_relative("s1"),
         "reference/s1_spp_gps.pos"
+    );
+    assert_eq!(
+        local_record::rinex305_nav_relative("s1"),
+        "reference/s1_305.nav"
+    );
+    assert_eq!(
+        local_record::spp_gre_305nav_pos_relative("s1"),
+        "reference/s1_305nav_spp_gre.pos"
+    );
+    assert_eq!(
+        local_record::spp_all_305nav_pos_relative("s1"),
+        "reference/s1_305nav_spp_all.pos"
     );
 }
 
