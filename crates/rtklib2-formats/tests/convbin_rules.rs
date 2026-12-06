@@ -711,8 +711,9 @@ fn rawx_payload(tow: f64, week: u16) -> Vec<u8> {
 /// Source for the layout: 3.17.6 (RAWX) and 3.17.9.1 (SFRBX). The log has bytes that are
 /// no frame, a GLONASS SFRBX with 0 words before the first epoch (a decoder error, as C
 /// returns -1 for fewer than 4 words, `src/rcv/ublox.c:1119-1122`; `decode_ubx_log` skips
-/// it, so no navigation event and none before the first epoch), a RAWX of week 0 (no epoch), a frame with a bad checksum (skipped) and two RAWX with no
-/// measurement (two epochs, no satellite, in log order).
+/// it, so no navigation event and none before the first epoch), a RAWX of week 0 (no
+/// epoch), a frame with a bad checksum (skipped) and two RAWX with no measurement (two
+/// epochs, no satellite, in log order).
 #[test]
 fn decode_ubx_log_keeps_the_epochs_in_log_order() {
     let mut log = vec![0x00, 0xb5, 0x01];

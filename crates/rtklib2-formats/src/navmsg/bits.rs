@@ -5,7 +5,9 @@
 //! The functions are the owner of the bit access of all navigation message decoders
 //! (GPS LNAV and GLONASS now, RTCM 3 later). They port `getbitu` (`src/rtkcmn.c:848`),
 //! `getbits` (`src/rtkcmn.c:855`), `setbitu` (`src/rtkcmn.c:869`) and the
-//! sign-magnitude reader `getbitg` (`src/rcvraw.c:110-114`) of the reference commit.
+//! sign-magnitude reader `getbitg` (`src/rcvraw.c:110-114`) of the reference commit. It
+//! also owns the exact power of two `p2_neg` and the moving reader `Cursor` that the
+//! decoders use for the index `i` of the C code.
 //!
 //! Known difference from C: the C functions read and write outside the buffer when
 //! the position is too large and take `int` arguments; these functions give `None`
@@ -75,6 +77,54 @@ pub(crate) fn get_bitg(buff: &[u8], pos: usize, len: usize) -> Option<f64> {
     let magnitude = f64::from(get_bitu(buff, pos.checked_add(1)?, len - 1)?);
     let negative = get_bitu(buff, pos, 1)? == 1;
     Some(if negative { -magnitude } else { magnitude })
+}
+
+/// Power of two, `2^-n`. The C code has a decimal literal of each factor (`P2_5` and so on,
+/// `src/rtklib.h:534-557`; `P2P11` and so on, `src/rcvraw.c:64-68`); the factor here is the
+/// exact power. The decoders name the literals of C that are not exact in their module
+/// documentation (differences from C).
+pub(crate) const fn p2_neg(n: u32) -> f64 {
+    1.0 / (1_u64 << n) as f64
+}
+
+/// A reader of bit fields that moves forward, as the index `i` of the C decoders. A field
+/// that is not inside the buffer gives `None`, as the functions above.
+pub(crate) struct Cursor<'a> {
+    buff: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    /// A reader that starts at the bit position `pos`.
+    pub(crate) fn at(buff: &'a [u8], pos: usize) -> Cursor<'a> {
+        Cursor { buff, pos }
+    }
+
+    /// Unsigned field of `len` bits.
+    pub(crate) fn unsigned(&mut self, len: usize) -> Option<u32> {
+        let value = get_bitu(self.buff, self.pos, len)?;
+        self.pos += len;
+        Some(value)
+    }
+
+    /// Signed (two's complement) field of `len` bits.
+    pub(crate) fn signed(&mut self, len: usize) -> Option<i32> {
+        let value = get_bits(self.buff, self.pos, len)?;
+        self.pos += len;
+        Some(value)
+    }
+
+    /// Sign-magnitude field of `len` bits.
+    pub(crate) fn sign_magnitude(&mut self, len: usize) -> Option<f64> {
+        let value = get_bitg(self.buff, self.pos, len)?;
+        self.pos += len;
+        Some(value)
+    }
+
+    /// Skips `len` bits.
+    pub(crate) fn skip(&mut self, len: usize) {
+        self.pos += len;
+    }
 }
 
 /// Writes the low `len` bits of `data` at the bit position `pos`.
@@ -360,6 +410,38 @@ mod tests {
         assert_eq!(get_bitg(&BUFF, 80, 1), None);
         assert_eq!(get_bitg(&BUFF, usize::MAX, 2), None);
         assert_eq!(get_bitg(&[], 0, 1), None);
+    }
+
+    /// The cursor moves by the width of each field, also over a skip. The patterns are
+    /// those of `BUFF`: byte 0 is 1000 0001, byte 1 is 0111 1110.
+    #[test]
+    fn cursor_moves_forward() {
+        let mut c = Cursor::at(&BUFF, 0);
+        assert_eq!(c.unsigned(4), Some(0b1000));
+        assert_eq!(c.signed(4), Some(1));
+        c.skip(1);
+        // bits 9..12 of the buffer: 1111 (two's complement, -1)
+        assert_eq!(c.signed(4), Some(-1));
+        // bits 13..16: 1, 1, 0 (end of byte 1) and 1 (first bit of byte 2): 1101, the sign
+        // 1 and the size 0b101, so -5
+        assert_eq!(c.sign_magnitude(4), Some(-5.0));
+        // the next field starts at bit 17
+        assert_eq!(c.unsigned(2), Some(0b11));
+        // a field that is not inside the buffer gives None
+        let mut c = Cursor::at(&BUFF, 79);
+        assert_eq!(c.unsigned(2), None);
+        assert_eq!(Cursor::at(&BUFF, 0).sign_magnitude(0), None);
+    }
+
+    #[test]
+    fn exact_powers_of_two() {
+        assert_eq!(p2_neg(0), 1.0);
+        assert_eq!(p2_neg(1), 0.5);
+        assert_eq!(p2_neg(10), 1.0 / 1024.0);
+        assert_eq!(
+            p2_neg(40) * f64::from(1_u32 << 20) * f64::from(1_u32 << 20),
+            1.0
+        );
     }
 
     #[test]

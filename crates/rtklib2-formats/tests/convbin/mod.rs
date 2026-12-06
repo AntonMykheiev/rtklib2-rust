@@ -1033,12 +1033,15 @@ pub fn nav_value_matches(x: f64, p: &NavValue, digits: i32) -> bool {
     (x - p.value).abs() <= PRINT_BOUND_FACTOR * 10f64.powi(p.exponent - digits)
 }
 
-/// One record of the navigation file.
+/// One record of a navigation file. GPS: 29 values (template (f)), `prn` the PRN, `toc`
+/// the time of clock. GLONASS: 15 values (template (g)), `prn` the slot, `toc` the time of
+/// ephemeris in UTC (`src/rinex.c:2953-2958`).
 pub struct RecordText {
     pub prn: u8,
-    /// Year (4 digits), month, day, hour, minute, second of `toc`.
+    /// Year (4 digits), month, day, hour, minute, second of the time on line 1 (`toc` of
+    /// GPS, the time of ephemeris in UTC for GLONASS).
     pub toc: [f64; 6],
-    /// The 29 values in the order of template (f).
+    /// The values in the order of template (f) (29 values) or (g) (15 values).
     pub values: Vec<NavValue>,
 }
 
@@ -1149,7 +1152,11 @@ struct NavHeader {
 /// Rule F4: line 1 of a record (template (f), `src/rinex.c:2808-2809`): the PRN in
 /// columns 1 and 2, a blank, the time of clock in columns 4 to 22 split at blanks (a year
 /// below 80 is 20yy, `src/rtkcmn.c:1610`), then 3 values.
-fn parse_record_line_1(line: &str, number: usize) -> Result<RecordText, String> {
+fn parse_record_line_1(
+    line: &str,
+    number: usize,
+    value_count: usize,
+) -> Result<RecordText, String> {
     if line.len() <= NAV_TOC_END {
         return Err(fail("F4", number, "the first line is short"));
     }
@@ -1189,7 +1196,7 @@ fn parse_record_line_1(line: &str, number: usize) -> Result<RecordText, String> 
     toc[0] = year_of_two_digits(toc[0]);
     let values = parse_nav_tokens(
         &line[NAV_TOC_END..],
-        NAV_VALUES_PER_LINE[0],
+        value_count,
         "F4",
         number,
         [
@@ -1262,7 +1269,7 @@ fn parse_nav_records(
     let mut records = Vec::new();
     for (record_index, record) in body.chunks_exact(record_lines).enumerate() {
         let first_number = header_end + record_index * record_lines + 1;
-        let mut parsed = parse_record_line_1(record[0], first_number)?;
+        let mut parsed = parse_record_line_1(record[0], first_number, values_per_line[0])?;
         for (offset, line) in record.iter().enumerate().skip(1) {
             let values = parse_record_line(line, first_number + offset, values_per_line[offset])?;
             parsed.values.extend(values);
@@ -1316,7 +1323,7 @@ pub fn gnav_tof_value(tof: Time) -> f64 {
 
 /// Parses a RINEX 2.11 GLONASS navigation file as convbin writes it (template (g) of
 /// section 10 of `testdata/reference/commands.txt`; `src/rinex.c:2903-2931` and
-/// `src/rinex.c:2939-2987`), with the rules V1 and F3 to F5 of `parse_nav_211`. The file
+/// `src/rinex.c:2939-2987`), with the rules V1 and F2 to F5 of `parse_nav_211` (F2 is an ION line, which this file does not have). The file
 /// has no ION line, and the parser takes no other header line into account.
 pub fn parse_gnav_211(text: &str) -> Result<GnavText, String> {
     let lines = split_lines(text)?;
@@ -1400,7 +1407,7 @@ pub fn read_nav_211(path: &Path) -> NavText {
 }
 
 /// Reads and parses a 2.11 GLONASS navigation file. Panics as `read_nav_211` does, with
-/// the rule ids V1 and F3 to F5 on lines of their own.
+/// the rule ids V1 and F2 to F5 on lines of their own.
 pub fn read_gnav_211(path: &Path) -> GnavText {
     let bytes = read_bytes(path, "GLONASS navigation file");
     let text = ascii_text(bytes, path, "GLONASS navigation file");

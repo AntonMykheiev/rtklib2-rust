@@ -498,7 +498,10 @@ fn local_glonass_records() {
     assert!(!early_glonass, "G0 a GLONASS event before the first epoch");
 
     // G1 the number of records and of lines left, against the record and the log. The
-    // set must have records, so the loop below cannot pass on an empty set.
+    // set must have records, so the loop below cannot pass on an empty set. G1B and G1D
+    // check the parser and the file against the record script, which takes both counts
+    // from the same body lines (`testdata/reference/commands.txt`, N07: lines divided by
+    // 4 and lines modulo 4); G1C is the check of the decoder.
     assert!(record.count("N07")[0] > 0, "G1 the file has no records");
     assert!(
         as_record_count(gnav.records.len()) == record.count("N07")[0],

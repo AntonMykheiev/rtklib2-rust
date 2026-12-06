@@ -16,7 +16,9 @@
 //! `svId` 255 (`src/rcv/ublox.c:1206-1208`). This decoder gives `Ok(None)` for
 //! all of them: the message is well formed and has no navigation result. The same
 //! holds for a subframe id outside 1 to 5, where C returns -1
-//! (`src/rcv/ublox.c:909-912`). An error is given only for a malformed message: a
+//! (`src/rcv/ublox.c:909-912`), and for a GLONASS string with a wrong Hamming code or a
+//! string number outside 1 to 15 (`src/rcv/ublox.c:1127-1135`, KG2 of
+//! [`navmsg::glonass`]). An error is given only for a malformed message: a
 //! wrong payload size, fewer than 10 words for a GPS satellite (C: -1 too,
 //! `src/rcv/ublox.c:897-900`), or fewer than 4 words for a GLONASS satellite (C: -1
 //! too, `src/rcv/ublox.c:1119-1122`). GLONASS goes to `decode_gnav` with
@@ -151,7 +153,9 @@ impl SfrbxDecoder {
     ///
     /// Gives `Ok(None)` for a system other than GPS and GLONASS, for a satellite that the
     /// library has no number for (for example GLONASS `svId` 255), and when the
-    /// subframe or string gives no new result. Gives [`Error::Ubx`] for a GPS satellite
+    /// subframe or string gives no new result, also for a GLONASS string with a wrong
+    /// Hamming code or a string number outside 1 to 15 (`src/rcv/ublox.c:1127-1135`, where
+    /// C returns -1; KG2 of [`navmsg::glonass`](crate::navmsg::glonass)). Gives [`Error::Ubx`] for a GPS satellite
     /// with fewer than 10 words (C: `raw->len<48+off`, `src/rcv/ublox.c:897-900`) and for
     /// a GLONASS satellite with fewer than 4 words (C: `raw->len<24+off`,
     /// `src/rcv/ublox.c:1119-1122`); more words are ignored.
@@ -317,7 +321,7 @@ mod tests {
     /// `Ok(None)`: QZSS (5), GLONASS `svId` 255 (`src/rcv/ublox.c:1206-1208`) and 28
     /// (C `satno` gives 0, `src/rcv/ublox.c:1205`), Galileo (2), BeiDou (3), SBAS (1), an
     /// unknown `gnssId` 9 and a GPS `svId` 0 or 33 (also `satno` 0). No error even for 2
-    /// words: the satellite check comes before the length check (C 1205-1211 before
+    /// words: the satellite check comes before the length check (`src/rcv/ublox.c:1205-1211` before
     /// `src/rcv/ublox.c:1119`).
     #[test]
     fn other_systems_and_bad_satellites_give_none() {

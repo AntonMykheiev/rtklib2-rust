@@ -26,7 +26,7 @@
 //! The source of every bit position, scale factor and time rule is the C code at the
 //! reference commit. The GLONASS interface control document, edition 5.1 (2008), Table
 //! 4.5 (scale factors), Table 4.6 (the bits of the strings) and Table 4.13 (the Hamming
-//! code), agrees with it for every field (task RR-30, checked by the planner). The
+//! code), agrees with it for every field: the planner and the reviewer of task RR-30 compared them with the C lines, and the implementer compared the layout of the test encoder with the pages of the PDF (see the test module). The
 //! u-blox document UBX-22008968 R01 (3.17.9.1) does not describe the layout of the
 //! words or the frame id: C is the only source for them.
 //!
@@ -48,10 +48,11 @@
 //!   text. All other scale factors are the same numbers as in C (`P2_11`, `P2_20` and
 //!   `P2_30` are exact, `src/rtklib.h:536`, `540` and `546`).
 //! - KG2: a string with a wrong Hamming code or a string number outside 1 to 15 gives
-//!   `None` here. C returns -1, an error (`src/rcv/ublox.c:1127-1135`). The same holds
-//!   for the other reasons that give no record: the string numbers 1 to 4 are not all
-//!   there, the slot is not a GLONASS satellite or not the satellite of the message, and
-//!   an `iode` that is not new (C returns 0 for these, `src/rcv/ublox.c:1147-1154`).
+//!   `None` here. C returns -1, an error (`src/rcv/ublox.c:1127-1135`). The other
+//!   reasons that give no record (the string numbers 1 to 4 are not all there, the slot
+//!   is not a GLONASS satellite or not the satellite of the message, an `iode` that is
+//!   not new) are no difference: C returns 0 there (`src/rcv/ublox.c:1147-1154`), which
+//!   is no error, and this decoder gives `None` as C gives no record.
 //! - KG3: the UTC parameters of the string 5 are not read (C
 //!   `src/rcv/ublox.c:1160-1164`): no type of the library holds them.
 //! - KG4: a time before 1980 follows the floor division of `Time::to_gps_week` of
@@ -83,7 +84,7 @@ use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::time::Time;
 
 use super::NavEvent;
-use super::bits::{get_bitg, get_bitu};
+use super::bits::{Cursor, get_bitu, p2_neg};
 
 /// Number of words of a string (C: `raw->len<24+off`, 4 words of 4 bytes,
 /// `src/rcv/ublox.c:1119` and the loop `i<4`, `src/rcv/ublox.c:1123`).
@@ -114,6 +115,10 @@ const FRAME_ID_AT: usize = 12;
 /// Number of bytes of the frame id (C: `memcpy(fid,buff+12,2)`,
 /// `src/rcv/ublox.c:1140`).
 const FRAME_ID_BYTES: usize = 2;
+
+/// The decoder of the fields starts at the bit position 1, after the idle bit 85 of the
+/// string (C: `int i=1`, `src/rcvraw.c:905`).
+const FIRST_BIT: usize = 1;
 
 /// Bit position of the string number (C: `getbitu(buff,1,4)`, `src/rcv/ublox.c:1131`).
 const STRING_NO_AT: usize = 1;
@@ -167,13 +172,6 @@ const MASK_HAMMING: [[u8; HAMMING_BYTES]; HAMMING_SUMS] = [
         0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF8,
     ],
 ];
-
-/// Power of two, `2^-n`. The scale factors of C are decimal literals (`P2_11` and so
-/// on, `src/rtklib.h:536-553`); the factor here is the exact power, see the module
-/// documentation (KG1) for the one literal of C that is not.
-const fn p2_neg(n: u32) -> f64 {
-    1.0 / (1_u64 << n) as f64
-}
 
 /// Scale of a position (C: `P2_11`, `src/rtklib.h:536`).
 const SCALE_POS: f64 = p2_neg(11);
@@ -332,33 +330,6 @@ fn test_glostr(buff: &[u8; STRING_BYTES]) -> bool {
     ones == 0 || (ones == HAMMING_ONE_CHECK_BIT_SUMS && last)
 }
 
-/// A reader of bit fields that moves forward, as the index `i` of the C code.
-struct Cursor<'a> {
-    buff: &'a [u8],
-    pos: usize,
-}
-
-impl Cursor<'_> {
-    /// Unsigned field of `len` bits.
-    fn unsigned(&mut self, len: usize) -> Option<u32> {
-        let value = get_bitu(self.buff, self.pos, len)?;
-        self.pos += len;
-        Some(value)
-    }
-
-    /// Sign-magnitude field of `len` bits.
-    fn sign_magnitude(&mut self, len: usize) -> Option<f64> {
-        let value = get_bitg(self.buff, self.pos, len)?;
-        self.pos += len;
-        Some(value)
-    }
-
-    /// Skips `len` bits.
-    fn skip(&mut self, len: usize) {
-        self.pos += len;
-    }
-}
-
 /// The time of a time of day `secs` (UTC, from the day start `tow` of the week `week`),
 /// moved by a day so that it lies within half a day of the receiver time of day `tod`.
 ///
@@ -380,11 +351,8 @@ fn day_time(week: i32, tow: f64, tod: f64, secs: f64) -> Option<Time> {
 /// GLONASS satellite (`src/rcvraw.c:953-956`). `channel` is 0 (C: `geph_glo.frq=0`,
 /// `src/rcvraw.c:957`); the caller sets it.
 fn decode_ephemeris(strings: &[u8; STORED_STRINGS_BYTES], time: Time) -> Option<GlonassEphemeris> {
-    let mut c = Cursor {
-        buff: strings,
-        pos: 1,
-    };
-    // String 1, C lines 910-917.
+    let mut c = Cursor::at(strings, FIRST_BIT);
+    // String 1, `src/rcvraw.c:910-917`.
     let frn1 = c.unsigned(4)?;
     c.skip(2);
     let p1 = c.unsigned(2)?;
@@ -395,7 +363,7 @@ fn decode_ephemeris(strings: &[u8; STORED_STRINGS_BYTES], time: Time) -> Option<
     let acc_x = c.sign_magnitude(5)? * SCALE_ACC * KM_TO_M;
     let pos_x = c.sign_magnitude(27)? * SCALE_POS * KM_TO_M;
     c.skip(4);
-    // String 2, C lines 920-926. Of the three bits of Bn only the first is read.
+    // String 2, `src/rcvraw.c:920-926`. Of the three bits of Bn only the first is read.
     let frn2 = c.unsigned(4)?;
     let bn = c.unsigned(1)?;
     c.skip(2);
@@ -406,7 +374,7 @@ fn decode_ephemeris(strings: &[u8; STORED_STRINGS_BYTES], time: Time) -> Option<
     let acc_y = c.sign_magnitude(5)? * SCALE_ACC * KM_TO_M;
     let pos_y = c.sign_magnitude(27)? * SCALE_POS * KM_TO_M;
     c.skip(4);
-    // String 3, C lines 929-936.
+    // String 3, `src/rcvraw.c:929-936`.
     let frn3 = c.unsigned(4)?;
     let p3 = c.unsigned(1)?;
     let gamn = c.sign_magnitude(11)? * SCALE_GAMN;
@@ -417,7 +385,7 @@ fn decode_ephemeris(strings: &[u8; STORED_STRINGS_BYTES], time: Time) -> Option<
     let acc_z = c.sign_magnitude(5)? * SCALE_ACC * KM_TO_M;
     let pos_z = c.sign_magnitude(27)? * SCALE_POS * KM_TO_M;
     c.skip(4);
-    // String 4, C lines 939-947. The day number NT (11 bits, C line 945) is read by C and
+    // String 4, `src/rcvraw.c:939-947`. The day number NT (11 bits, `src/rcvraw.c:945`) is read by C and
     // not used.
     let frn4 = c.unsigned(4)?;
     let taun = c.sign_magnitude(22)? * SCALE_ACC;
@@ -426,7 +394,7 @@ fn decode_ephemeris(strings: &[u8; STORED_STRINGS_BYTES], time: Time) -> Option<
     c.skip(14);
     let p4 = c.unsigned(1)?;
     let sva = c.unsigned(4)?;
-    // 3 bits skipped, then the 11 bits of NT (C line 944-945).
+    // 3 bits skipped, then the 11 bits of NT (`src/rcvraw.c:944-945`).
     c.skip(3 + 11);
     let slot = c.unsigned(5)?;
     let m = c.unsigned(2)?;
@@ -434,7 +402,7 @@ fn decode_ephemeris(strings: &[u8; STORED_STRINGS_BYTES], time: Time) -> Option<
         return None;
     }
     let satellite = Satellite::new(System::Glonass, u8::try_from(slot).ok()?).ok()?;
-    // Times, C lines 961-970.
+    // Times, `src/rcvraw.c:961-970`.
     let (week, utc_tow) = time.gps_to_utc().to_gps_week();
     let tod = utc_tow % DAY_SECS;
     let tow = utc_tow - tod;
@@ -447,11 +415,11 @@ fn decode_ephemeris(strings: &[u8; STORED_STRINGS_BYTES], time: Time) -> Option<
         satellite,
         iode: i32::try_from(tb).ok()?,
         channel: 0,
-        // C line 959: `(ln << 3) | Bn`.
+        // `src/rcvraw.c:959`: `(ln << 3) | Bn`.
         svh: (ln << 3) | bn,
         sva: Some(i32::try_from(sva).ok()?),
         age: i32::try_from(age).ok()?,
-        // C line 960.
+        // `src/rcvraw.c:960`.
         flags: Some(
             i32::try_from((m << 7) | (p4 << 6) | (p3 << 5) | (p2 << 4) | (p1 << 2) | p).ok()?,
         ),
@@ -469,10 +437,15 @@ fn decode_ephemeris(strings: &[u8; STORED_STRINGS_BYTES], time: Time) -> Option<
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    // The receiver time of most tests: 2026-12-05 12:00:00 GPS time.
+    use crate::navmsg::gps_lnav::tests::now;
 
-    // The test strings are made by an encoder that is written here from the GLONASS
-    // interface control document, edition 5.1 (2008), not from the C positions or the C
-    // mask table:
+    // The test strings are made by an encoder with the layout of the GLONASS interface
+    // control document, edition 5.1 (2008). The index lists and the bit ranges below were
+    // first written down from memory, then compared one by one with the document (the
+    // PDF named in the task record, read as page images, 2026-12-06), and every entry is
+    // equal: Table 4.5 on pages 33 and 34 of the PDF, Table 4.6 on page 35, Table 4.13 on
+    // pages 42 and 43. The encoder does not use the C positions or the C mask table:
     //
     // - Table 4.6 gives the bits of each field of the strings 1 to 4 (bit 85 is the
     //   first bit of a string, bit 1 the last one);
@@ -752,12 +725,6 @@ pub(crate) mod tests {
 
     const FRAME: [u8; 2] = [0x5A, 0xC3];
     const OTHER_FRAME: [u8; 2] = [0xA5, 0x3C];
-
-    /// The receiver time of most tests (the `now()` of the GPS tests): 2026-12-05
-    /// 12:00:00 GPS time.
-    pub(crate) fn now() -> Time {
-        Time::from_calendar([2026.0, 12.0, 5.0, 12.0, 0.0, 0.0]).unwrap()
-    }
 
     fn sat(slot: u8) -> Satellite {
         Satellite::new(System::Glonass, slot).unwrap()
@@ -1314,23 +1281,42 @@ pub(crate) mod tests {
         assert_eq!(eph.position[0], sm(raw_b().pos[0], 11) * 1E3);
     }
 
-    /// The numbers 5 and 15 are accepted and give `None`.
+    /// The numbers 5 to 15 are accepted: they give `None`, they check the frame id, and
+    /// they do not clear the strings 1 to 4 of the same frame (`src/rcv/ublox.c:1131-1142`).
+    /// (a) The strings 1 to 3, a string 15 of another frame, then the string 4 of the first
+    /// frame: the accepted string 15 cleared the strings (`src/rcv/ublox.c:1136-1141`) and
+    /// the string 4 gives `None`. With the largest number 14 the string 15 would be
+    /// dropped before the check and the string 4 would give the event.
+    /// (b) The strings 1 to 3, the strings 5 to 15 of the same frame, then the string 4:
+    /// the event.
     #[test]
-    fn string_numbers_5_to_15_give_none() {
+    fn string_numbers_5_to_15_are_accepted() {
         let all = strings(&raw_b());
-        let mut nav = GlonassNav::new();
-        for number in 5..=15 {
+        let numbered = |number| {
             let mut s = Str::new();
             s.put(84, 4, number);
             s.hamming();
-            assert_eq!(
-                nav.push(sat(5), &words(&s.buffer(FRAME, 0)), 0, now()),
-                None
-            );
+            s
+        };
+        let push = |nav: &mut GlonassNav, s: &Str, frame| {
+            nav.push(sat(5), &words(&s.buffer(frame, 0)), 0, now())
+        };
+        let mut nav = GlonassNav::new();
+        for s in &all[..3] {
+            assert_eq!(push(&mut nav, s, FRAME), None);
         }
-        // the strings 5 to 15 keep the strings 1 to 4: the record is still made
-        let results = push_all(&mut nav, sat(5), &all, FRAME, now());
-        assert!(gives_event(&results));
+        assert_eq!(push(&mut nav, &numbered(15), OTHER_FRAME), None);
+        assert_eq!(push(&mut nav, &all[3], FRAME), None);
+        // (b)
+        let mut nav = GlonassNav::new();
+        for s in &all[..3] {
+            assert_eq!(push(&mut nav, s, FRAME), None);
+        }
+        for number in 5..=15 {
+            assert_eq!(push(&mut nav, &numbered(number), FRAME), None);
+        }
+        let last = push(&mut nav, &all[3], FRAME);
+        assert!(matches!(last, Some(NavEvent::GlonassEphemeris(_))));
     }
 
     // ---- A8: slot ----------------------------------------------------------------------
