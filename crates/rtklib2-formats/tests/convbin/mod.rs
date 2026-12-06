@@ -4,11 +4,10 @@
 //! (`reference/RTKLIB-EX`, commit 62d4677). A C line is cited as `<path>.c:<n>`.
 //!
 //! The ports here are the oracle of the local tests `local_observations` and
-//! `local_navigation`. They do not
-//! call the code under test for a rule: `c_slot` does not call `c_keeps` of
-//! `src/ubx/rawx.rs`, and the file parser does not use the RINEX readers of the
-//! library (the observation reader joins the types into codes, so it loses which field
-//! is blank, and RR-53 is changing it).
+//! `local_navigation`. They do not call the code under test for a rule: `c_slot` does
+//! not call `c_keeps` of `src/ubx/rawx.rs`, and the file parser does not use the RINEX
+//! readers of the library (the observation reader joins the types into codes, so it
+//! loses which field is blank, and RR-53 is changing it).
 //!
 //! This module never prints anything. The types of this module derive no `Debug`, and
 //! an error text names a rule id (V1 to V7 for the observation file, V1 and F2 to F5 for
@@ -35,6 +34,20 @@
 //!
 //! A time mark record in the file would fail the rules V4 or V5 of the parser, so it
 //! cannot pass unseen.
+//!
+//! # The navigation file: what is not ported or differs
+//!
+//! * When the digits of a value round up to 10^n, `outnavf_n` prints n+1 digits with the
+//!   old exponent (`src/rinex.c:2598-2601`), so the text, and the value that C reads
+//!   back, are 10 times too small. `c_nav_text` ports this and `parse_nav_value` reads
+//!   it as written. `nav_value_matches` does not model it: such a value (it needs 12
+//!   leading nines for an ephemeris value) fails the check N2 or N3 loudly.
+//! * The header lines of `out_time` and `out_leaps` are written only with `-ot` and `-ol`
+//!   (`src/rinex.c:2673`, `src/rinex.c:2706`). Run 1 gives neither, and the parser skips
+//!   every header line that is not an ION line or `END OF HEADER`.
+//! * The label of an ION line follows the values and 10 blanks (`src/rinex.c:2623`), so
+//!   its column is 61 only when no value has more than 4 digits. The parser finds the
+//!   label by the end of the line (`parse_nav_header`).
 
 // Each test crate uses a part of this module.
 #![allow(dead_code)]
@@ -854,7 +867,7 @@ pub fn parse_obs_211(text: &str) -> Result<ObsText, String> {
 /// The letter before the exponent of a navigation value: `NAVEXP` (`src/rinex.c:126`).
 const NAV_EXPONENT_LETTER: char = 'D';
 /// Digits of the exponent of a navigation value: `%+03.0f` is a sign and 2 digits
-/// (`src/rinex.c:2601`).
+/// (`src/rinex.c:2600`).
 const NAV_EXPONENT_DIGITS: usize = 2;
 /// Significant digits of an ephemeris value: `outnavf` calls `outnavf_n` with 12
 /// (`src/rinex.c:2605`).
@@ -886,6 +899,8 @@ const _: () = {
 };
 /// Values on an ION line of the 2.11 header: `j<4` (`src/rinex.c:2619`).
 const ION_VALUES_PER_LINE: usize = 4;
+/// Blanks between the last ION value and the label: `%*s` of width 10 (`src/rinex.c:2623`).
+const ION_LABEL_GAP: usize = 10;
 /// The label of the alpha line and of the beta line (`src/rinex.c:2610`).
 const ION_ALPHA_LABEL: &str = "ION ALPHA";
 const ION_BETA_LABEL: &str = "ION BETA";
@@ -967,7 +982,18 @@ pub fn ttr_value(ttr: Time, week: i32) -> f64 {
 /// `digits` significant digits: `|x - p| <= 0.51 * 10^(E-digits)`, where `E` is the
 /// printed exponent (D9 of the record of RR-29 and 19147 of RR-13: the last printed
 /// digit has the size `10^(E-digits)`).
+///
+/// A printed zero is the exception (decision of the coordinator, 2026-12-06, which adds
+/// a check to D9). C prints zero digits only when the value is below 1e-99 in size
+/// (`src/rinex.c:2598`); for any larger value the first digit is not 0. A printed zero
+/// has the exponent 0, so the bound above would be 0.51e-12 (or 0.51e-4 for an ION
+/// value), wider than the whole range of `af2` or of an ION alpha value, and every small
+/// value would pass. So for a printed zero the decoded value must be below 1e-99 in
+/// size.
 pub fn nav_value_matches(x: f64, p: &NavValue, digits: i32) -> bool {
+    if p.value == 0.0 {
+        return x.abs() < NAV_ZERO_BELOW;
+    }
     (x - p.value).abs() <= PRINT_BOUND_FACTOR * 10f64.powi(p.exponent - digits)
 }
 
@@ -1015,9 +1041,16 @@ fn parse_nav_tokens(
 }
 
 /// Rule F2 and F3: the header. Returns the alpha values, the beta values, the numbers of
-/// the two kinds of lines and the index of the first line after the header. An `ION`
-/// line has its label from column 61 and 4 values in columns 1 to 60, split at blanks
-/// (template (e)).
+/// the two kinds of lines and the index of the first line after the header.
+///
+/// An ION line is 2 blanks, the 4 values, 10 blanks and the label (`src/rinex.c:2618-2623`,
+/// template (e)). So the label is found by the end of the line, and the 4 values are
+/// what stands before the 10 blanks, split at blanks. The label starts at column 61 only
+/// when no value has more than 4 digits. A GPS value never has 5: the 8-bit raw value
+/// times 2^-30, 2^-27, 2^-24, 2^11, 2^14 or 2^16 (`src/rcvraw.c:1225-1232`) never has 4
+/// leading digits that round up to 10^4 (the reviewer of RR-29 checked every raw value).
+/// If one did, the line would still parse, the value would be 10 times too small (see
+/// the module doc), and the check N3 would fail at that value.
 fn parse_nav_header(lines: &[&str]) -> Result<NavHeader, String> {
     let mut header = NavHeader {
         alpha: Vec::new(),
@@ -1028,17 +1061,27 @@ fn parse_nav_header(lines: &[&str]) -> Result<NavHeader, String> {
     };
     for (index, line) in lines.iter().enumerate() {
         let number = index + 1;
-        let label = line.get(LABEL_AT..).unwrap_or("");
-        if label.starts_with("END OF HEADER") {
+        if line
+            .get(LABEL_AT..)
+            .is_some_and(|label| label.starts_with("END OF HEADER"))
+        {
             header.end = index + 1;
             return Ok(header);
         }
-        let is_alpha = label.starts_with(ION_ALPHA_LABEL);
-        if !is_alpha && !label.starts_with(ION_BETA_LABEL) {
+        let trimmed = line.trim_end();
+        let (body, is_alpha) = if let Some(body) = trimmed.strip_suffix(ION_ALPHA_LABEL) {
+            (body, true)
+        } else if let Some(body) = trimmed.strip_suffix(ION_BETA_LABEL) {
+            (body, false)
+        } else {
             continue;
+        };
+        // Exactly the 10 blanks of `%*s` before the label (`src/rinex.c:2623`).
+        if body.trim_end().len() + ION_LABEL_GAP != body.len() {
+            return Err(fail("F2", number, "an ION label does not follow 10 blanks"));
         }
         let values = parse_nav_tokens(
-            &line[..LABEL_AT],
+            body,
             ION_VALUES_PER_LINE,
             "F2",
             number,

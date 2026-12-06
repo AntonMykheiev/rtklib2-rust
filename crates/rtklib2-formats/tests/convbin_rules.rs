@@ -20,6 +20,7 @@ use rtklib2_core::obs::{ObsEpoch, SatObs, SignalObs};
 use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::signal::Code;
 use rtklib2_core::time::Time;
+use rtklib2_formats::navmsg::NavEvent;
 use std::panic::catch_unwind;
 
 fn satellite(system: System, prn: u8) -> Satellite {
@@ -732,7 +733,7 @@ struct SubframeBits([bool; 240]);
 
 impl SubframeBits {
     /// A subframe with its handover word: the 17-bit truncated time of week count in
-    /// bits 1 to 17 of word 2 and the subframe id in bits 20 to 22 (`src/rcvraw.c:1024`).
+    /// bits 1 to 17 of word 2 and the subframe id in bits 20 to 22 (`src/rcvraw.c:1024-1025`).
     fn new(tow_count: u32, id: u32) -> SubframeBits {
         let mut bits = SubframeBits([false; 240]);
         bits.put(2, 1, 17, tow_count);
@@ -793,25 +794,30 @@ fn ephemeris_frames(sv_id: u8, iode: u32, iodc_high: u32) -> Vec<u8> {
     bytes
 }
 
-/// The ionosphere page (subframe 4, page SV id 56, data id 2): alpha 0 is the raw 8 in
-/// bits 9 to 16 of word 3 and beta 0 is the raw 3 in bits 17 to 24 of word 4
-/// (`src/rcvraw.c:1224-1232`).
-fn ion_frame(sv_id: u8) -> Vec<u8> {
+/// The ionosphere page (subframe 4, page SV id 56, data id 2): alpha 0 is the raw
+/// `alpha0` in bits 9 to 16 of word 3 and beta 0 is the raw `beta0` in bits 17 to 24 of
+/// word 4 (`src/rcvraw.c:1224-1232`).
+fn ion_frame(sv_id: u8, alpha0: u32, beta0: u32) -> Vec<u8> {
     let mut page = SubframeBits::new(1003, 4);
     page.put(3, 1, 2, 2);
     page.put(3, 3, 6, 56);
-    page.put(3, 9, 8, 8);
-    page.put(4, 17, 8, 3);
+    page.put(3, 9, 8, alpha0);
+    page.put(4, 17, 8, beta0);
     sfrbx_gps_frame(sv_id, page.words())
 }
 
 /// Notes 1 and 2 of the review of stage 2 (RR-29, comment 19278).
 ///
-/// Note 1: GPS subframes come before the first RAWX. C decodes such a message with
-/// `raw.time` of the conversion pass, which is `str->tstart` (`src/convrnx.c:322`,
-/// `src/convrnx.c:1357`; `tstart` is the time of the first message that has a time,
-/// `src/convrnx.c:298-300`), the time of the first epoch. The decoder here must wait and
-/// use the time of the first epoch, not the time of a later epoch.
+/// Note 1: GPS subframes come before the first RAWX. In C, `raw.time` of the conversion
+/// pass starts as `str->tstart` (`src/convrnx.c:322`, `src/convrnx.c:1357`; `tstart` is
+/// the time of the first message that has a time, `src/convrnx.c:298-300`), the time of
+/// the first epoch. But `raw.time` never enters a C GPS ephemeris: `decode_eph` and
+/// `decode_frame_eph` do not read it (`src/rcv/ublox.c:855-872`,
+/// `src/rcvraw.c:1015-1092`; only `adj_utcweek` of the UTC values does,
+/// `src/rcv/ublox.c:880`). The C week comes from the computer clock. The Rust decoder has
+/// no clock, so the time of the first epoch is its stand-in (`full_week` in
+/// `src/navmsg/gps_lnav.rs`). So the decoder here must keep the early frames and use the
+/// time of the first epoch for them, not the time of a later epoch, and not drop them.
 ///
 /// Note 2: C sets the week of an ephemeris with `adjgpsweek` and the clock of the
 /// computer (`src/rcvraw.c:1084`, `src/rtkcmn.c:2029-2035`), and the Rust decoder uses
@@ -830,13 +836,19 @@ fn ion_frame(sv_id: u8) -> Vec<u8> {
 /// week count 1000 times 6 s = 6000 s, `toe` and `toc` are 1000 times 16 s = 16000 s,
 /// in the week of the event (16000 is within half a week of 6000, so the week does not
 /// move, `src/rcvraw.c:1086-1087`).
+///
+/// M2: the log has two ionosphere pages, one before the first epoch and one at the end,
+/// with other values. C prints the last GPS ION (`decode_ionutc` overwrites,
+/// `src/rcv/ublox.c:886`, and the header is written again at the close of the files,
+/// `src/convrnx.c:1426`), so `last_klobuchar` must give the second page, not the first.
 #[test]
 fn decode_ubx_log_decodes_gps_subframes_before_the_first_epoch() {
     let mut log = ephemeris_frames(5, 49, 1);
-    log.extend(ion_frame(5));
+    log.extend(ion_frame(5, 8, 3));
     log.extend(rxm_frame(0x15, rawx_payload(100.0, 2000)));
     log.extend(rxm_frame(0x15, rawx_payload(200.0, 3100)));
     log.extend(ephemeris_frames(5, 50, 0));
+    log.extend(ion_frame(5, 16, 5));
     let decoded = decode_ubx_log(&log);
     let events = decoded.gps_ephemerides();
     assert_eq!(events.len(), 2);
@@ -850,11 +862,24 @@ fn decode_ubx_log_decodes_gps_subframes_before_the_first_epoch() {
         assert_eq!(eph.toc.to_gps_week(), (week, 16000.0));
         assert_eq!(eph.svh, 0);
     }
-    // The ionosphere page: alpha 0 is 8 * 2^-30 = 2^-27 and beta 0 is 3 * 2^11
-    // (`src/rcvraw.c:1225` and `src/rcvraw.c:1229`), the other values are 0.
-    let klobuchar = decoded.last_klobuchar().expect("a Klobuchar event");
-    assert_eq!(klobuchar.alpha, [2.0_f64.powi(-27), 0.0, 0.0, 0.0]);
-    assert_eq!(klobuchar.beta, [6144.0, 0.0, 0.0, 0.0]);
+    // The ionosphere pages: alpha 0 is the raw times 2^-30 and beta 0 is the raw times
+    // 2^11 (`src/rcvraw.c:1225` and `src/rcvraw.c:1229`), the other values are 0. Page 1:
+    // 8 * 2^-30 = 2^-27 and 3 * 2^11 = 6144. Page 2: 16 * 2^-30 = 2^-26 and
+    // 5 * 2^11 = 10240.
+    let pages: Vec<_> = decoded
+        .nav
+        .iter()
+        .filter_map(|event| match event {
+            NavEvent::Klobuchar(klobuchar) => Some(klobuchar),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pages.len(), 2);
+    assert_eq!(pages[0].alpha, [2.0_f64.powi(-27), 0.0, 0.0, 0.0]);
+    assert_eq!(pages[0].beta, [6144.0, 0.0, 0.0, 0.0]);
+    let last = decoded.last_klobuchar().expect("a Klobuchar event");
+    assert_eq!(last.alpha, [2.0_f64.powi(-26), 0.0, 0.0, 0.0]);
+    assert_eq!(last.beta, [10240.0, 0.0, 0.0, 0.0]);
 }
 
 // ---------------------------------------------------------------------------------
@@ -1374,6 +1399,41 @@ fn nav_value_matches_uses_the_printed_exponent() {
     assert!(!nav_value_matches(-131152.0, &p, ION_DIGITS));
 }
 
+/// M1, source: `src/rinex.c:2598`: C prints zero digits only for a value below 1e-99 in
+/// size, so a printed zero means the C value is 0, and the decoded value must be below
+/// 1e-99 in size. Without this rule the printed zero has the exponent 0 and the bound
+/// 0.51e-12 (n = 12) or 0.51e-4 (n = 4), and a value of one least significant bit of
+/// `af2` (2^-55, about 2.8e-17) or of an ION alpha value (2^-30, about 9.3e-10) would
+/// pass.
+#[test]
+fn nav_value_matches_a_printed_zero_needs_a_decoded_zero() {
+    let zero = NavValue {
+        value: 0.0,
+        exponent: 0,
+    };
+    assert!(nav_value_matches(0.0, &zero, NAV_DIGITS));
+    assert!(nav_value_matches(-0.0, &zero, NAV_DIGITS));
+    assert!(nav_value_matches(1e-100, &zero, NAV_DIGITS));
+    assert!(!nav_value_matches(2.0_f64.powi(-55), &zero, NAV_DIGITS));
+    assert!(!nav_value_matches(2.0_f64.powi(-30), &zero, ION_DIGITS));
+    // A printed minus zero (`-.000D+00`) is also a zero.
+    let minus_zero = parse_nav_value("-.0000D+00").expect("a value token");
+    assert!(nav_value_matches(0.0, &minus_zero, ION_DIGITS));
+    assert!(!nav_value_matches(
+        2.0_f64.powi(-30),
+        &minus_zero,
+        ION_DIGITS
+    ));
+    // A printed value that is not zero keeps the bound of the printed exponent: 5e-18 is
+    // 0.5 * 10^-17, so E = -17 and the unit is 10^(-17-12) = 1e-29 and the bound 0.51e-29.
+    let small = NavValue {
+        value: 5e-18,
+        exponent: -17,
+    };
+    assert!(nav_value_matches(5e-18 + 0.5e-29, &small, NAV_DIGITS));
+    assert!(!nav_value_matches(5e-18 + 0.6e-29, &small, NAV_DIGITS));
+}
+
 // ---------------------------------------------------------------------------------
 // ttr_value
 // ---------------------------------------------------------------------------------
@@ -1388,7 +1448,7 @@ fn ttr_value_adds_the_weeks_after_the_week_of_the_record() {
     // One week after: 100 + 1 * 604800.
     let next_week = Time::from_gps_week(2001, 100.0).expect("a made-up time");
     assert_eq!(ttr_value(next_week, 2000), 604_900.0);
-    // One week before: 100 - 604800.
+    // One week before: 123.5 - 604800.
     assert_eq!(ttr_value(same_week, 2001), 123.5 - 604_800.0);
 }
 
@@ -1443,15 +1503,17 @@ fn nav_tokens(shift: usize) -> Vec<&'static str> {
     (0..29).map(|k| NAV_PICK[(k + shift) % 6].0).collect()
 }
 
-/// A header line of the ION kind: 2 blanks, 4 values of 12 columns (a blank, then the
-/// value as `nav_field_text` gives it), the label from column 61 (`src/rinex.c:2617-2623`).
+/// A header line of the ION kind as `out_iono_sys` writes it (`src/rinex.c:2617-2623`):
+/// 2 blanks, each value as a blank and then `nav_field_text` gives it, then 10 blanks and
+/// the label (`%-20s`, so trailing blanks pad it to 20 columns). The label is at column
+/// 61 when every value has 4 digits, and one column later for each 5-digit value.
 fn ion_line(tokens: &[&str], label: &str) -> String {
-    let mut content = "  ".to_string();
+    let mut line = "  ".to_string();
     for token in tokens {
-        content += " ";
-        content += &nav_field_text(token);
+        line += " ";
+        line += &nav_field_text(token);
     }
-    header_line(&content, label)
+    format!("{line}{}{label:<20}", " ".repeat(10))
 }
 
 /// A header line without its LF.
@@ -1459,6 +1521,9 @@ fn header_line(content: &str, label: &str) -> String {
     header(content, label).trim_end_matches('\n').to_string()
 }
 
+/// The fourth alpha value has 5 digits, as `outnavf_n` prints digits that round up to
+/// 10^4 (`src/rinex.c:2600`); the label then moves one column. A GPS value never needs
+/// this (see `parse_nav_header`), but C can write the line.
 const ALPHA_TOKENS: [&str; 4] = [".2500D-06", "-.1311D+06", ".5000D+00", ".10000D+01"];
 const BETA_TOKENS: [&str; 4] = [".0000D+00", "-.2500D-01", ".7500D+02", ".1250D+01"];
 /// The values and exponents of `ALPHA_TOKENS` and `BETA_TOKENS`, by hand.
@@ -1611,6 +1676,19 @@ fn parse_nav_211_header_errors() {
         "F2",
         "an ION value does not parse",
     );
+    // The label must follow exactly 10 blanks (`src/rinex.c:2623`): 9 and 11 blanks fail.
+    let nine = ion_line(&ALPHA_TOKENS, "ION ALPHA").replacen("          ION", "         ION", 1);
+    assert_nav_rule(
+        &with_line(1, &nine),
+        "F2",
+        "an ION label does not follow 10 blanks",
+    );
+    let eleven = ion_line(&BETA_TOKENS, "ION BETA").replacen("          ION", "           ION", 1);
+    assert_nav_rule(
+        &with_line(2, &eleven),
+        "F2",
+        "an ION label does not follow 10 blanks",
+    );
     assert_nav_rule(
         &with_line(3, &header_line("", "END OF HEADEX")),
         "F3",
@@ -1669,6 +1747,15 @@ fn parse_nav_211_record_value_line_errors() {
     let mut indent = made_up_nav_lines();
     indent[FIRST_RECORD_LINE + 1].replace_range(2..3, "x");
     assert_nav_rule(&indent, "F5", "a value line does not start with 3 blanks");
+    // M3: a line shorter than 3 columns (an empty line, and one of 2 blanks) has no room
+    // for the indent; the length check also keeps the slice `line[..3]` from a panic.
+    let no_indent = "a value line does not start with 3 blanks";
+    let mut empty = made_up_nav_lines();
+    empty[FIRST_RECORD_LINE + 2] = String::new();
+    assert_nav_rule(&empty, "F5", no_indent);
+    let mut two_blanks = made_up_nav_lines();
+    two_blanks[FIRST_RECORD_LINE + 2] = "  ".to_string();
+    assert_nav_rule(&two_blanks, "F5", no_indent);
     let other = "a value line has another number of values";
     // Line 2 with 3 values, and line 8 (2 values) with 4.
     let mut three = made_up_nav_lines();

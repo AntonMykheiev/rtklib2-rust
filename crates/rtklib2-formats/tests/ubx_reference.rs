@@ -24,10 +24,12 @@ use rtklib2_core::time::Time;
 /// The modulus of the printed value: `fmod(obs,1e9)` (`src/rinex.c:2363`).
 const OBS_MODULUS: f64 = 1e9;
 
-/// The first and the last GPS week in which the computer clock of the run of `convbin`
-/// gives the same full week as the decoder here, for the data of section 10 of
-/// `testdata/reference/commands.txt` ("GPS week": week 2447, clock weeks 2446 to 3469;
-/// `adjgpsweek`, `src/rtkcmn.c:2029-2035`).
+/// The first and the last GPS week of the clock window of section 10 of
+/// `testdata/reference/commands.txt` ("GPS week"): `adjgpsweek` (`src/rtkcmn.c:2029-2035`)
+/// gives the week 2447 of the data for a computer clock in the weeks 2446 to 3469. The
+/// run of `convbin` of section 10 had its clock in this window. The run time is in
+/// columns 41 to 60 of the line `PGM / RUN BY / DATE` of the navigation file (section 10,
+/// "Run time in the RINEX files"); the test does not read it.
 const CLOCK_WEEK_FIRST: i32 = 2446;
 const CLOCK_WEEK_LAST: i32 = 3469;
 
@@ -236,13 +238,25 @@ fn local_observations() {
 }
 
 /// Checks one value of a navigation record: `|x - p| <= 0.51 * 10^(E-12)` (19147 of
-/// RR-13, rule N2). `#[track_caller]` gives the line of the call, so the location that
-/// the hook prints names the field. The text holds no data.
+/// RR-13, rule N2), and for a printed zero `|x| < 1e-99` (see `nav_value_matches`; C
+/// prints a zero only for a value below 1e-99, `src/rinex.c:2598`). `#[track_caller]`
+/// gives the line of the call, so the location that the hook prints names the field. The
+/// text holds no data.
 #[track_caller]
 fn same_nav_value(x: f64, p: &NavValue) {
     assert!(
         convbin::nav_value_matches(x, p, convbin::NAV_DIGITS),
         "N2 a value of the record"
+    );
+}
+
+/// Checks one ION value: `|x - p| <= 0.51 * 10^(E-4)` (D9) and for a printed zero
+/// `|x| < 1e-99`. One call for each value, so the location names the value.
+#[track_caller]
+fn same_ion_value(x: f64, p: &NavValue) {
+    assert!(
+        convbin::nav_value_matches(x, p, convbin::ION_DIGITS),
+        "N3 an ION value"
     );
 }
 
@@ -253,15 +267,15 @@ fn same_nav_value(x: f64, p: &NavValue) {
 /// version 2.11 has no QZSS (`src/convrnx.c:1480`).
 ///
 /// Premise of the week (note 2 of the review of stage 2, comment 19278): C sets the week
-/// of an ephemeris from the clock of the computer (`adjgpsweek`, `src/rcvraw.c:1084`),
-/// and the decoder uses the time of the epoch. They agree only inside the window of
-/// section 10. The test cannot see the clock of the run of `convbin`; it asserts N0, that
-/// the first epoch is inside the window. The `week` comparison of N2 then fails if the
-/// clock of the run was outside it.
+/// of an ephemeris from the clock of the computer (`adjgpsweek`, `src/rcvraw.c:1084`).
+/// The decoder uses the formula of `adjgpsweek` with the time of the epoch in place of the
+/// clock (`full_week`, `src/navmsg/gps_lnav.rs`). The two weeks are equal when the clock
+/// of the run and the epoch are in the same window of section 10. The run of section 10
+/// had its clock in that window. N0 asserts that the first epoch is in it. If the clock of
+/// the run was outside it, the `week` line of N2 fails.
 ///
-/// Not asserted without a local value: the clock of the run of `convbin` (above). The
-/// pairing by order also needs that C and the decoder start a new record by the same rule
-/// (IODE, IODC, `toe` or `toc` differ); a difference shows as N1 or N2.
+/// The pairing by order also needs that C and the decoder start a new record by the same
+/// rule (IODE, IODC, `toe` or `toc` differ); a difference shows as N1 or N2.
 #[test]
 #[ignore = "local data (Q3)"]
 fn local_navigation() {
@@ -277,7 +291,7 @@ fn local_navigation() {
     let nav = convbin::read_nav_211(&nav_file);
     let events = log.gps_ephemerides();
 
-    // N0 premise: the first epoch is in the window of the clock of the run.
+    // N0 premise: the first epoch is in the clock window of section 10.
     let first_week = log.epochs.first().map(|epoch| epoch.time.to_gps_week().0);
     assert!(first_week.is_some(), "N0 the log has an epoch");
     let first_week = first_week.unwrap_or_default();
@@ -400,29 +414,29 @@ fn local_navigation() {
     let klobuchar = log.last_klobuchar();
     assert!(klobuchar.is_some(), "N3 the log has a Klobuchar event");
     if let Some(klobuchar) = klobuchar {
-        let decoded: Vec<f64> = klobuchar
-            .alpha
-            .iter()
-            .chain(&klobuchar.beta)
-            .copied()
-            .collect();
+        let [a0, a1, a2, a3] = klobuchar.alpha;
+        let [b0, b1, b2, b3] = klobuchar.beta;
         if nav.ion.is_empty() {
             assert!(
-                decoded.iter().all(|x| *x == 0.0),
+                klobuchar
+                    .alpha
+                    .iter()
+                    .chain(&klobuchar.beta)
+                    .all(|x| *x == 0.0),
                 "N3 no ION line but a value that is not 0"
             );
         } else {
-            assert!(
-                nav.ion.len() == decoded.len(),
-                "N3 the number of ION values"
-            );
-            assert!(
-                decoded
-                    .iter()
-                    .zip(&nav.ion)
-                    .all(|(x, p)| convbin::nav_value_matches(*x, p, convbin::ION_DIGITS)),
-                "N3 an ION value"
-            );
+            let [p0, p1, p2, p3, p4, p5, p6, p7] = nav.ion.as_slice() else {
+                panic!("N3 the number of ION values");
+            };
+            same_ion_value(a0, p0);
+            same_ion_value(a1, p1);
+            same_ion_value(a2, p2);
+            same_ion_value(a3, p3);
+            same_ion_value(b0, p4);
+            same_ion_value(b1, p5);
+            same_ion_value(b2, p6);
+            same_ion_value(b3, p7);
         }
     }
 }
