@@ -221,7 +221,7 @@ impl SatObs {
     /// The best signal of one frequency index among the signals that have the value that
     /// `value` gives: the highest [`Code::priority`] wins, a code without a priority ranks
     /// last, and among equal ranks the first in `signals` wins. One owner of this rule for
-    /// the pseudorange and the Doppler.
+    /// the pseudorange, the Doppler, the phase, the SNR and the LLI.
     fn best_value(
         &self,
         frequency_index: usize,
@@ -247,7 +247,8 @@ impl SatObs {
 
     /// The value of the code that a selection gives for one frequency index: `None` when no
     /// code is selected or that code has no value, even when another code of the index has
-    /// one. One owner of this rule for the pseudorange and the Doppler.
+    /// one. One owner of this rule for the pseudorange, the Doppler, the phase, the SNR and
+    /// the LLI.
     fn selected_value(
         &self,
         frequency_index: usize,
@@ -337,6 +338,11 @@ impl SatObs {
     /// value is 0 but whose LLI is not 0 (`src/rinex.c:914`, the LLI is stored with the
     /// phase type, `:920-921`); then this is the LLI of the signal of the index with the
     /// highest [`Code::priority`] whose bits 0 and 1 are not 0.
+    ///
+    /// Known difference D14: only the bits 0 and 1 are read. C keeps more bits of a decoder
+    /// in the slip flags of the RTK engine (`slip=obs[i].LLI[f]`, `src/rtkpos.c:698`;
+    /// `slip[f]|=(uint8_t)slip`, `src/rtkpos.c:719`). RINEX input is equal because the C
+    /// reader masks with 3 (`src/rinex.c:834`).
     pub fn lli(&self, frequency_index: usize, selection: Option<&CodeSelection>) -> u8 {
         if let Some((code, _)) = self.phase(frequency_index, selection) {
             return self
@@ -900,5 +906,18 @@ mod tests {
         ]);
         assert_eq!(sat.lli(0, Some(&selection)), 1);
         assert_eq!(sat.lli(0, None), 2);
+    }
+
+    /// D14: the decoder bits 0x40 (half cycle added) and 0x80 (half cycle subtracted) are not
+    /// part of the result; the bits 0 and 1 stay (`src/rinex.c:834` mask 3). A mask such as
+    /// 0x43 would give 0x40 and 0x41.
+    #[test]
+    fn lli_drops_the_decoder_bits() {
+        for (lli, expected) in [(0x40, 0), (0x80, 0), (0xC1, 1), (0x42, 2), (0x83, 3)] {
+            let sat = gps5(vec![full_signal(Code::L1C, Some(1.0e8), None, lli)]);
+            assert_eq!(sat.lli(0, None), expected, "lli {lli:#x}");
+            let blank = gps5(vec![full_signal(Code::L1C, None, None, lli)]);
+            assert_eq!(blank.lli(0, None), expected, "blank {lli:#x}");
+        }
     }
 }
