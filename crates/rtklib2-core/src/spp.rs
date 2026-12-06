@@ -3,9 +3,9 @@
 //! Single point positioning (SPP) with the pseudoranges of all satellite systems.
 //!
 //! The engine follows the C functions `pntpos`, `estpos`, `rescode`, `valsol`, `raim_fde`,
-//! `estvel` and `resdop` (`src/pntpos.c`) for the default options of `rnx2rtkp`: the first frequency
-//! pseudorange, the broadcast ionosphere model, the Saastamoinen troposphere model and the
-//! broadcast ephemeris. Which systems are used is the option [`SppOptions::systems`].
+//! `estvel` and `resdop` (`src/pntpos.c`) for the default options of `rnx2rtkp`: the first
+//! frequency pseudorange, the broadcast ionosphere model, the Saastamoinen troposphere model
+//! and the broadcast ephemeris. Which systems are used is the option [`SppOptions::systems`].
 //! The SNR mask and code bias files are not ported.
 //!
 //! The states are the receiver position and clock values in m. C estimates nine states: the
@@ -996,8 +996,8 @@ impl Spp {
     /// * SBAS ranging is not ported: [`Navigation::satellite_state`] gives no state for SBAS.
     /// * K13: in a RAIM trial with two records of one satellite side by side, C also reads
     ///   the slot of the second record for `nvsat`, the rms, the GDOP and the velocity
-    ///   (`estvel` takes `vsat` and `azel` of the kept trial, `src/pntpos.c:523-528`). `rescode` does not
-    ///   write that slot (`src/pntpos.c:300-305`), so `vsat_e` and `resp_e` hold the values of
+    ///   (`estvel` takes `vsat` and `azel` of the kept trial, `src/pntpos.c:523-528`).
+    ///   `rescode` does not write that slot (`src/pntpos.c:300-305`), so `vsat_e` and `resp_e` hold the values of
     ///   an earlier trial or were never set (`src/pntpos.c:487`, `506-510`), and `azel_e` holds
     ///   zero or the values of an earlier trial (`src/pntpos.c:486`, `387-393`). This function
     ///   uses only the rows of the trial.
