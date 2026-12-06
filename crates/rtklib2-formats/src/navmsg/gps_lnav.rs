@@ -79,7 +79,7 @@ use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::time::Time;
 
 use super::NavEvent;
-use super::bits::{get_bits, get_bitu, set_bitu};
+use super::bits::{Cursor, get_bitu, p2_neg, set_bitu};
 
 /// Number of words of a subframe (C: the loop `i<10`, `src/rcv/ublox.c:905`).
 pub const WORDS_PER_SUBFRAME: usize = 10;
@@ -219,14 +219,6 @@ const ION_VALUE_BITS: usize = 8;
 )]
 const SC2RAD: f64 = 3.1415926535898;
 
-/// Power of two, `2^-n`. The C code has a decimal literal of each factor
-/// (`P2_5` and so on, `src/rtklib.h:534-557`; `P2P11` and so on, `src/rcvraw.c:64-68`);
-/// the factor here is the exact power, see the module documentation (differences
-/// from C) for the three literals of C that are not.
-const fn p2_neg(n: u32) -> f64 {
-    1.0 / (1_u64 << n) as f64
-}
-
 const P2_5: f64 = p2_neg(5);
 const P2_19: f64 = p2_neg(19);
 const P2_24: f64 = p2_neg(24);
@@ -264,37 +256,6 @@ fn full_week(week: u32, time: Time) -> i64 {
     let w = i64::from(time.to_gps_week().0).max(MIN_REFERENCE_WEEK);
     let week = i64::from(week);
     week + (w - week + 1) / WEEK_MODULO * WEEK_MODULO
-}
-
-/// A reader of bit fields that moves forward, as the index `i` of the C code.
-struct Cursor<'a> {
-    buff: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn at(buff: &'a [u8], pos: usize) -> Cursor<'a> {
-        Cursor { buff, pos }
-    }
-
-    /// Unsigned field of `len` bits.
-    fn unsigned(&mut self, len: usize) -> Option<u32> {
-        let value = get_bitu(self.buff, self.pos, len)?;
-        self.pos += len;
-        Some(value)
-    }
-
-    /// Signed field of `len` bits.
-    fn signed(&mut self, len: usize) -> Option<i32> {
-        let value = get_bits(self.buff, self.pos, len)?;
-        self.pos += len;
-        Some(value)
-    }
-
-    /// Skips `len` bits.
-    fn skip(&mut self, len: usize) {
-        self.pos += len;
-    }
 }
 
 /// The five subframes of one satellite, 30 bytes each, without parity.
