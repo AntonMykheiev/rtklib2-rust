@@ -1179,7 +1179,7 @@ Run spp_raim_vel_fault
   Comparison: the Rust test compares each velocity value within one print step (1e-5 m/s).
               Reason (K14): the satellite velocity is a difference over 1 ms in C and in the
               port (src/ephemeris.c lines 554, 588 and 589), so a last-bit difference of a
-              satellite position is about 1000 times larger there. Measured: after rounding
+              satellite position is divided by 1 ms there. Measured: after rounding
               to 5 decimals, 3 of the 360 values of run spp_vel_str1 and 0 of the 60 values
               of this run are one print step from the printed value; none is more.
   Velocity 0: no line has vn=ve=vu=0, and no line has sdvn=0 (measured with awk on the
