@@ -128,8 +128,17 @@ pub(crate) fn get_bitg(buff: &[u8], pos: usize, len: usize) -> Option<f64> {
 /// `src/rtklib.h:534-557`; `P2P11` and so on, `src/rcvraw.c:64-68`); the factor here is the
 /// exact power. The decoders name the literals of C that are not exact in their module
 /// documentation (differences from C).
+///
+/// Each halving is exact, so the result is exact for every `n` up to 1022 (a normal `f64`);
+/// BeiDou needs `2^-66` (`P2_66`, `src/rcvraw.c:62`), which does not fit a `u64` shift.
 pub(crate) const fn p2_neg(n: u32) -> f64 {
-    1.0 / (1_u64 << n) as f64
+    let mut value = 1.0;
+    let mut halvings = 0;
+    while halvings < n {
+        value /= 2.0;
+        halvings += 1;
+    }
+    value
 }
 
 /// A reader of bit fields that moves forward, as the index `i` of the C decoders. A field
@@ -606,6 +615,11 @@ mod tests {
         assert_eq!(p2_neg(10), 1.0 / 1024.0);
         assert_eq!(
             p2_neg(40) * f64::from(1_u32 << 20) * f64::from(1_u32 << 20),
+            1.0
+        );
+        // 2^-66 times 2^30, 2^30 and 2^6 is 1 (the shift of a `u64` cannot make 2^66)
+        assert_eq!(
+            p2_neg(66) * f64::from(1_u32 << 30) * f64::from(1_u32 << 30) * 64.0,
             1.0
         );
     }

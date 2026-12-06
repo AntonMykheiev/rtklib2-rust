@@ -5,8 +5,8 @@
 //! ([`rinex::read_nav`]; SBAS records are not kept, D10) and the writer of the `.pos`
 //! solution file ([`pos::PosWriter`]).
 //! The module [`ubx`] has the frame codec of the u-blox UBX protocol.
-//! The module [`navmsg`] decodes the navigation messages of the satellites (now GPS
-//! LNAV, GLONASS and Galileo I/NAV); all receiver formats share it.
+//! The module [`navmsg`] decodes the navigation messages of the satellites (now GPS and QZSS
+//! LNAV, GLONASS, Galileo I/NAV and BeiDou D1/D2); all receiver formats share it.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
