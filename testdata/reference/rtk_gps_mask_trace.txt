@@ -5,109 +5,28 @@
 3 rtkpos  : time=2005/04/02 00:02:00.000 n=17
 3 rtkpos  : time=2005/04/02 00:02:30.000 n=17
 3 rtkpos  : time=2005/04/02 00:03:00.000 n=17
-2 00:03:00.00: large residual (sat=11-19 L1 v= 0.077 sig=0.011)
-2 00:03:00.00: large residual (sat=11-24 L1 v=-0.161 sig=0.010)
-2 00:03:00.00: large residual (sat=11-28 L1 v=-0.109 sig=0.009)
-2 00:03:00.00: large residual (sat=11-19 L2 v= 0.071 sig=0.011)
-2 00:03:00.00: large residual (sat=11-24 L2 v=-0.165 sig=0.010)
-2 00:03:00.00: large residual (sat=11-28 L2 v=-0.110 sig=0.009)
 3 rtkpos  : time=2005/04/02 00:03:30.000 n=17
-2 00:03:30.00: outlier rejected (sat= 11- 19 L1 v=765.573)
-2 00:03:30.00: outlier rejected (sat= 11- 20 L1 v=4550.049)
-2 00:03:30.00: outlier rejected (sat= 11- 24 L1 v=6000.961)
-2 00:03:30.00: outlier rejected (sat= 11- 28 L1 v=2060.000)
-2 00:03:30.00: outlier rejected (sat= 11- 19 L2 v=765.567)
-2 00:03:30.00: outlier rejected (sat= 11- 20 L2 v=4550.052)
-2 00:03:30.00: outlier rejected (sat= 11- 24 L2 v=6000.959)
-2 00:03:30.00: outlier rejected (sat= 11- 28 L2 v=2060.000)
-2 00:03:30.00: outlier rejected (sat= 11- 19 P1 v=767.408)
-2 00:03:30.00: outlier rejected (sat= 11- 20 P1 v=4552.755)
-2 00:03:30.00: outlier rejected (sat= 11- 24 P1 v=6003.381)
-2 00:03:30.00: outlier rejected (sat= 11- 28 P1 v=2059.819)
-2 00:03:30.00: outlier rejected (sat= 11- 19 P2 v=766.381)
-2 00:03:30.00: outlier rejected (sat= 11- 20 P2 v=4552.831)
-2 00:03:30.00: outlier rejected (sat= 11- 24 P2 v=6003.434)
-2 00:03:30.00: outlier rejected (sat= 11- 28 P2 v=2059.721)
-2 00:03:30.00: not enough double-differenced residual, n=0
 3 rtkpos  : time=2005/04/02 00:04:00.000 n=17
-2 00:04:00.00: outlier rejected (sat= 11- 19 L1 v=5070.810)
-2 00:04:00.00: outlier rejected (sat= 11- 20 L1 v=20190.714)
-2 00:04:00.00: outlier rejected (sat= 11- 24 L1 v=20996.828)
-2 00:04:00.00: outlier rejected (sat= 11- 28 L1 v=4940.121)
-2 00:04:00.00: outlier rejected (sat= 11- 19 L2 v=5069.904)
-2 00:04:00.00: outlier rejected (sat= 11- 20 L2 v=20190.436)
-2 00:04:00.00: outlier rejected (sat= 11- 24 L2 v=20996.410)
-2 00:04:00.00: outlier rejected (sat= 11- 28 L2 v=4939.054)
-2 00:04:00.00: outlier rejected (sat= 11- 19 P1 v=5070.810)
-2 00:04:00.00: outlier rejected (sat= 11- 20 P1 v=20190.714)
-2 00:04:00.00: outlier rejected (sat= 11- 24 P1 v=20996.828)
-2 00:04:00.00: outlier rejected (sat= 11- 28 P1 v=4940.121)
-2 00:04:00.00: outlier rejected (sat= 11- 19 P2 v=5069.904)
-2 00:04:00.00: outlier rejected (sat= 11- 20 P2 v=20190.436)
-2 00:04:00.00: outlier rejected (sat= 11- 24 P2 v=20996.410)
-2 00:04:00.00: outlier rejected (sat= 11- 28 P2 v=4939.054)
-2 00:04:00.00: not enough double-differenced residual, n=0
 3 rtkpos  : time=2005/04/02 00:04:30.000 n=17
-2 00:04:30.00: outlier rejected (sat= 11- 19 L1 v=13092.723)
-2 00:04:30.00: outlier rejected (sat= 11- 20 L1 v=46851.884)
-2 00:04:30.00: outlier rejected (sat= 11- 24 L1 v=44920.089)
-2 00:04:30.00: outlier rejected (sat= 11- 28 L1 v=8799.957)
-2 00:04:30.00: outlier rejected (sat= 11- 19 L2 v=13093.271)
-2 00:04:30.00: outlier rejected (sat= 11- 20 L2 v=46852.202)
-2 00:04:30.00: outlier rejected (sat= 11- 24 L2 v=44920.185)
-2 00:04:30.00: outlier rejected (sat= 11- 28 L2 v=8799.505)
-2 00:04:30.00: outlier rejected (sat= 11- 19 P1 v=13092.723)
-2 00:04:30.00: outlier rejected (sat= 11- 20 P1 v=46851.884)
-2 00:04:30.00: outlier rejected (sat= 11- 24 P1 v=44920.089)
-2 00:04:30.00: outlier rejected (sat= 11- 28 P1 v=8799.957)
-2 00:04:30.00: outlier rejected (sat= 11- 19 P2 v=13093.271)
-2 00:04:30.00: outlier rejected (sat= 11- 20 P2 v=46852.202)
-2 00:04:30.00: outlier rejected (sat= 11- 24 P2 v=44920.185)
-2 00:04:30.00: outlier rejected (sat= 11- 28 P2 v=8799.505)
-2 00:04:30.00: not enough double-differenced residual, n=0
 3 rtkpos  : time=2005/04/02 00:05:00.000 n=17
-2 00:05:00.00: outlier rejected (sat= 11- 19 L1 v=25016.476)
-2 00:05:00.00: outlier rejected (sat= 11- 20 L1 v=84471.535)
-2 00:05:00.00: outlier rejected (sat= 11- 24 L1 v=77711.476)
-2 00:05:00.00: outlier rejected (sat= 11- 28 L1 v=13803.158)
-2 00:05:00.00: outlier rejected (sat= 11- 19 L2 v=25016.775)
-2 00:05:00.00: outlier rejected (sat= 11- 20 L2 v=84472.205)
-2 00:05:00.00: outlier rejected (sat= 11- 24 L2 v=77712.004)
-2 00:05:00.00: outlier rejected (sat= 11- 28 L2 v=13803.449)
-2 00:05:00.00: outlier rejected (sat= 11- 19 P1 v=25016.476)
-2 00:05:00.00: outlier rejected (sat= 11- 20 P1 v=84471.535)
-2 00:05:00.00: outlier rejected (sat= 11- 24 P1 v=77711.476)
-2 00:05:00.00: outlier rejected (sat= 11- 28 P1 v=13803.158)
-2 00:05:00.00: outlier rejected (sat= 11- 19 P2 v=25016.775)
-2 00:05:00.00: outlier rejected (sat= 11- 20 P2 v=84472.205)
-2 00:05:00.00: outlier rejected (sat= 11- 24 P2 v=77712.004)
-2 00:05:00.00: outlier rejected (sat= 11- 28 P2 v=13803.449)
-2 00:05:00.00: not enough double-differenced residual, n=0
 3 rtkpos  : time=2005/04/02 00:05:30.000 n=17
-2 reset rtk position due to large variance: var=7877029.971
 3 rtkpos  : time=2005/04/02 00:06:00.000 n=17
 3 rtkpos  : time=2005/04/02 00:06:30.000 n=17
 2 00:06:30.00: point pos error (gdop error nv=9 gdop=197.1)
 3 rtkpos  : time=2005/04/02 00:07:00.000 n=17
 2 00:07:00.00: point pos error (gdop error nv=9 gdop=319.8)
-2 reset rtk position due to large variance: var=4124.112
-2 00:07:00.00: large residual (sat=11-20 L1 v= 0.557 sig=0.009)
-2 00:07:00.00: large residual (sat=11-24 L1 v= 1.292 sig=0.010)
-2 00:07:00.00: large residual (sat=11-28 L1 v= 0.512 sig=0.009)
-2 00:07:00.00: large residual (sat=11-20 L2 v= 0.557 sig=0.009)
-2 00:07:00.00: large residual (sat=11-24 L2 v= 1.292 sig=0.010)
-2 00:07:00.00: large residual (sat=11-28 L2 v= 0.510 sig=0.009)
 3 rtkpos  : time=2005/04/02 00:07:30.000 n=17
 2 00:07:30.00: point pos error (gdop error nv=9 gdop=834.6)
 3 rtkpos  : time=2005/04/02 00:08:00.000 n=17
 2 00:08:00.00: point pos error (gdop error nv=9 gdop=1407.6)
 3 rtkpos  : time=2005/04/02 00:08:30.000 n=17
-2 reset rtk position due to large variance: var=1180.183
+2 00:08:30.00: point pos error (gdop error nv=9 gdop=384.8)
 3 rtkpos  : time=2005/04/02 00:09:00.000 n=17
 2 00:09:00.00: point pos error (gdop error nv=9 gdop=223.9)
 3 rtkpos  : time=2005/04/02 00:09:30.001 n=17
 2 00:09:30.00: point pos error (gdop error nv=9 gdop=158.4)
 3 rtkpos  : time=2005/04/02 00:10:00.001 n=17
+2 00:10:00.00: point pos error (gdop error nv=9 gdop=122.9)
 3 rtkpos  : time=2005/04/02 00:10:30.001 n=17
 2 00:10:30.00: point pos error (gdop error nv=9 gdop=100.6)
 3 rtkpos  : time=2005/04/02 00:11:00.001 n=17
@@ -134,8 +53,6 @@
 2 00:16:00.00: point pos error (gdop error nv=9 gdop=35.4)
 3 rtkpos  : time=2005/04/02 00:16:30.001 n=15
 2 00:16:30.00: point pos error (gdop error nv=9 gdop=33.6)
-3 udbias : obs outage counter overflow (sat= 19 L1 n=21)
-3 udbias : obs outage counter overflow (sat= 19 L2 n=21)
 3 rtkpos  : time=2005/04/02 00:17:00.001 n=15
 2 00:17:00.00: point pos error (gdop error nv=9 gdop=32.0)
 3 rtkpos  : time=2005/04/02 00:17:30.001 n=15
@@ -161,6 +78,8 @@
 3 rtkpos  : time=2005/04/02 00:27:00.002 n=16
 3 rtkpos  : time=2005/04/02 00:27:30.002 n=16
 3 rtkpos  : time=2005/04/02 00:28:00.002 n=16
+3 udbias : obs outage counter overflow (sat= 19 L1 n=21)
+3 udbias : obs outage counter overflow (sat= 19 L2 n=21)
 3 rtkpos  : time=2005/04/02 00:28:30.002 n=16
 3 rtkpos  : time=2005/04/02 00:29:00.002 n=16
 3 rtkpos  : time=2005/04/02 00:29:30.002 n=16
