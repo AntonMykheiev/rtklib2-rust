@@ -8,19 +8,31 @@
 //! (f) of section 10 of `testdata/reference/commands.txt`, or the formula of a C
 //! function. No expected value comes from the code under test.
 
+mod common;
 mod convbin;
 
+use common::PosLine;
+use convbin::{
+    DTTOL, SppCounts, SppRule, WrittenSat, compare_spp_run, epochs_apart, gps_index0_is_l1c,
+    round_ephemeris, round_epoch_time, round_klobuchar, round_obs_value, same_solution_time,
+    spp_epoch, unique_gps_toe,
+};
 use convbin::{
     ION_DIGITS, MAXOBS, NAV_DIGITS, NFREQ, NavValue, RINEX_VERSION, SECOND_DECIMALS, SLOTS, TTOL,
     VALUE_DECIMALS, WrittenEpoch, c_nav_text, c_slot, c_slots, decode_ubx_log, nav_value_matches,
     parse_nav_211, parse_nav_value, parse_obs_211, print_bound, rinex2_slot, ttr_value,
     written_epochs,
 };
+use rtklib2_core::Error;
+use rtklib2_core::atmos::Klobuchar;
+use rtklib2_core::ephemeris::{Ephemeris, GroupDelay, Navigation};
 use rtklib2_core::obs::{ObsEpoch, SatObs, SignalObs};
 use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::signal::Code;
+use rtklib2_core::spp::{Solution, Spp, SppOptions};
 use rtklib2_core::time::Time;
 use rtklib2_formats::navmsg::NavEvent;
+use rtklib2_formats::rinex::{read_nav_file, read_obs_file};
 use std::panic::catch_unwind;
 
 fn satellite(system: System, prn: u8) -> Satellite {
@@ -1780,4 +1792,653 @@ fn parse_nav_211_error_text_holds_no_text_of_the_line() {
     let error = parse_nav_211(&nav_text(&lines)).err().expect("an error");
     assert!(!error.contains("25zz00"));
     assert!(error.starts_with("F5 line 6: "));
+}
+
+// ---------------------------------------------------------------------------------
+// The inputs of the SPP run (stage 4, rules R11a to R11h)
+// ---------------------------------------------------------------------------------
+
+/// A made-up time: the week 99 or 100 and a time of week.
+fn week_time(week: i32, tow: f64) -> Time {
+    Time::from_gps_week(week, tow).expect("a valid made-up time")
+}
+
+/// Whether two times differ by less than `bound` s.
+fn near(first: Time, second: Time, bound: f64) -> bool {
+    (first - second).abs() < bound
+}
+
+/// R11a, the tie rule. Source: `src/rinex.c:2363` prints `%14.3f`. Each case is an exact
+/// half in binary (1/16 and 3/16), so the print is an exact tie. C `printf` rounds a
+/// binary value to decimal correctly, and an exact tie goes to the even digit in the
+/// default mode (IEEE 754-2008 clause 5.12.2 and C11 F.5): 0.0625 gives 0.062 (2 is
+/// even) and 0.1875 gives 0.188 (8 is even).
+#[test]
+fn round_obs_value_ties_go_to_the_even_digit() {
+    assert_eq!(round_obs_value(0.0625), 0.062);
+    assert_eq!(round_obs_value(0.1875), 0.188);
+    assert_eq!(round_obs_value(-0.0625), -0.062);
+}
+
+/// R11b. Source: `src/rinex.c:2363`: `%14.3f` of `fmod(obs,1e9)`. A value with 5
+/// decimals gives 3; a value of 1e9 or more gives its remainder; the sign of the
+/// remainder is the sign of the value (`fmod`).
+#[test]
+fn round_obs_value_keeps_three_decimals_of_the_remainder() {
+    assert_eq!(round_obs_value(12.34567), 12.346);
+    assert_eq!(round_obs_value(12.34549), 12.345);
+    // 2.5e9 + 0.1234: `fmod` gives 5e8 + 0.1234 (the nearest double is 5e8 + 0.12339997).
+    assert_eq!(round_obs_value(2_500_000_000.123_4), 500_000_000.123);
+    assert_eq!(round_obs_value(-2_500_000_000.5), -500_000_000.5);
+    assert_eq!(round_obs_value(0.0), 0.0);
+}
+
+/// R11c. Source: `time2epoch_n` with 7 decimals (`src/rtkcmn.c:1660-1665`: the time
+/// moves to the next whole second when `1.0-t.sec` is below `0.5/pow(10.0,7)`), the
+/// print `%010.7f` (`src/rinex.c:2513`) and `str2time` (`src/rtkcmn.c:1600-1613`).
+#[test]
+fn round_epoch_time_follows_time2epoch_n() {
+    let at = |seconds: f64| Time::from_calendar([2021.0, 3.0, 4.0, 5.0, 6.0, seconds]);
+    let rounded = |seconds: f64| round_epoch_time(at(seconds).expect("a made-up time"));
+    // 1 - 0.99999996 = 4e-8 is below 5e-8: the next whole second.
+    let up = rounded(7.99999996).expect("a time");
+    assert!(near(up, at(8.0).expect("a time"), 1e-12));
+    // The same at the end of a minute.
+    let up = rounded(59.99999996).expect("a time");
+    let next_minute = Time::from_calendar([2021.0, 3.0, 4.0, 5.0, 7.0, 0.0]);
+    assert!(near(up, next_minute.expect("a time"), 1e-12));
+    // 7.12345674 prints as 7.1234567 and 7.12345676 as 7.1234568.
+    let down = rounded(7.12345674).expect("a time");
+    assert!(near(down, at(7.1234567).expect("a time"), 1e-12));
+    let up = rounded(7.12345676).expect("a time");
+    assert!(near(up, at(7.1234568).expect("a time"), 1e-12));
+    // A whole second stays.
+    let same = rounded(7.0).expect("a time");
+    assert!(near(same, at(7.0).expect("a time"), 1e-12));
+}
+
+/// The made-up ephemeris of R11d. Each of the 18 values k = 1 to 18 of the list of
+/// `round_ephemeris` is `k + 0.123456789098765`.
+fn made_up_ephemeris() -> Ephemeris {
+    let value = |k: f64| k + 0.123456789098765;
+    Ephemeris {
+        satellite: satellite(System::Gps, 5),
+        iode: 12,
+        iodc: 34,
+        sva: 2,
+        svh: 0,
+        week: 99,
+        code: 1,
+        flag: 0,
+        toe: week_time(99, 1.0),
+        toc: week_time(99, 7200.26),
+        ttr: week_time(99, 7300.5),
+        a: 26_560_000.0,
+        e: value(8.0),
+        i0: value(14.0),
+        omg0: value(12.0),
+        omg: value(16.0),
+        m0: value(6.0),
+        deln: value(5.0),
+        omgd: value(17.0),
+        idot: value(18.0),
+        crc: value(15.0),
+        crs: value(4.0),
+        cuc: value(7.0),
+        cus: value(9.0),
+        cic: value(11.0),
+        cis: value(13.0),
+        toes: value(10.0),
+        fit: 4.0,
+        f0: value(1.0),
+        f1: value(2.0),
+        f2: value(3.0),
+        group_delay: GroupDelay::Tgd(0.123456789098765e-7),
+    }
+}
+
+/// R11d, the values. Source: `src/rinex.c:2598-2601` (`outnavf_n` with n = 12) by hand.
+/// `k + 0.123456789098765` for k = 1 to 9 has the exponent 1: the digits are the value
+/// times 1e11, `k12345678909.8765`, which prints as `k12345678910`, so the value read
+/// back is `k.1234567891`. For k = 10 to 18 the exponent is 2: the digits are the value
+/// times 1e10, `kk1234567890.98765`, which prints as `kk1234567891`, so the value read
+/// back is `kk.1234567891`. No case is an exact half. `a` is the square of the 12-digit
+/// `sqrt(a)` (`src/rinex.c:2829`, `src/rinex.c:1220`): `sqrt(26560000)` is
+/// 5153.639490690050..., the exponent is 4, the digits are the value times 1e8,
+/// `515363949069.005...`, so the root read back is 5153.63949069. The TGD 1.23456789098765e-8
+/// has the exponent -7: the digits are the value times 1e19, `123456789098.765`, which
+/// prints as `123456789099`. `toc` has 1 decimal (`src/rinex.c:2808`): the seconds 0.26
+/// print as 0.3. The whole numbers stay.
+#[test]
+fn round_ephemeris_rounds_every_value_to_twelve_digits() {
+    let eph = made_up_ephemeris();
+    let rounded = round_ephemeris(&eph).expect("a rounded record");
+    assert_eq!(rounded.f0, 1.1234567891);
+    assert_eq!(rounded.f1, 2.1234567891);
+    assert_eq!(rounded.f2, 3.1234567891);
+    assert_eq!(rounded.crs, 4.1234567891);
+    assert_eq!(rounded.deln, 5.1234567891);
+    assert_eq!(rounded.m0, 6.1234567891);
+    assert_eq!(rounded.cuc, 7.1234567891);
+    assert_eq!(rounded.e, 8.1234567891);
+    assert_eq!(rounded.cus, 9.1234567891);
+    assert_eq!(rounded.toes, 10.1234567891);
+    assert_eq!(rounded.cic, 11.1234567891);
+    assert_eq!(rounded.omg0, 12.1234567891);
+    assert_eq!(rounded.cis, 13.1234567891);
+    assert_eq!(rounded.i0, 14.1234567891);
+    assert_eq!(rounded.crc, 15.1234567891);
+    assert_eq!(rounded.omg, 16.1234567891);
+    assert_eq!(rounded.omgd, 17.1234567891);
+    assert_eq!(rounded.idot, 18.1234567891);
+    assert_eq!(
+        rounded.group_delay,
+        GroupDelay::Tgd(0.123456789099e-7),
+        "the TGD"
+    );
+    let root = 5153.63949069_f64;
+    assert_eq!(rounded.a, root * root);
+    assert!(rounded.a != eph.a);
+    // toc 7200.26 prints as 7200.3; toe is the week 99 and the rounded time of week.
+    assert!(near(rounded.toc, week_time(99, 7200.3), 1e-9));
+    assert!(near(rounded.toe, week_time(99, 10.1234567891), 1e-9));
+    assert!(near(rounded.ttr, week_time(99, 7300.5), 1e-9));
+    // The fields that stay.
+    assert_eq!(rounded.satellite, eph.satellite);
+    assert_eq!(
+        (rounded.iode, rounded.iodc, rounded.sva, rounded.svh),
+        (12, 34, 2, 0)
+    );
+    assert_eq!((rounded.week, rounded.code, rounded.flag), (99, 1, 0));
+    assert_eq!(rounded.fit, 4.0);
+}
+
+/// R11d, the weeks. Source: `src/rinex.c:1230-1231` (`adjweek` of `gpst2time(week,data)`
+/// with `toc`) and `src/rinex.c:2874-2880` (the printed transmission time is the time of
+/// week of `ttr` plus (week of `ttr` minus `week`) times 604800). The record has the week
+/// 99 and `toc` at 604000 s of week 99. `toes` 1000 gives `gpst2time(99,1000)`, 603000 s
+/// before `toc`: more than half a week, so `adjweek` adds a week: the week 100 and 1000 s.
+/// `ttr` is 500 s of week 100: the printed value is 500 + 604800 = 605300, and
+/// `gpst2time(99,605300)` is 1300 s after `toc`, so it stays: the week 100 and 500 s.
+#[test]
+fn round_ephemeris_puts_toe_and_ttr_in_the_week_of_toc() {
+    let mut eph = made_up_ephemeris();
+    eph.toc = week_time(99, 604_000.0);
+    eph.toes = 1000.0;
+    eph.ttr = week_time(100, 500.0);
+    let rounded = round_ephemeris(&eph).expect("a rounded record");
+    assert!(near(rounded.toe, week_time(100, 1000.0), 1e-9));
+    assert!(near(rounded.ttr, week_time(100, 500.0), 1e-9));
+    assert!(near(rounded.toc, week_time(99, 604_000.0), 1e-9));
+    assert_eq!(rounded.week, 99);
+}
+
+/// A group delay that is not a GPS TGD gives no rounded record.
+#[test]
+fn round_ephemeris_needs_a_gps_group_delay() {
+    let mut eph = made_up_ephemeris();
+    eph.group_delay = GroupDelay::Glonass { dtaun: None };
+    assert!(round_ephemeris(&eph).is_none());
+}
+
+/// R11e. Source: `src/rinex.c:2596-2602` with n = 4 (`src/rinex.c:2621`), by hand: the
+/// digits are the value divided by `10^(e-4)` with `e = floor(log10(|v|)+1)`.
+/// 0.12345678: e 0, 1234.5678 prints 1235, so 0.1235. -7.654321e-8: e -7, 7654.321
+/// prints 7654, so -7.654e-8. 5.5555555e-7: e -6, 5555.5555 prints 5556, so 5.556e-7.
+/// 0 stays 0. 98765.4321: e 5, 9876.54321 prints 9877, so 98770. -131072.9: e 6,
+/// 1310.729 prints 1311, so -131100. 65536: e 5, 6553.6 prints 6554, so 65540.
+/// -0.00123456: e -2, 1234.56 prints 1235, so -1.235e-3.
+#[test]
+fn round_klobuchar_keeps_four_digits() {
+    let made_up = Klobuchar {
+        alpha: [0.12345678, -7.654321e-8, 5.5555555e-7, 0.0],
+        beta: [98765.4321, -131072.9, 65536.0, -0.00123456],
+    };
+    let rounded = round_klobuchar(&made_up);
+    assert_eq!(rounded.alpha, [0.1235, -7.654e-8, 5.556e-7, 0.0]);
+    assert_eq!(rounded.beta, [98770.0, -131100.0, 65540.0, -1.235e-3]);
+}
+
+fn written_sat(prn: u8, system: System, slots: Vec<(usize, SignalObs)>) -> WrittenSat {
+    let mut all: [Option<SignalObs>; SLOTS] = Default::default();
+    for (index, signal) in slots {
+        all[index] = Some(signal);
+    }
+    WrittenSat {
+        satellite: satellite(system, prn),
+        slots: all,
+    }
+}
+
+fn full_signal(
+    code: Code,
+    pseudorange: f64,
+    phase: f64,
+    doppler: f64,
+    snr: f64,
+    lli: u8,
+) -> SignalObs {
+    SignalObs {
+        code,
+        pseudorange: Some(pseudorange),
+        phase: Some(phase),
+        doppler: Some(doppler),
+        snr: Some(snr),
+        lli,
+    }
+}
+
+/// R11f. Source: the rules of the list of `spp_epoch` (D13 of the record): all written
+/// satellites stay, sorted by satellite (`src/postpos.c:782`, `src/rtkcmn.c:3097-3104`:
+/// GPS 3 before GPS 7 before the GLONASS satellite); only the slots that a header type of
+/// their kind takes (`src/rinex.c:2388-2428`; the types `C1`, `L1` and `S1` take the L1C
+/// slot 0 and give the pseudorange, the phase and the strength; no `D1`, so no Doppler;
+/// no type of the band 2, so the signal of slot 1 has no value and is left out); the values
+/// as the file prints them (`src/rinex.c:2363`); the LLI as written; `code_selection` is
+/// `None`; the time of 7.12345674 s prints as 7.1234567 (`src/rinex.c:2513`).
+#[test]
+fn spp_epoch_keeps_the_values_that_a_type_takes_and_rounds_them() {
+    let types: Vec<String> = ["C1", "L1", "S1"].iter().map(|t| t.to_string()).collect();
+    let written = WrittenEpoch {
+        time: Time::from_calendar([2021.0, 3.0, 4.0, 5.0, 6.0, 7.12345674]).expect("a time"),
+        satellites: vec![
+            written_sat(
+                7,
+                System::Gps,
+                vec![
+                    (
+                        0,
+                        full_signal(
+                            Code::L1C,
+                            21_000_000.123_45,
+                            110_000_000.987_65,
+                            1234.5678,
+                            45.5,
+                            3,
+                        ),
+                    ),
+                    (
+                        1,
+                        full_signal(Code::L2L, 22_000_000.5, 120_000_000.5, 900.5, 40.5, 0),
+                    ),
+                ],
+            ),
+            written_sat(
+                3,
+                System::Gps,
+                vec![(
+                    0,
+                    full_signal(Code::L1C, 20_000_000.499_4, 0.0, 0.0, 0.0, 0),
+                )],
+            ),
+            written_sat(
+                5,
+                System::Glonass,
+                vec![(
+                    0,
+                    full_signal(Code::L1C, 19_000_000.000_4, 1.5, 2.5, 30.25, 1),
+                )],
+            ),
+        ],
+    };
+    let epoch = spp_epoch(&written, &types).expect("an epoch");
+    let at = Time::from_calendar([2021.0, 3.0, 4.0, 5.0, 6.0, 7.1234567]).expect("a time");
+    assert!(near(epoch.time, at, 1e-12));
+    assert!(epoch.code_selection.is_none());
+    let order: Vec<(System, u8)> = epoch
+        .satellites
+        .iter()
+        .map(|sat| (sat.satellite.system(), sat.satellite.prn()))
+        .collect();
+    assert_eq!(
+        order,
+        [(System::Gps, 3), (System::Gps, 7), (System::Glonass, 5)]
+    );
+    // GPS 3: a zero phase, Doppler and strength are no values.
+    let g3 = &epoch.satellites[0].signals;
+    assert_eq!(g3.len(), 1);
+    assert_eq!(g3[0].pseudorange, Some(20_000_000.499));
+    assert_eq!((g3[0].phase, g3[0].doppler, g3[0].snr), (None, None, None));
+    // GPS 7: slot 0 only, no Doppler, the LLI as written.
+    let g7 = &epoch.satellites[1].signals;
+    assert_eq!(g7.len(), 1);
+    assert_eq!(g7[0].code, Code::L1C);
+    assert_eq!(g7[0].pseudorange, Some(21_000_000.123));
+    assert_eq!(g7[0].phase, Some(110_000_000.988));
+    assert_eq!(g7[0].doppler, None);
+    assert_eq!(g7[0].snr, Some(45.5));
+    assert_eq!(g7[0].lli, 3);
+    // GLONASS 5: the digits after the third decimal (0.0004) are below the half.
+    let r5 = &epoch.satellites[2].signals;
+    assert_eq!(r5[0].pseudorange, Some(19_000_000.0));
+    assert_eq!(r5[0].phase, Some(1.5));
+    assert_eq!(r5[0].snr, Some(30.25));
+}
+
+fn gps_obs(signals: Vec<SignalObs>) -> ObsEpoch {
+    epoch(0.0, vec![sat_obs(System::Gps, 4, signals)])
+}
+
+/// R11g, P-S1. Source: the rule of the premise (D14): the only GPS signal of index 0 is
+/// `L1C`, which C reads from the type `C1` as `C1C` (`src/rinex.c:2388-2391`).
+#[test]
+fn premise_gps_index0_is_l1c() {
+    assert!(gps_index0_is_l1c(&gps_obs(vec![range_only(Code::L1C)])));
+    // L2L has the index 1: it does not compete.
+    assert!(gps_index0_is_l1c(&gps_obs(vec![
+        range_only(Code::L1C),
+        range_only(Code::L2L)
+    ])));
+    // Two signals of index 0.
+    assert!(!gps_index0_is_l1c(&gps_obs(vec![
+        range_only(Code::L1C),
+        range_only(Code::L1W)
+    ])));
+    // One signal of index 0 that is not L1C.
+    assert!(!gps_index0_is_l1c(&gps_obs(vec![range_only(Code::L1W)])));
+    // Only GPS counts: a Galileo satellite with two signals of index 0.
+    let galileo = epoch(
+        0.0,
+        vec![
+            sat_obs(
+                System::Galileo,
+                4,
+                vec![range_only(Code::L1C), range_only(Code::L1X)],
+            ),
+            sat_obs(System::Gps, 4, vec![range_only(Code::L1C)]),
+        ],
+    );
+    assert!(gps_index0_is_l1c(&galileo));
+}
+
+fn at_time(time: Time) -> ObsEpoch {
+    ObsEpoch {
+        time,
+        satellites: Vec::new(),
+        code_selection: None,
+    }
+}
+
+/// R11g, P-S2. Source: `nextobsf` keeps a record with a difference of at most `DTTOL` in
+/// the epoch (`src/postpos.c:202`, `src/rtklib.h:260`), so the epochs are apart only
+/// when each difference is greater than `DTTOL`. The time of the second epoch is made with
+/// `first + DTTOL`, whose difference to the first is exactly `DTTOL`.
+#[test]
+fn premise_epochs_apart() {
+    let first = week_time(99, 10.0);
+    assert!(epochs_apart(&[at_time(first), at_time(first + 0.026)]));
+    assert!(!epochs_apart(&[at_time(first), at_time(first + DTTOL)]));
+    assert!(!epochs_apart(&[at_time(first), at_time(first - 0.026)]));
+    assert!(!epochs_apart(&[at_time(first), at_time(first)]));
+    // One pair in the middle is too close.
+    assert!(!epochs_apart(&[
+        at_time(first),
+        at_time(first + 1.0),
+        at_time(first + 1.01)
+    ]));
+    assert!(epochs_apart(&[]));
+    assert!(epochs_apart(&[at_time(first)]));
+}
+
+/// R11g, P-S3. Source: the rule of the premise (D14): no two records of one satellite
+/// have the same whole seconds of `toe` (so `uniqeph` removes none and no two sort keys
+/// are equal).
+#[test]
+fn premise_unique_gps_toe() {
+    let with_toe = |prn: u8, tow: f64| {
+        let mut eph = made_up_ephemeris();
+        eph.satellite = satellite(System::Gps, prn);
+        eph.toe = week_time(99, tow);
+        eph
+    };
+    assert!(unique_gps_toe(&[
+        with_toe(5, 7200.0),
+        with_toe(5, 14_400.0)
+    ]));
+    assert!(unique_gps_toe(&[with_toe(5, 7200.0), with_toe(6, 7200.0)]));
+    assert!(!unique_gps_toe(&[with_toe(5, 7200.0), with_toe(5, 7200.0)]));
+    // The same whole second, another fraction.
+    assert!(!unique_gps_toe(&[with_toe(5, 7200.0), with_toe(5, 7200.4)]));
+    assert!(unique_gps_toe(&[]));
+}
+
+fn line_at(week: i32, tow: f64) -> PosLine {
+    PosLine {
+        week,
+        tow,
+        latitude: 0.0,
+        longitude: 0.0,
+        height: 0.0,
+        q: 5,
+        ns: 0,
+        sdn: 0.0,
+        sde: 0.0,
+        sdu: 0.0,
+        sdne: 0.0,
+        sdeu: 0.0,
+        sdun: 0.0,
+        age: 0.0,
+        ratio: 0.0,
+    }
+}
+
+/// R11h. Source: `outsols` prints the next week and the time of week 0.000 when less
+/// than 0.0005 s is left in the week (`src/solution.c:1757-1760`), and the time of week
+/// with 3 decimals (`src/solution.c:1761`). So the test is on the whole GPS time with
+/// the bound of `TIME_BOUND` (0.0005 s and a margin).
+#[test]
+fn same_solution_time_compares_the_whole_time() {
+    // 0.0003 s before the end of week 99, printed as week 100, time of week 0.0.
+    let end = week_time(99, convbin::WEEK_SECONDS - 0.0003);
+    assert!(same_solution_time(end, &line_at(100, 0.0)));
+    // The same time against the time of week 0.001 of week 100: 0.0013 s apart.
+    assert!(!same_solution_time(end, &line_at(100, 0.001)));
+    let time = week_time(99, 10.0004);
+    assert!(same_solution_time(time, &line_at(99, 10.0)));
+    let time = week_time(99, 10.0006);
+    assert!(!same_solution_time(time, &line_at(99, 10.0)));
+    // The same time of week in another week.
+    assert!(!same_solution_time(time, &line_at(100, 10.0)));
+    // A line that is not a time.
+    assert!(!same_solution_time(time, &line_at(99, f64::NAN)));
+}
+
+// ---------------------------------------------------------------------------------
+// The control of `compare_spp_run` on public data (R11i)
+// ---------------------------------------------------------------------------------
+
+/// The counts that a run has, from the lines and the number of epochs: they are found at
+/// run time, as the record counts of a local run are.
+fn counts_of(epochs: usize, lines: &[PosLine]) -> SppCounts {
+    let mut per_q = [0; convbin::Q_VALUES];
+    for (index, count) in per_q.iter_mut().enumerate() {
+        *count = lines
+            .iter()
+            .filter(|line| usize::from(line.q) == index + 1)
+            .count() as u64;
+    }
+    SppCounts {
+        epochs: epochs as u64,
+        solutions: lines.len() as u64,
+        without_solution: (epochs - lines.len()) as u64,
+        per_q,
+    }
+}
+
+/// One `Spp` over the epochs in order.
+fn run_spp(
+    options: SppOptions,
+    epochs: &[ObsEpoch],
+    nav: &Navigation,
+) -> Vec<Result<Solution, Error>> {
+    let mut spp = Spp::new(options);
+    epochs.iter().map(|epoch| spp.solve(epoch, nav)).collect()
+}
+
+/// The positive control: the public GPS data of RR-10 and its C output
+/// `spp_gps_0759.pos` (the run `rnx2rtkp -p 0 -sys G`, `testdata/reference/commands.txt`).
+struct Control {
+    results: Vec<Result<Solution, Error>>,
+    lines: Vec<PosLine>,
+    counts: SppCounts,
+}
+
+fn control() -> Control {
+    let rinex = common::testdata("rinex");
+    let epochs = read_obs_file(rinex.join("07590920.05o"))
+        .expect("stored observation file")
+        .epochs;
+    let nav = read_nav_file(rinex.join("07590920.05n")).expect("stored navigation file");
+    let results = run_spp(SppOptions::default(), &epochs, &nav);
+    let lines = common::read_pos_lines();
+    let counts = counts_of(epochs.len(), &lines);
+    Control {
+        results,
+        lines,
+        counts,
+    }
+}
+
+#[test]
+fn compare_spp_run_accepts_the_public_run() {
+    let control = control();
+    assert!(control.counts.solutions > 0);
+    assert!(control.counts.without_solution > 0);
+    assert!(matches!(
+        compare_spp_run(&control.results, &control.lines, &control.counts),
+        Ok(())
+    ));
+}
+
+/// One change of the control gives its rule. Each case changes one thing, so the rule that
+/// the check returns is the first one that the change breaks (the order of D15).
+#[test]
+fn compare_spp_run_names_the_rule_that_a_change_breaks() {
+    let control = control();
+    let run =
+        |lines: &[PosLine], counts: &SppCounts| compare_spp_run(&control.results, lines, counts);
+    let counts = |change: &dyn Fn(&mut SppCounts)| {
+        let mut counts = counts_of(control.results.len(), &control.lines);
+        change(&mut counts);
+        counts
+    };
+    let lines = |change: &dyn Fn(&mut Vec<PosLine>)| {
+        let mut lines = control.lines.clone();
+        change(&mut lines);
+        lines
+    };
+    // S1.
+    assert!(matches!(
+        run(&control.lines, &counts(&|c| c.epochs += 1)),
+        Err(SppRule::Epochs)
+    ));
+    assert!(matches!(
+        run(&lines(&|l| l.truncate(l.len() - 1)), &control.counts),
+        Err(SppRule::Lines)
+    ));
+    let mut more = control.lines.clone();
+    more.push(more[more.len() - 1].clone());
+    assert!(matches!(
+        run(&more, &counts(&|c| c.solutions += 1)),
+        Err(SppRule::Solutions)
+    ));
+    assert!(matches!(
+        run(&control.lines, &counts(&|c| c.without_solution += 1)),
+        Err(SppRule::WithoutSolution)
+    ));
+    // S2, one change of the first line each.
+    let first = |change: &dyn Fn(&mut PosLine)| lines(&|l| change(&mut l[0]));
+    assert!(matches!(
+        run(&first(&|l| l.tow += 0.001), &control.counts),
+        Err(SppRule::Time)
+    ));
+    // 2e-9 deg of latitude is about 2.2e-4 m.
+    assert!(matches!(
+        run(&first(&|l| l.latitude += 2e-9), &control.counts),
+        Err(SppRule::Position)
+    ));
+    assert!(matches!(
+        run(&first(&|l| l.q = 1), &control.counts),
+        Err(SppRule::Q)
+    ));
+    assert!(matches!(
+        run(&first(&|l| l.ns += 1), &control.counts),
+        Err(SppRule::Ns)
+    ));
+    assert!(matches!(
+        run(&first(&|l| l.sdn += 0.001), &control.counts),
+        Err(SppRule::Deviation)
+    ));
+    assert!(matches!(
+        run(&first(&|l| l.age = 1.0), &control.counts),
+        Err(SppRule::AgeRatio)
+    ));
+    // S3: the count of Q 5 moves to Q 1.
+    assert!(matches!(
+        run(
+            &control.lines,
+            &counts(&|c| {
+                c.per_q[0] += c.per_q[4];
+                c.per_q[4] = 0;
+            })
+        ),
+        Err(SppRule::PerQ)
+    ));
+}
+
+/// `Empty`: one epoch with no satellite gives `Err`, no line, and the counts 1, 0 and 1.
+#[test]
+fn compare_spp_run_needs_a_solution() {
+    let nav = Navigation::new(Vec::new(), None);
+    let empty = at_time(week_time(99, 10.0));
+    let results = run_spp(SppOptions::default(), &[empty], &nav);
+    assert!(results[0].is_err());
+    let counts = SppCounts {
+        epochs: 1,
+        solutions: 0,
+        without_solution: 1,
+        per_q: [0; convbin::Q_VALUES],
+    };
+    assert!(matches!(
+        compare_spp_run(&results, &[], &counts),
+        Err(SppRule::Empty)
+    ));
+}
+
+/// `Raim`: the public data of RR-55 (`testdata/rinex/str1_raim_fault.rnx` with the
+/// navigation file, the systems of section 11 of `testdata/reference/commands.txt`). With
+/// RAIM on, C excludes a satellite (`excluded by raim` in
+/// `spp_raim_on_fault_trace.txt`), so the solutions of the library carry the excluded
+/// satellite and the rule `Raim` fires. With RAIM off the same data and
+/// `spp_raim_off_fault.pos` pass.
+#[test]
+fn compare_spp_run_names_raim() {
+    let rinex = common::testdata("rinex");
+    let epochs = read_obs_file(rinex.join("str1_raim_fault.rnx"))
+        .expect("stored fault file")
+        .epochs;
+    let nav = read_nav_file(rinex.join("STR100AUS_R_20263000000_01D_MN.rnx"))
+        .expect("stored navigation file");
+    let run = |raim: bool, pos: &str| {
+        let mut options = SppOptions::default();
+        options.systems = vec![
+            System::Gps,
+            System::Glonass,
+            System::Galileo,
+            System::Qzss,
+            System::BeiDou,
+        ];
+        options.raim = raim;
+        let results = run_spp(options, &epochs, &nav);
+        let text = std::fs::read_to_string(common::testdata("reference").join(pos))
+            .expect("stored solution file");
+        let lines = common::parse_pos_lines(&text);
+        let counts = counts_of(epochs.len(), &lines);
+        compare_spp_run(&results, &lines, &counts)
+    };
+    assert!(matches!(
+        run(true, "spp_raim_on_fault.pos"),
+        Err(SppRule::Raim)
+    ));
+    assert!(matches!(run(false, "spp_raim_off_fault.pos"), Ok(())));
 }
