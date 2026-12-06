@@ -1493,6 +1493,7 @@ fn local_live_inputs_304() {
             .all(|epoch| epoch.code_selection == Some(selection)),
         "B0B an epoch has another code selection"
     );
+    assert!(!log.epochs.is_empty(), "B0E the decoder gives no epoch");
     assert!(
         log.epochs.iter().all(|epoch| convbin::same_code_choice(
             epoch,

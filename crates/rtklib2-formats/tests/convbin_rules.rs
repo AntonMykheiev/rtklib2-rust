@@ -4204,26 +4204,6 @@ fn options_of_runs_4_and_5() {
     assert_eq!(gps_options().systems, [System::Gps]);
 }
 
-/// A made-up satellite observation with the given signals (pseudorange only).
-fn made_up_obs(satellite: Satellite, signals: &[(Code, f64)]) -> SatObs {
-    SatObs {
-        satellite,
-        signals: signals
-            .iter()
-            .map(|(code, range)| signal(*code, Some(*range), None, 0))
-            .collect(),
-    }
-}
-
-/// An epoch of the given satellites at a made-up time.
-fn made_up_epoch(satellites: Vec<SatObs>) -> ObsEpoch {
-    ObsEpoch {
-        time: week_time(99, 1.0),
-        satellites,
-        code_selection: None,
-    }
-}
-
 /// A5. The selection is made from the list `[L1B, L1C]` for Galileo, so the list order is
 /// not the priority: Galileo `CABXZ` (`src/rtkcmn.c:273`) puts `C` first, as `set_index`
 /// does (`src/rinex.c:1026-1036`). SPP reads slot 0 only (`src/pntpos.c:118`).
@@ -4232,13 +4212,17 @@ fn same_code_choice_rules() {
     let mut selection = CodeSelection::default();
     selection.select(System::Galileo, &[Code::L1B, Code::L1C]);
     selection.select(System::Gps, &[Code::L1C]);
-    let galileo = satellite(System::Galileo, 5);
-    let both = made_up_obs(galileo, &[(Code::L1B, 2.0e7), (Code::L1C, 2.1e7)]);
-    let only_b = made_up_obs(galileo, &[(Code::L1B, 2.0e7)]);
-    let only_c = made_up_obs(galileo, &[(Code::L1C, 2.1e7)]);
-    let gps = made_up_obs(satellite(System::Gps, 3), &[(Code::L1C, 2.2e7)]);
+    let range = |code: Code, value: f64| signal(code, Some(value), None, 0);
+    let both = sat_obs(
+        System::Galileo,
+        5,
+        vec![range(Code::L1B, 2.0e7), range(Code::L1C, 2.1e7)],
+    );
+    let only_b = sat_obs(System::Galileo, 5, vec![range(Code::L1B, 2.0e7)]);
+    let only_c = sat_obs(System::Galileo, 5, vec![range(Code::L1C, 2.1e7)]);
+    let gps = sat_obs(System::Gps, 3, vec![range(Code::L1C, 2.2e7)]);
     let check = |obs: &SatObs, systems: &[System]| {
-        same_code_choice(&made_up_epoch(vec![obs.clone()]), &selection, systems)
+        same_code_choice(&epoch(1.0, vec![obs.clone()]), &selection, systems)
     };
     let all = [System::Gps, System::Galileo];
     assert!(check(&both, &all));
@@ -4250,9 +4234,10 @@ fn same_code_choice_rules() {
 
 /// A6. The source is `satexclude` for GLONASS: out when `(svh & 9) != 0` or
 /// `(svh & 6) == 4` (`src/rtkcmn.c:543-547`), applied to `svh` and to `svh & 1`, the part
-/// that the writer keeps (`src/rinex.c:2975`). `svh` 0 is healthy both ways; 1 and 9 are out
-/// both ways; 8 is out live and healthy in the file; 4 is out live (`(4 & 6) == 4`) and
-/// healthy in the file; 2 is healthy both ways (`(2 & 6)` is 2).
+/// that the writer keeps in a file below version 3.05 (`src/rinex.c:2975`). `svh` 0 is
+/// healthy both ways; 1 and 9 are out both ways; 8 is out live and healthy in the file; 4
+/// is out live (`(4 & 6) == 4`) and healthy in the file; 2 is healthy both ways (`(2 & 6)`
+/// is 2).
 #[test]
 fn glonass_health_kept_rules() {
     let with_svh = |svh: u32| GlonassEphemeris {

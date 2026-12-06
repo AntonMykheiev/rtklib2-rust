@@ -2295,9 +2295,11 @@ const GLONASS_SVH_PAIR_MASK: u32 = 6;
 /// The value of `svh & 6` that puts a GLONASS satellite out (`src/rtkcmn.c:544`).
 const GLONASS_SVH_PAIR_OUT: u32 = 4;
 
-/// The part of `svh` that the 3.04 and 3.05 writer keeps: `geph->svh & 1`
-/// (`src/rinex.c:2975`). The receiver decoder sets `svh = (ln << 3) | Bn`
-/// (`src/rcvraw.c:959`), so bit 3 (`ln`) is lost in the file.
+/// The part of `svh` that the writer keeps in a file below version 3.05 (2.11, 3.04):
+/// `geph->svh & 1` (`src/rinex.c:2975`). A 3.05 file also keeps bits 1 to 3
+/// (`(geph->svh >> 1) & 7`, `src/rinex.c:2989-2994`), which the reader puts back
+/// (`src/rinex.c:1352-1356`). The receiver decoder sets `svh = (ln << 3) | Bn`
+/// (`src/rcvraw.c:959`), so bit 3 (`ln`) is lost only in a file below 3.05.
 const GLONASS_SVH_FILE_MASK: u32 = 1;
 
 /// Whether C `satexclude` leaves a GLONASS satellite out for this `svh`
@@ -2307,10 +2309,10 @@ fn c_glonass_out(svh: u32) -> bool {
 }
 
 /// Premise B2 (known difference KC2): for each record, `satexclude` gives the same answer for
-/// the `svh` of the decoder and for `svh & 1`, the part that the file keeps. So a record with
-/// `ln` set and `Bn` clear (`svh` 8) makes it false: the live path leaves the satellite out
-/// and the file does not (sources: `src/rcvraw.c:959`, `src/rinex.c:2975`,
-/// `src/rtkcmn.c:543-547`).
+/// the `svh` of the decoder and for `svh & 1`, the part that a file below version 3.05
+/// (runs 4 and 5 use 3.04 files) keeps. So a record with `ln` set and `Bn` clear (`svh` 8)
+/// makes it false: the live path leaves the satellite out and the file does not (sources:
+/// `src/rcvraw.c:959`, `src/rinex.c:2975`, `src/rtkcmn.c:543-547`).
 pub fn glonass_health_kept(records: &[&GlonassEphemeris]) -> bool {
     records.iter().all(|record| {
         c_glonass_out(record.svh) == c_glonass_out(record.svh & GLONASS_SVH_FILE_MASK)

@@ -42,7 +42,7 @@
 //!
 //! The rules of the routing are those of the test oracle `decode_ubx_log` of the tests of
 //! `rtklib2-formats` (the input loop of the C program `convbin`), except the limit of the
-//! waiting queue.
+//! waiting queue and the sort of the satellites before the solve.
 //!
 //! # C and the known differences
 //!
