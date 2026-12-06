@@ -709,9 +709,9 @@ are not in Git (operator decision Q3), and no CI test needs them. This section h
 only tool data: the build and run commands, the tool versions and hashes, the line
 formats and the commands that count. It holds no number that comes from a local file:
 no size, no hash and no count of the log or of its C output. These numbers are only in
-the local record file (see "Local record file") and in the task record (Jira RR-26).
-This section also holds no position, no line of a local file, no observation,
-ephemeris or ION value, no epoch time and no satellite id.
+the local record file (see "Local record file") and in the task records (Jira RR-26, and
+RR-77 for runs 6 to 8). This section also holds no position, no line of a local file, no
+observation, ephemeris or ION value, no epoch time and no satellite id.
 
 <name> is zedf9p_20261205.
 
@@ -750,7 +750,7 @@ Hashes of the programs
   __FILE__.
 
 Runs
-  Date of the runs: 2026-12-05. Platform: as section 3. The working folder is the
+  Date of runs 1 to 5: 2026-12-05. Platform: as section 3. The working folder is the
   repository root, and the programs are called by absolute path. <out> is a new empty
   folder outside the repository. After runs 1 and 2 the 5 RINEX files are copied to
   testdata-local/reference/. Runs 3 to 5 read these copies by the relative path, so the
@@ -763,18 +763,41 @@ Runs
   3  <bin>/rnx2rtkp -p 0 -sys G -o <out>/<name>_spp_gps.pos testdata-local/reference/<name>.obs testdata-local/reference/<name>.nav
   4  <bin>/rnx2rtkp -p 0 -sys G,R,E -o <out>/<name>_304_spp_gre.pos testdata-local/reference/<name>_304.obs testdata-local/reference/<name>_304.nav
   5  <bin>/rnx2rtkp -p 0 -sys G,R,E,J,C -o <out>/<name>_304_spp_all.pos testdata-local/reference/<name>_304.obs testdata-local/reference/<name>_304.nav
+  6  <bin>/convbin -r ubx -ro -MULTICODE -v 3.05 -od -os -oi -o <out>/<name>_305.obs -n <out>/<name>_305.nav testdata-local/ubx/<name>.ubx
+  7  <bin>/rnx2rtkp -p 0 -sys G,R,E -o <out>/<name>_305nav_spp_gre.pos testdata-local/reference/<name>_304.obs testdata-local/reference/<name>_305.nav
+  8  <bin>/rnx2rtkp -p 0 -sys G,R,E,J,C -o <out>/<name>_305nav_spp_all.pos testdata-local/reference/<name>_304.obs testdata-local/reference/<name>_305.nav
+
+  Runs 6 to 8 (task RR-77). Date of the runs: 2026-12-06. Builds, platform, working
+  folder and <out> as for runs 1 to 5, with no options file and no -k file. After
+  run 6 only <name>_305.nav is copied to testdata-local/reference/. Runs 7 and 8
+  read this copy and the 3.04 observation file of run 2 by the relative path; then
+  the 2 .pos files are copied. -v 3.05 gives rnxver 305
+  (app/consapp/convbin/convbin.c line 525). The 3.05 navigation file differs from
+  the 3.04 file of run 2 only in the run time (see "Run time in the RINEX files"),
+  in the version of the header line "RINEX VERSION / TYPE" and in line 5 of each
+  GLONASS record (template (h2)): every other rnxver test of src/rinex.c and
+  src/convrnx.c for a navigation file gives the same result for 304 and 305. So
+  runs 7 and 8 differ from runs 4 and 5 only in the GLONASS dtaun, the group delay
+  of the first record of a satellite (src/pntpos.c lines 82 to 86 and 168 to 171),
+  and in the bits 1 to 3 of the GLONASS health (src/rinex.c lines 1352 to 1356,
+  src/rtkcmn.c lines 543 to 547). The 3.05 observation file is not used: the
+  version digit test of src/convrnx.c lines 422 to 428 can give it other types.
+  "GPS week" below holds for run 6 as for runs 1 and 2.
 
   Run 1 writes no SBAS and no Galileo navigation file. Options not used: -trace and -x
   (a trace file would land in the working folder), -k, -halfc (src/convrnx.c lines
   1079 to 1081 would change phases), -sortsats (src/convrnx.c lines 1083 to 1085 would
   change the order of the satellites), and every convbin option for time, frequency,
   mask and header data.
-  Not stored: <out>/<name>_spp_gps_events.pos, <out>/<name>_304_spp_gre_events.pos and
-  <out>/<name>_304_spp_all_events.pos. rnx2rtkp always writes the header of such a file
-  (src/postpos.c lines 1150 to 1153) and a line only for an epoch with an event time
-  (lines 468 to 474 and 490 to 496). convbin writes an event only after a UBX-TIM-TM2
-  frame (src/rcv/ublox.c line 1351; src/rinex.c lines 2509 to 2511 and 2588 to 2590),
-  and the log has none, so these files hold only header lines.
+  Not stored: <out>/<name>_spp_gps_events.pos, <out>/<name>_304_spp_gre_events.pos,
+  <out>/<name>_304_spp_all_events.pos, <out>/<name>_305nav_spp_gre_events.pos and
+  <out>/<name>_305nav_spp_all_events.pos. rnx2rtkp always writes the header of such
+  a file (src/postpos.c lines 1150 to 1153) and a line only for an epoch with an
+  event time (lines 468 to 474 and 490 to 496). convbin writes an event only after a
+  UBX-TIM-TM2 frame (src/rcv/ublox.c line 1351; src/rinex.c lines 2509 to 2511 and
+  2588 to 2590), and the log has none, so these files hold only header lines. Also
+  not stored: <out>/<name>_305.obs of run 6; runs 7 and 8 read the 3.04 observation
+  file of run 2.
 
   Run time in the RINEX files. Every RINEX file of convbin has the time of the run in
   columns 41 to 60 of its header line "PGM / RUN BY / DATE": the text of timestr_rnx,
@@ -822,8 +845,8 @@ Local record file
     N09  lines "ION ALPHA" and "ION BETA" of the 2.11 GPS navigation file ((e))
     N10  lines "IONOSPHERIC CORR" of the 3.04 navigation file with GPSA, GPSB, GAL,
          QZSA, QZSB, BDSA, BDSB, IRNA and IRNB in columns 1 to 4 ((e))
-    N11  solution lines of runs 3, 4 and 5
-    N12  epochs of the input of runs 3, 4 and 5 without a solution line
+    N11  solution lines of runs 3, 4, 5, 7 and 8
+    N12  epochs of the input of runs 3, 4, 5, 7 and 8 without a solution line
     N13  solution lines of run 3 with Q = 1, 2, 3, 4, 5, 6 and 7 (src/rtklib.h lines
          409 to 415); Q is field 6 ((i))
     N14  the same for run 4
@@ -831,6 +854,10 @@ Local record file
     N16  all satellite codes of the 2.11 observation file, all record lines of the
          3.04 observation file and all records of the 3.04 navigation file; they
          equal the sums of N02, N03 and N08
+    N17  the same as N13 for run 7
+    N18  the same as N13 for run 8
+    N19  records of the 3.05 navigation file, per system ((h2)); the test
+         local_glonass_305 checks that they equal N08
 
   Run the script in the root of the main checkout (the only checkout with
   testdata-local/) in a POSIX shell on the platform of section 3:
@@ -843,6 +870,7 @@ Local record file
   N=zedf9p_20261205
   F=testdata-local/reference/$N
   P3=${F}_spp_gps.pos; P4=${F}_304_spp_gre.pos; P5=${F}_304_spp_all.pos
+  P7=${F}_305nav_spp_gre.pos; P8=${F}_305nav_spp_all.pos
   SYS="G R E S J C I"
   ION="GPSA GPSB GAL QZSA QZSB BDSA BDSB IRNA IRNB"
   body() { awk '/END OF HEADER/{b=1;next} b' "$1"; }
@@ -852,14 +880,15 @@ Local record file
   recs3() { body ${F}_304.obs | grep -c "^$1"; }
   types3() { awk -v s="$1" '/SYS \/ # \/ OBS TYPES/&&substr($0,1,1)==s{n=$2} END{print n+0}' ${F}_304.obs; }
   navs3() { body ${F}_304.nav | grep -c "^$1"; }
+  navs5() { body ${F}_305.nav | grep -c "^$1"; }
   ion3() { grep -c "^$1 .*IONOSPHERIC CORR" ${F}_304.nav; }
   e2() { body $F.obs | grep -cE '^( [ 0-9][0-9]){6}\.[0-9]{7} '; }
   e3() { body ${F}_304.obs | grep -c '^>'; }
   sol() { grep -c '^[^%]' "$1"; }
   q() { awk '!/^%/{n[$6]++} END{for(k=1;k<=7;k++) printf " %d",n[k]+0}' "$1"; }
   echo "set $N"
-  for f in $F.gnav $F.nav $F.obs ${F}_304.nav ${F}_304.obs $P5 $P4 $P3 \
-      testdata-local/ubx/$N.ubx; do
+  for f in $F.gnav $F.nav $F.obs ${F}_304.nav ${F}_304.obs $P5 $P4 ${F}_305.nav $P8 \
+      $P7 $P3 testdata-local/ubx/$N.ubx; do
     echo "file $f $(wc -c < $f | tr -d ' ') $(shasum -a 256 $f | cut -c1-64)"
   done
   echo "count N01 $(e2) $(e3)"
@@ -872,12 +901,15 @@ Local record file
   echo "count N08$(each navs3 $SYS)"
   echo "count N09 $(grep -c 'ION ALPHA' $F.nav) $(grep -c 'ION BETA' $F.nav)"
   echo "count N10$(each ion3 $ION)"
-  echo "count N11 $(sol $P3) $(sol $P4) $(sol $P5)"
-  echo "count N12 $(( $(e2) - $(sol $P3) )) $(( $(e3) - $(sol $P4) )) $(( $(e3) - $(sol $P5) ))"
+  echo "count N11 $(sol $P3) $(sol $P4) $(sol $P5) $(sol $P7) $(sol $P8)"
+  echo "count N12 $(( $(e2) - $(sol $P3) )) $(( $(e3) - $(sol $P4) )) $(( $(e3) - $(sol $P5) )) $(( $(e3) - $(sol $P7) )) $(( $(e3) - $(sol $P8) ))"
   echo "count N13$(q $P3)"
   echo "count N14$(q $P4)"
   echo "count N15$(q $P5)"
   echo "count N16 $(body $F.obs | grep -oE '[A-Z][0-9][0-9]' | lines) $(body ${F}_304.obs | grep -vc '^>') $(body ${F}_304.nav | grep -c '^[A-Z]')"
+  echo "count N17$(q $P7)"
+  echo "count N18$(q $P8)"
+  echo "count N19$(each navs5 $SYS)"
   echo "end"
   --- end of the record script ---
 
@@ -987,6 +1019,18 @@ Parse templates (line kinds that tests read)
           position (km), velocity (km/s) and acceleration (km/s2) of x, y and z, then
           svh on line 2, the URA in m (uravalue of sva) on line 3 and 0 on line 4
           (lines 3069 to 3084).
+  (h2) 3.05 navigation file of run 6 (one file for all systems). As (h), with two
+      differences: the header line "RINEX VERSION / TYPE" has the version 3.05
+      (line 2760), and a GLONASS record has 5 lines (line 2989: opt->rnxver>=305).
+      Lines 1 to 4 are those of the GLONASS record of (h), so line 2 still holds
+      only svh & 1 (line 2975). Line 5 (lines 2990 to 2994) starts with 4 blanks
+      and holds 4 values in the columns of the next lines of (h), each in the form
+      of (e) with n = 12: the status flags (flags of geph_t, src/rtklib.h line
+      684), dtaun in s (the delay between L1 and L2, src/rtklib.h line 692), the
+      accuracy index sva (the FT field of the message, src/rcvraw.c line 944; no
+      unit) and (svh >> 1) & 7, the bits 1 to 3 of the health (src/rtklib.h line
+      683: bit 1 Cn, bit 2 Cn_a, bit 3 ln). The C reader puts these bits back with
+      svh |= value << 1 (lines 1352 to 1356).
   (i) The .pos files. The lines that start with % are the header; it has two
       "% inp file" lines with the paths of the run command. Each solution line has the
       15 fields of the list in section 9 (week, tow, latitude, longitude, height, Q,

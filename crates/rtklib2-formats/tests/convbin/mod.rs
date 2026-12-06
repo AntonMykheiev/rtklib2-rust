@@ -2295,12 +2295,33 @@ const GLONASS_SVH_PAIR_MASK: u32 = 6;
 /// The value of `svh & 6` that puts a GLONASS satellite out (`src/rtkcmn.c:544`).
 const GLONASS_SVH_PAIR_OUT: u32 = 4;
 
-/// The part of `svh` that the writer keeps in a file below version 3.05 (2.11, 3.04):
-/// `geph->svh & 1` (`src/rinex.c:2975`). A 3.05 file also keeps bits 1 to 3
-/// (`(geph->svh >> 1) & 7`, `src/rinex.c:2989-2994`), which the reader puts back
-/// (`src/rinex.c:1352-1356`). The receiver decoder sets `svh = (ln << 3) | Bn`
-/// (`src/rcvraw.c:959`), so bit 3 (`ln`) is lost only in a file below 3.05.
-const GLONASS_SVH_FILE_MASK: u32 = 1;
+/// The part of `svh` that the writer keeps in line 2 of a GLONASS record: `geph->svh & 1`
+/// (`src/rinex.c:2975`), read back as `svh=(int)data[6]` (`src/rinex.c:1348`).
+const GLONASS_SVH_LINE_2_MASK: u32 = 1;
+
+/// The mask of the extension that a 3.05 file writes in line 5: `(geph->svh >> 1) & 7`
+/// (`src/rinex.c:2994`).
+const GLONASS_SVH_EXTENSION_MASK: u32 = 7;
+
+/// The shift of the extension: the writer shifts right by one (`src/rinex.c:2994`), the
+/// reader puts it back with `svh |= data[18] << 1` (`src/rinex.c:1356`).
+const GLONASS_SVH_EXTENSION_SHIFT: u32 = 1;
+
+/// The GLONASS health that a navigation file of version `rnxver` keeps and that the C
+/// reader gives back. Below 3.05 (2.11, 3.04) only `svh & 1` (`src/rinex.c:2975`, `:1348`).
+/// From 3.05 also bits 1 to 3 (`(svh >> 1) & 7`, `src/rinex.c:2994`, put back with `<< 1`
+/// at `:1356`), so `svh & 15`. The receiver decoder sets `svh = (ln << 3) | Bn`
+/// (`src/rcvraw.c:959`), so bit 3 (`ln`) is lost only in a file below 3.05. This is the
+/// one owner of the rule for the tests of every file version.
+pub fn glonass_file_svh(svh: u32, rnxver: u32) -> u32 {
+    let line_2 = svh & GLONASS_SVH_LINE_2_MASK;
+    if rnxver < RINEX_VERSION_305 {
+        return line_2;
+    }
+    line_2
+        | (((svh >> GLONASS_SVH_EXTENSION_SHIFT) & GLONASS_SVH_EXTENSION_MASK)
+            << GLONASS_SVH_EXTENSION_SHIFT)
+}
 
 /// Whether C `satexclude` leaves a GLONASS satellite out for this `svh`
 /// (`src/rtkcmn.c:543-547`).
@@ -2309,13 +2330,13 @@ fn c_glonass_out(svh: u32) -> bool {
 }
 
 /// Premise B2 (known difference KC2): for each record, `satexclude` gives the same answer for
-/// the `svh` of the decoder and for `svh & 1`, the part that a file below version 3.05
-/// (runs 4 and 5 use 3.04 files) keeps. So a record with `ln` set and `Bn` clear (`svh` 8)
-/// makes it false: the live path leaves the satellite out and the file does not (sources:
-/// `src/rcvraw.c:959`, `src/rinex.c:2975`, `src/rtkcmn.c:543-547`).
+/// the `svh` of the decoder and for the part that a file below version 3.05 keeps
+/// (`glonass_file_svh`; runs 4 and 5 use 3.04 files). So a record with `ln` set and `Bn`
+/// clear (`svh` 8) makes it false: the live path leaves the satellite out and the file does
+/// not (sources: `src/rcvraw.c:959`, `src/rinex.c:2975`, `src/rtkcmn.c:543-547`).
 pub fn glonass_health_kept(records: &[&GlonassEphemeris]) -> bool {
     records.iter().all(|record| {
-        c_glonass_out(record.svh) == c_glonass_out(record.svh & GLONASS_SVH_FILE_MASK)
+        c_glonass_out(record.svh) == c_glonass_out(glonass_file_svh(record.svh, RINEX_VERSION_304))
     })
 }
 
@@ -2338,6 +2359,11 @@ pub fn unique_glonass_toe(records: &[GlonassEphemeris]) -> bool {
 /// The RINEX version of run 2 (`-v 3.04`): C `rnxver` is `(int)(atof("3.04")*100.0)`
 /// (`app/consapp/convbin/convbin.c:525`).
 pub const RINEX_VERSION_304: u32 = 304;
+
+/// The RINEX version of run 6 (`-v 3.05`): `rnxver` is `(int)(atof("3.05")*100.0)`
+/// (`app/consapp/convbin/convbin.c:525`); the first version whose GLONASS record has line 5
+/// (`src/rinex.c:2989`).
+pub const RINEX_VERSION_305: u32 = 305;
 
 /// The first `rnxver` of RINEX 3: the digit of `ver3code` is compared with
 /// `'0'+rnxver-300` (`src/convrnx.c:422-424`).

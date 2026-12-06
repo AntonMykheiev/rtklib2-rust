@@ -27,9 +27,10 @@ pub const LOCAL_RECORD: &str = "reference/local-record.txt";
 pub const ZEDF9P_20261205: &str = "zedf9p_20261205";
 
 /// Ids of the counts of the data set `zedf9p_20261205` and the number of values of each
-/// (RR-26 comment 19211, NB2; the ids are the ones of "Counts of this data set" in
-/// section 10 of `testdata/reference/commands.txt`).
-pub const ZEDF9P_20261205_COUNTS: [(&str, usize); 16] = [
+/// (RR-26 comment 19211, NB2; N11 and N12 with 5 values and N17 to N19: task RR-77; the ids
+/// are the ones of "Counts of this data set" in section 10 of
+/// `testdata/reference/commands.txt`).
+pub const ZEDF9P_20261205_COUNTS: [(&str, usize); 19] = [
     ("N01", 2),
     ("N02", 7),
     ("N03", 7),
@@ -40,12 +41,15 @@ pub const ZEDF9P_20261205_COUNTS: [(&str, usize); 16] = [
     ("N08", 7),
     ("N09", 2),
     ("N10", 9),
-    ("N11", 3),
-    ("N12", 3),
+    ("N11", 5),
+    ("N12", 5),
     ("N13", 7),
     ("N14", 7),
     ("N15", 7),
     ("N16", 3),
+    ("N17", 7),
+    ("N18", 7),
+    ("N19", 7),
 ];
 
 /// The number of systems in a count of the record that is given per system.
@@ -269,8 +273,8 @@ pub fn parse_local_record(
 }
 
 /// Builds a path in the folder `reference/` of the local folder, from the set name and
-/// the ending of the file name (the variables `F`, `P3`, `P4` and `P5` of the record
-/// script of section 10 of `testdata/reference/commands.txt`).
+/// the ending of the file name (the variables `F`, `P3`, `P4`, `P5`, `P7` and `P8` of the
+/// record script of section 10 of `testdata/reference/commands.txt`).
 fn reference_relative(set: &str, ending: &str) -> String {
     format!("reference/{set}{ending}")
 }
@@ -306,6 +310,23 @@ pub fn rinex3_obs_relative(set: &str) -> String {
     reference_relative(set, "_304.obs")
 }
 
+/// The 3.05 navigation file of run 6, relative to the local folder.
+pub fn rinex305_nav_relative(set: &str) -> String {
+    reference_relative(set, "_305.nav")
+}
+
+/// The solution file of run 7 (`-sys G,R,E` with the 3.05 navigation file, the variable
+/// `P7`), relative to the local folder.
+pub fn spp_gre_305nav_pos_relative(set: &str) -> String {
+    reference_relative(set, "_305nav_spp_gre.pos")
+}
+
+/// The solution file of run 8 (`-sys G,R,E,J,C` with the 3.05 navigation file, the
+/// variable `P8`), relative to the local folder.
+pub fn spp_all_305nav_pos_relative(set: &str) -> String {
+    reference_relative(set, "_305nav_spp_all.pos")
+}
+
 /// The solution file of run 5 (`-sys G,R,E,J,C`, the variable `P5`), relative to the
 /// local folder.
 pub fn spp_all_pos_relative(set: &str) -> String {
@@ -325,7 +346,7 @@ pub fn spp_gps_pos_relative(set: &str) -> String {
 }
 
 /// The files of a local data set, as the record script of section 10 of
-/// `testdata/reference/commands.txt` writes them: 9 paths from the repository root, in
+/// `testdata/reference/commands.txt` writes them: 12 paths from the repository root, in
 /// byte order (the order the record keeps, rule P8). The names come from the helpers
 /// above, which are the one owner of the names.
 pub fn data_set_files(set: &str) -> Vec<String> {
@@ -337,6 +358,9 @@ pub fn data_set_files(set: &str) -> Vec<String> {
         rinex3_obs_relative(set),
         spp_all_pos_relative(set),
         spp_gre_pos_relative(set),
+        rinex305_nav_relative(set),
+        spp_all_305nav_pos_relative(set),
+        spp_gre_305nav_pos_relative(set),
         spp_gps_pos_relative(set),
         ubx_log_relative(set),
     ]
