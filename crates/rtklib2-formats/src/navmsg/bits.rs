@@ -133,7 +133,8 @@ impl<'a> Cursor<'a> {
 /// `src/rtklib.h:90` (the same value, 3.1415926535898).
 #[allow(
     clippy::approx_constant,
-    reason = "the value is the pi of the interface documents that C SC2RAD uses (src/rtklib.h:90), not core::f64::consts::PI"
+    reason = "the value is the pi of the interface documents that C SC2RAD uses \
+              (src/rtklib.h:90), not core::f64::consts::PI"
 )]
 pub(crate) const SC2RAD: f64 = 3.1415926535898;
 

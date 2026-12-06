@@ -181,9 +181,9 @@ impl SfrbxDecoder {
     /// page with wrong even/odd bits, a wrong CRC or an SVID that is not the satellite of the
     /// message (C returns -1; KE1 of [`navmsg::galileo_inav`](crate::navmsg::galileo_inav)),
     /// a Galileo message of E6 (`sigId` 8, before the length is checked,
-    /// `src/rcv/ublox.c:1220-1224`) and a Galileo message of E5a (`sigId` 3, F/NAV, which is not decoded: KE2 of
-    /// [`navmsg::galileo_inav`](crate::navmsg::galileo_inav)). Gives [`Error::Ubx`] for a GPS
-    /// satellite with fewer than 10 words (C: `raw->len<48+off`, `src/rcv/ublox.c:897-900`),
+    /// `src/rcv/ublox.c:1220-1224`) and a Galileo message of E5a (`sigId` 3, F/NAV, which is
+    /// not decoded: KE2 of [`navmsg::galileo_inav`](crate::navmsg::galileo_inav)). Gives
+    /// [`Error::Ubx`] for a GPS satellite with fewer than 10 words (C: `raw->len<48+off`, `src/rcv/ublox.c:897-900`),
     /// for a GLONASS satellite with fewer than 4 words (C: `raw->len<24+off`,
     /// `src/rcv/ublox.c:1119-1122`) and for a Galileo satellite with fewer than 8 words (C:
     /// `raw->len<40+off`, `src/rcv/ublox.c:934-937`; for E5a `src/rcv/ublox.c:1000-1003`);
