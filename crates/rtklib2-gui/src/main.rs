@@ -5,6 +5,7 @@
 mod app;
 mod config_model;
 mod history;
+mod live_spp;
 mod message;
 mod panels;
 mod recorder;

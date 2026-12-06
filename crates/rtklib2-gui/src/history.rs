@@ -92,7 +92,7 @@ pub(crate) struct GeoPoint {
 impl GeoPoint {
     /// The input of `rtklib2_core::coord`: latitude and longitude in radians, height in
     /// m.
-    fn geodetic(&self) -> [f64; 3] {
+    pub(crate) fn geodetic(&self) -> [f64; 3] {
         [
             self.lat_deg.to_radians(),
             self.lon_deg.to_radians(),
@@ -100,7 +100,8 @@ impl GeoPoint {
         ]
     }
 
-    fn ecef(&self) -> [f64; 3] {
+    /// The ECEF position in m.
+    pub(crate) fn ecef(&self) -> [f64; 3] {
         geodetic_to_ecef(&self.geodetic())
     }
 }
@@ -111,6 +112,8 @@ pub(crate) struct History {
     epochs: Series<EpochSample>,
     strengths: Series<f64>,
     positions: Series<GeoPoint>,
+    /// The differences of the rtklib2 solution to the receiver (RR-34).
+    differences: Series<Difference>,
     /// The `iTOW` of the last sample of each series: a message gives one sample.
     last_epoch_itow: Option<u32>,
     last_strength_itow: Option<u32>,
@@ -197,6 +200,19 @@ impl History {
         self.positions.window(view_time)
     }
 
+    /// Adds a difference sample that arrived at `at`.
+    pub(crate) fn push_difference(&mut self, at: Instant, difference: Difference) {
+        self.differences.push(at, difference);
+    }
+
+    /// The difference samples inside the window at `view_time`.
+    pub(crate) fn differences(
+        &self,
+        view_time: Instant,
+    ) -> impl Iterator<Item = &(Instant, Difference)> {
+        self.differences.window(view_time)
+    }
+
     /// The first position sample after the connection. It stays when the sample leaves
     /// the window.
     pub(crate) fn first_position(&self) -> Option<GeoPoint> {
@@ -234,15 +250,58 @@ pub(crate) fn local_points(
         },
     };
     ecef.iter()
-        .map(|point| {
-            let delta = [
-                point[0] - ref_ecef[0],
-                point[1] - ref_ecef[1],
-                point[2] - ref_ecef[2],
-            ];
-            ecef_to_enu(&ref_geodetic, &delta)
-        })
+        .map(|point| enu_offset(point, &ref_ecef, &ref_geodetic))
         .collect()
+}
+
+/// East, north and up of `point_ecef` from `reference_ecef`, in m, in the local frame at
+/// `reference_geodetic` (latitude and longitude in radians, height in m). The one place
+/// that subtracts two ECEF points and turns the result to the local frame; only
+/// `rtklib2_core::coord` does the geodesy.
+pub(crate) fn enu_offset(
+    point_ecef: &[f64; 3],
+    reference_ecef: &[f64; 3],
+    reference_geodetic: &[f64; 3],
+) -> [f64; 3] {
+    let delta = [
+        point_ecef[0] - reference_ecef[0],
+        point_ecef[1] - reference_ecef[1],
+        point_ecef[2] - reference_ecef[2],
+    ];
+    ecef_to_enu(reference_geodetic, &delta)
+}
+
+/// The difference of the rtklib2 solution to the receiver position: rtklib2 minus
+/// receiver, east, north and up in m, in the local frame at the receiver position. The
+/// receiver position is in the datum of the receiver (WGS 84 by default); no datum
+/// transformation is applied.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Difference {
+    /// East in m.
+    pub(crate) east: f64,
+    /// North in m.
+    pub(crate) north: f64,
+    /// Up in m.
+    pub(crate) up: f64,
+}
+
+impl Difference {
+    /// The horizontal distance in m.
+    pub(crate) fn horizontal(&self) -> f64 {
+        self.east.hypot(self.north)
+    }
+
+    /// The three-dimensional distance in m.
+    pub(crate) fn length(&self) -> f64 {
+        (self.east * self.east + self.north * self.north + self.up * self.up).sqrt()
+    }
+}
+
+/// The difference of a solution (ECEF in m) to the position of the receiver: solution
+/// minus receiver, in the local frame at the receiver.
+pub(crate) fn difference(solution_ecef: &[f64; 3], receiver: GeoPoint) -> Difference {
+    let [east, north, up] = enu_offset(solution_ecef, &receiver.ecef(), &receiver.geodetic());
+    Difference { east, north, up }
 }
 
 /// The mean of each axis; `None` for no point.
@@ -600,6 +659,59 @@ mod tests {
         let local = local_points(&[geo(0.0, 1e-5, 0.0)], Some(first), Reference::FirstFix);
         assert!((local[0][0] - 1.1131949).abs() < 1e-6, "{local:?}");
         assert!(local[0][1].abs() < 1e-9, "{local:?}");
+    }
+
+    // T7 (RR-34): the values of the two tests above, derived again by the planner of
+    // RR-34 with 40-digit decimal arithmetic. North: N (1 - e2) sin(1e-5 deg) =
+    // 1.105742758215938 m, up -9.649e-8 m. East: a x 1e-5 deg in radians =
+    // 1.11319490793 m, up -9.714e-8 m. The tolerance is 1e-6 m (f64 ECEF values near
+    // 6.4e6 m have a step of 9.3e-10 m).
+    #[test]
+    fn difference_of_a_point_north_at_the_equator() {
+        let receiver = geo(0.0, 0.0, 0.0);
+        let solution = geo(1e-5, 0.0, 0.0).ecef();
+        let diff = difference(&solution, receiver);
+        assert!((diff.north - 1.1057428).abs() < 1e-6, "{diff:?}");
+        assert!(diff.east.abs() < 1e-9, "{diff:?}");
+        assert!(diff.up.abs() < 1e-6, "{diff:?}");
+        assert!((diff.horizontal() - 1.1057428).abs() < 1e-6, "{diff:?}");
+        assert!((diff.length() - 1.1057428).abs() < 1e-6, "{diff:?}");
+    }
+
+    #[test]
+    fn difference_of_a_point_east_at_the_equator() {
+        let receiver = geo(0.0, 0.0, 0.0);
+        let solution = geo(0.0, 1e-5, 0.0).ecef();
+        let diff = difference(&solution, receiver);
+        assert!((diff.east - 1.1131949).abs() < 1e-6, "{diff:?}");
+        assert!(diff.north.abs() < 1e-9, "{diff:?}");
+        assert!(diff.up.abs() < 1e-6, "{diff:?}");
+    }
+
+    // 3-4-12 triangle: horizontal 5, length 13 (Pythagoras).
+    #[test]
+    fn horizontal_and_length_follow_pythagoras() {
+        let diff = Difference {
+            east: 3.0,
+            north: 4.0,
+            up: 12.0,
+        };
+        assert!((diff.horizontal() - 5.0).abs() < 1e-12);
+        assert!((diff.length() - 13.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn difference_samples_follow_the_window() {
+        let base = Instant::now();
+        let mut history = History::default();
+        let zero = Difference {
+            east: 0.0,
+            north: 1.0,
+            up: 0.0,
+        };
+        history.push_difference(at(base, 0), zero);
+        history.push_difference(at(base, 601), zero);
+        assert_eq!(history.differences(at(base, 601)).count(), 1);
     }
 
     // The sum of the ECEF differences to the mean is 0, and the rotation to ENU is

@@ -39,6 +39,7 @@ use rtklib2_formats::ubx::{Frame, FrameReader, Message, ReaderStats};
 use rtklib2_stream::Error;
 use rtklib2_stream::serial::{SerialPort, SerialSettings};
 
+use crate::live_spp::{SppFeed, SppRun, SppUpdate};
 use crate::message::Decoded;
 use crate::recorder::Recorder;
 
@@ -384,6 +385,10 @@ pub(crate) enum Event {
     },
     /// The recording failed and stopped; the connection goes on.
     RecordingFailed(String),
+    /// The live rtklib2 SPP session gave events or changed its counters (RR-34). At most
+    /// one for each read, sent after the reports and before the counters of the stream.
+    /// It is no message: it does not count in the message counts.
+    Spp(SppUpdate),
     /// The connection ended. The text says why. This is the last event.
     Disconnected(String),
 }
@@ -398,6 +403,11 @@ pub(crate) enum Command {
     StartRecording(PathBuf),
     /// Stop the recording and flush the file.
     StopRecording,
+    /// Start the live SPP session of this run. It only reads the frames; it writes
+    /// nothing. A running session is dropped first (RR-34).
+    StartSpp(SppRun),
+    /// Drop the live SPP session (RR-34).
+    StopSpp,
     /// End the connection.
     Disconnect,
 }
@@ -483,6 +493,9 @@ pub(crate) struct SessionCore {
     /// the joined entry marks more later VALGET reports as not certain, never fewer, so
     /// a late answer or a late ACK of an earlier poll can never be taken as certain.
     unanswered: Vec<(u8, u8)>,
+    /// The live SPP session; `None` while the switch of the view is off (RR-34). It gets
+    /// every frame and writes nothing.
+    spp: Option<SppFeed>,
 }
 
 impl SessionCore {
@@ -497,7 +510,25 @@ impl SessionCore {
             waiting: None,
             open_poll: None,
             unanswered: Vec::new(),
+            spp: None,
         }
+    }
+
+    /// Starts the live SPP session of `run` with an empty store; a running one is dropped.
+    pub(crate) fn start_spp(&mut self, run: SppRun) {
+        self.spp = Some(SppFeed::new(run));
+    }
+
+    /// Drops the live SPP session.
+    pub(crate) fn stop_spp(&mut self) {
+        self.spp = None;
+    }
+
+    /// The update of the live SPP session for the frames since the last call, or `None`
+    /// when there is no session, no event and no change of the counters. `arrived` is
+    /// the time of the read.
+    pub(crate) fn take_spp_update(&mut self, arrived: Instant) -> Option<SppUpdate> {
+        self.spp.as_mut()?.take_update(arrived)
     }
 
     /// Makes the frame of `request` and puts it at the end of the send queue. Returns
@@ -605,6 +636,9 @@ impl SessionCore {
             }
             received.reports.extend(self.finish_poll(now));
             received.decoded.push(Decoded::from_frame(&frame));
+            if let Some(feed) = self.spp.as_mut() {
+                feed.push_frame(&frame);
+            }
         }
         received
     }
@@ -916,6 +950,8 @@ impl<L: ByteLink> Session<L> {
                 }
             }
             Command::StopRecording => self.stop_recording(),
+            Command::StartSpp(run) => self.core.start_spp(run),
+            Command::StopSpp => self.core.stop_spp(),
             Command::Disconnect => return Flow::Stop("Disconnected".to_owned()),
         }
         Flow::Continue
@@ -959,6 +995,12 @@ impl<L: ByteLink> Session<L> {
         // The end of a request must arrive, and after the message that gave it.
         for report in received.reports {
             self.sink.send_reliable(Event::Report(report));
+        }
+        // At most one update for each read. It is lossy: a full channel drops it and
+        // counts it, and the read loop and the recorder never wait for the window. The
+        // next update carries the store and the counters again (RR-34, D4).
+        if let Some(update) = self.core.take_spp_update(arrived) {
+            self.sink.send_lossy(Event::Spp(update));
         }
         let (bytes_read, reader) = self.core.counters();
         let stats = StreamStats {
@@ -1056,6 +1098,11 @@ mod tests {
     use crate::recorder::{Recorder, test_support::SharedSink};
     use rtklib2_formats::ubx::ack::AckAck;
     use rtklib2_formats::ubx::cfg::MAX_ITEMS;
+    use rtklib2_formats::ubx::rawx::Rawx;
+    use rtklib2_formats::ubx::sfrbx::Sfrbx;
+    use rtklib2_stream::session::{SessionEvent, UbxSppSession};
+
+    use crate::live_spp::{SppRun, spp_options};
 
     /// Long timeout, so that a fake read that returns at once is a fast empty read
     /// whatever the load of the machine.
@@ -2731,5 +2778,231 @@ mod tests {
             let _ = done_sender.send(());
         });
         assert!(done.recv_timeout(wait).is_ok(), "dropping the handle hangs");
+    }
+
+    // ---- the live SPP session (RR-34) ------------------------------------------------
+
+    /// Size of the RAWX header: rcvTow (8), week (2), leapS (1), numMeas (1), recStat (1),
+    /// version (1), reserved (2) (UBX-22008968 R01, 3.17.6).
+    const RAWX_HEADER_LEN: usize = 16;
+    /// Byte offset of `week` in the RAWX payload (3.17.6).
+    const RAWX_WEEK_AT: usize = 8;
+    /// Size of the SFRBX header before the words (3.17.9.1).
+    const SFRBX_HEADER_LEN: usize = 8;
+    /// Byte offset of `numWords` in the SFRBX payload (3.17.9.1).
+    const SFRBX_NUM_WORDS_AT: usize = 4;
+    /// GPS words of one subframe (10 words).
+    const SUBFRAME_WORDS: usize = 10;
+    /// A GPS week and a time of week of the made-up RAWX messages.
+    const SPP_TEST_WEEK: u16 = 1 << 10;
+    const SPP_TEST_TOW: f64 = 1e3;
+
+    /// A made-up RAWX message with no measurement.
+    fn rawx_frame(week: u16, tow: f64) -> Frame {
+        let mut payload = vec![0u8; RAWX_HEADER_LEN];
+        payload[..RAWX_WEEK_AT].copy_from_slice(&tow.to_le_bytes());
+        payload[RAWX_WEEK_AT..RAWX_WEEK_AT + 2].copy_from_slice(&week.to_le_bytes());
+        Frame::new(Rawx::CLASS, Rawx::ID, payload).unwrap()
+    }
+
+    /// A made-up SFRBX message of GPS (`gnssId` 0, `svId` 1) with this many words.
+    fn sfrbx_frame(words: usize) -> Frame {
+        let mut payload = vec![0u8; SFRBX_HEADER_LEN + 4 * words];
+        payload[1] = 1;
+        payload[SFRBX_NUM_WORDS_AT] = u8::try_from(words).unwrap();
+        Frame::new(Sfrbx::CLASS, Sfrbx::ID, payload).unwrap()
+    }
+
+    /// The made-up stream of T4: three bytes that are no frame, an SFRBX message before the
+    /// first epoch, a RAWX message with week 0 (no epoch), two epochs with no measurement,
+    /// a RAWX message with a broken payload, an SFRBX message and a frame of another kind.
+    fn spp_stream() -> Vec<u8> {
+        let broken = Frame::new(Rawx::CLASS, Rawx::ID, vec![0u8; 4]).unwrap();
+        let other = Frame::new(0x01, 0x00, vec![0u8; 4]).unwrap();
+        let frames = [
+            sfrbx_frame(SUBFRAME_WORDS),
+            rawx_frame(0, SPP_TEST_TOW),
+            rawx_frame(SPP_TEST_WEEK, SPP_TEST_TOW),
+            broken,
+            sfrbx_frame(SUBFRAME_WORDS - 1),
+            other,
+            rawx_frame(SPP_TEST_WEEK, SPP_TEST_TOW + 1.0),
+        ];
+        let mut bytes = vec![1u8, 2, 3];
+        for frame in frames {
+            bytes.extend_from_slice(&frame.to_bytes());
+        }
+        bytes
+    }
+
+    /// T2: the only frame that the SPP switch can cause is the RAM-only VALSET of the two
+    /// message outputs. The expected bytes are the hand-written frame `RAW_VALSET_BYTES`
+    /// (the layers byte 0x01 is RAM only; the keys 0x209102a7 and 0x20910234 are
+    /// CFG-MSGOUT-UBX_RXM_RAWX_USB and CFG-MSGOUT-UBX_RXM_SFRBX_USB, 6.9.11).
+    #[test]
+    fn the_spp_switch_writes_only_the_raw_message_outputs_in_ram() {
+        let request = crate::live_spp::spp_outputs_request();
+        let bytes = request_frame(&request).unwrap().to_bytes();
+        assert_eq!(bytes, RAW_VALSET_BYTES);
+        assert_eq!(bytes.len(), 22);
+        // 6 bytes of header, then the payload: version, layers, 2 reserved, the items.
+        assert_eq!(bytes[6], 0, "version 0");
+        assert_eq!(bytes[7], 0x01, "the RAM layer only: no BBR, no Flash");
+        let items: Vec<(u32, u8)> = bytes[10..20]
+            .chunks(5)
+            .map(|item| {
+                (
+                    u32::from_le_bytes([item[0], item[1], item[2], item[3]]),
+                    item[4],
+                )
+            })
+            .collect();
+        assert_eq!(items, [(0x2091_02a7, 1), (0x2091_0234, 1)]);
+        for (id, _) in items {
+            let info = keys::info(KeyId::new(id)).expect("a listed key");
+            assert!(info.name.starts_with("CFG-MSGOUT-"), "{}", info.name);
+        }
+    }
+
+    /// The kinds of the events of a read, in order: "message", "spp", "stats", "other".
+    fn kinds_of(events: &[Event]) -> Vec<&'static str> {
+        events
+            .iter()
+            .map(|event| match event {
+                Event::Message(..) => "message",
+                Event::Spp(_) => "spp",
+                Event::Stats(_) => "stats",
+                _ => "other",
+            })
+            .collect()
+    }
+
+    /// T3: with SPP on and a made-up stream, the session writes nothing, sends one update
+    /// of the run after the messages and before the stats, and after `StopSpp` no more.
+    #[test]
+    fn spp_on_writes_nothing_to_the_port() {
+        let stream = spp_stream();
+        let extra = rawx_frame(SPP_TEST_WEEK, SPP_TEST_TOW + 2.0).to_bytes();
+        let (link, written) = FakeLink::new(vec![Ok(stream), Ok(extra)]);
+        let (mut session, events, commands) = make_session(link, 64);
+        let run = SppRun::test(5);
+        commands.send(Command::StartSpp(run)).unwrap();
+        assert_eq!(session.step(), Flow::Continue);
+        let first = drain(&events);
+        let kinds = kinds_of(&first);
+        let spp_at = kinds.iter().position(|k| *k == "spp").expect("an update");
+        assert_eq!(
+            kinds.iter().filter(|k| **k == "spp").count(),
+            1,
+            "one per read"
+        );
+        assert!(kinds[..spp_at].iter().all(|k| *k == "message"));
+        assert_eq!(&kinds[spp_at + 1..], ["stats"], "the stats come after it");
+        let Event::Spp(update) = &first[spp_at] else {
+            panic!("not an update");
+        };
+        assert_eq!(update.run, run);
+        let epochs = update
+            .events
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::Epoch { .. }))
+            .count();
+        assert_eq!(epochs, 2);
+        assert!(written.lock().unwrap().is_empty(), "SPP wrote to the port");
+        commands.send(Command::StopSpp).unwrap();
+        assert_eq!(session.step(), Flow::Continue);
+        let second = drain(&events);
+        assert_eq!(
+            kinds_of(&second),
+            ["message", "stats"],
+            "no update after StopSpp"
+        );
+        assert!(written.lock().unwrap().is_empty(), "SPP wrote to the port");
+    }
+
+    /// T4 (R2): the events of all updates of a run, joined, are the events of
+    /// `UbxSppSession::push_bytes` on the whole stream, for every split of the stream into
+    /// two pieces; the counters of the last update are those of that session except
+    /// `reader`. With SPP off the received data is the same and there is no update.
+    #[test]
+    fn the_spp_feed_gives_the_events_of_the_library() {
+        let bytes = spp_stream();
+        let mut oracle = UbxSppSession::new(spp_options());
+        let mut expected = Vec::new();
+        oracle.push_bytes(&bytes, &mut expected);
+        let mut want_stats = oracle.stats();
+        assert!(want_stats.bad_messages >= 1, "premise: a bad message");
+        assert_eq!(want_stats.rawx_without_epoch, 1, "premise: week 0");
+        assert_eq!(expected.len(), 2, "premise: the two epochs");
+        // The feed cuts the frames itself: the counters of the reader are zero.
+        want_stats.reader = ReaderStats::default();
+        let run = SppRun::test(7);
+        let arrived = Instant::now();
+        for split in 0..=bytes.len() {
+            let mut core = SessionCore::new();
+            core.start_spp(run);
+            let mut events = Vec::new();
+            let mut last = None;
+            for piece in [&bytes[..split], &bytes[split..]] {
+                core.push_bytes(piece, Duration::ZERO);
+                if let Some(update) = core.take_spp_update(arrived) {
+                    assert_eq!(update.run, run);
+                    events.extend(update.events);
+                    last = Some(update.stats);
+                }
+            }
+            assert_eq!(events, expected, "split at {split}");
+            assert_eq!(last, Some(want_stats), "split at {split}");
+        }
+        let mut off = SessionCore::new();
+        let mut on = SessionCore::new();
+        on.start_spp(run);
+        assert_eq!(
+            off.push_bytes(&bytes, Duration::ZERO),
+            on.push_bytes(&bytes, Duration::ZERO)
+        );
+        assert!(off.take_spp_update(arrived).is_none());
+        // Stopped again: no update.
+        on.stop_spp();
+        assert!(on.take_spp_update(arrived).is_none());
+    }
+
+    /// T5 (R3): a full channel drops the update and counts it; the recording gets every
+    /// byte. A channel with room for 2 events holds the first two messages of the first
+    /// read; everything else is dropped, also each update.
+    #[test]
+    fn a_full_channel_drops_an_spp_update_and_the_recording_gets_every_byte() {
+        let stream = spp_stream();
+        let frames = {
+            let mut core = SessionCore::new();
+            core.push_bytes(&stream, Duration::ZERO).decoded.len()
+        };
+        let reads = 5;
+        let mut all = Vec::new();
+        let mut script = Vec::new();
+        for _ in 0..reads {
+            script.push(Ok(stream.clone()));
+            all.extend_from_slice(&stream);
+        }
+        let (link, _) = FakeLink::new(script);
+        let (mut session, events, commands) = make_session(link, 2);
+        let sink = SharedSink::default();
+        session.recorder = Some(Recorder::from_writer(
+            Box::new(sink.clone()),
+            PathBuf::from("test.ubx"),
+        ));
+        commands.send(Command::StartSpp(SppRun::test(1))).unwrap();
+        for _ in 0..reads {
+            assert_eq!(session.step(), Flow::Continue);
+        }
+        // Each read sends the messages, one update and one stats event.
+        assert_eq!(session.sink.dropped(), (reads * (frames + 2) - 2) as u64);
+        assert_eq!(*sink.0.lock().unwrap(), all);
+        assert_eq!(
+            session.recorder.as_ref().unwrap().bytes_written(),
+            all.len() as u64
+        );
+        let kept = drain(&events);
+        assert_eq!(kinds_of(&kept), ["message", "message"]);
     }
 }

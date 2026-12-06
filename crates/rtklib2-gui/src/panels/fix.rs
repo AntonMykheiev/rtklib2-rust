@@ -17,7 +17,7 @@ use crate::message::{Latest, LiveData};
 /// 1e-7 deg and `lonHp`, `latHp` 1e-9 deg (UBX-22008968 R01, 3.15.7).
 const HP_DEGREE_DECIMALS: usize = 9;
 /// Decimals of the degrees of a NAV-PVT position: the unit is 1e-7 deg (3.15.13).
-const PVT_DEGREE_DECIMALS: usize = 7;
+pub(crate) const PVT_DEGREE_DECIMALS: usize = 7;
 /// Decimals of a high precision length in metres: the unit is 0.1 mm (3.15.7).
 pub(crate) const HP_METRE_DECIMALS: usize = 4;
 /// Decimals of a NAV-PVT length in metres: the unit is 1 mm (3.15.13).

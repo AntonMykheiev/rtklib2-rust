@@ -101,17 +101,17 @@ pub(crate) fn newest_text(data: &LineData, decimals: usize, unit: &str) -> Optio
 }
 
 /// What a time plot says about itself.
-struct PlotSpec<'a> {
+pub(crate) struct PlotSpec<'a> {
     /// Id of the plot.
-    id: &'a str,
+    pub(crate) id: &'a str,
     /// Title, before the newest values.
-    title: &'a str,
+    pub(crate) title: &'a str,
     /// Decimals of the newest value.
-    decimals: usize,
+    pub(crate) decimals: usize,
     /// Unit of the newest value.
-    unit: &'a str,
+    pub(crate) unit: &'a str,
     /// Shown when no line has a value.
-    empty_text: &'a str,
+    pub(crate) empty_text: &'a str,
 }
 
 /// The text of the newest value of one line: the value, with the name of the line before
@@ -156,7 +156,7 @@ pub(crate) fn plot_lines(history: &History, view_time: Instant) -> PlotLines {
 
 /// Draws one time plot with a title that shows the newest value of each line. `lines`
 /// holds the name, the data and the colour of each line.
-fn time_plot(
+pub(crate) fn time_plot(
     ui: &mut egui::Ui,
     spec: &PlotSpec,
     lines: &[(&str, &LineData, egui::Color32)],

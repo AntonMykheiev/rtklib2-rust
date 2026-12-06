@@ -14,11 +14,12 @@ use rtklib2_formats::ubx::mon::MonVer;
 
 use crate::config_model::ConfigModel;
 use crate::history::{History, Reference};
+use crate::live_spp::{NewPair, SppModel, SppSwitch, SwitchStep, spp_outputs_request};
 use crate::message::{Decoded, LiveData, MessageCounts, version_text};
 use crate::panels::config::{self, ConfigButton};
 use crate::panels::connection::{Action, ConnectionPanel, ConnectionView};
 use crate::panels::dashboard::{self, START_REFERENCE};
-use crate::panels::{device, fix, messages, signals, sky};
+use crate::panels::{device, fix, messages, rtklib2, signals, sky};
 use crate::session::{
     Command, Event, GUI_MESSAGE_ITEMS, MessageSet, RAW_MESSAGE_ITEMS, ReadRequest, Request,
     RequestOutcome, RequestReport, SessionHandle, StreamStats, Tag, TagIssuer, UNCERTAIN_CLAUSE,
@@ -40,7 +41,7 @@ const PURPOSE_VERSION_POLL: &str = "Version poll";
 const PURPOSE_CONNECT_READ: &str = "Read at connect";
 
 /// Said on both switches: the program writes to RAM only and never turns off.
-const OUTPUTS_STAY_TEXT: &str = "The receiver keeps these outputs until it restarts or loses power. The program does not turn them off.";
+pub(crate) const OUTPUTS_STAY_TEXT: &str = "The receiver keeps these outputs until it restarts or loses power. The program does not turn them off.";
 
 /// How often the window is painted again while a port is open, so that "since last"
 /// moves also when no data comes.
@@ -67,6 +68,8 @@ pub(crate) struct Model {
     pub(crate) live: LiveData,
     /// The samples that the dashboard plots; one history for each connection.
     pub(crate) history: History,
+    /// The live rtklib2 SPP solution and its pairs with NAV-PVT (RR-34).
+    pub(crate) spp: SppModel,
     /// When the connection ended; `None` while it lives or before the first one.
     ended_at: Option<Instant>,
     /// The tags of this connection.
@@ -93,6 +96,7 @@ impl Model {
             recorded_bytes: 0,
             live: LiveData::default(),
             history: History::default(),
+            spp: SppModel::new(),
             ended_at: None,
             tags: TagIssuer::default(),
             purposes: HashMap::new(),
@@ -203,6 +207,13 @@ impl Model {
         self.status = "Disconnected: the connection thread ended".to_owned();
     }
 
+    /// Puts the differences of new pairs into the history.
+    fn push_pairs(&mut self, pairs: Vec<NewPair>) {
+        for pair in pairs {
+            self.history.push_difference(pair.at, pair.difference);
+        }
+    }
+
     /// Takes one event of the I/O thread. Returns `true` when it was the last one.
     pub(crate) fn apply(&mut self, event: Event) -> bool {
         match event {
@@ -212,6 +223,8 @@ impl Model {
                 self.counts.record(class, id, at);
                 let Some(decoded) = self.live.take(decoded, at) else {
                     self.history.observe(&self.live);
+                    let pairs = self.spp.observe_fix(&self.live);
+                    self.push_pairs(pairs);
                     return false;
                 };
                 match decoded {
@@ -226,6 +239,12 @@ impl Model {
                 }
             }
             Event::Report(report) => self.on_report(&report),
+            // The SPP path makes no status text (RR-34, D12): no position and no
+            // difference ever goes into `status`.
+            Event::Spp(update) => {
+                let pairs = self.spp.on_update(update);
+                self.push_pairs(pairs);
+            }
             Event::SendFailed(text) => self.status = format!("Cannot send a frame: {text}"),
             Event::Stats(stats) => {
                 self.recorded_bytes = stats.recorded_bytes;
@@ -375,16 +394,19 @@ enum View {
     Configuration,
     /// The message table.
     Messages,
+    /// The live rtklib2 SPP solution next to the receiver solution (RR-34).
+    Rtklib2,
 }
 
 impl View {
-    const ALL: [(View, &'static str); 6] = [
+    const ALL: [(View, &'static str); 7] = [
         (View::Receiver, "Fix and sky"),
         (View::Signals, "Signals"),
         (View::Dashboard, "Dashboard"),
         (View::Device, "Device"),
         (View::Configuration, "Configuration"),
         (View::Messages, "Messages"),
+        (View::Rtklib2, "rtklib2"),
     ];
 }
 
@@ -395,6 +417,8 @@ pub(crate) struct App {
     options: DeviceOptions,
     view: View,
     reference: Reference,
+    /// The switch "rtklib2 SPP". It stays across connections (RR-34).
+    spp_switch: SppSwitch,
     session: Option<SessionHandle>,
     model: Model,
 }
@@ -408,6 +432,7 @@ impl App {
             options: DeviceOptions::default(),
             view: View::Receiver,
             reference: START_REFERENCE,
+            spp_switch: SppSwitch::new(),
             session: None,
             model: Model::new(),
         }
@@ -425,6 +450,8 @@ impl App {
             Ok(handle) => {
                 self.model.begin_connect(&path, issuer, &startup);
                 self.session = Some(handle);
+                let steps = self.spp_switch.on_connect();
+                self.do_spp_steps(steps);
             }
             Err(error) => {
                 self.model.status = format!("Cannot start the connection thread: {error}");
@@ -454,6 +481,24 @@ impl App {
             let tag = self.model.issue_tag();
             self.model.note_request(tag, &request);
             self.send(Command::Queue(tag, request));
+        }
+    }
+
+    /// Does the steps of the SPP switch. `RawOutputsOn` is the one request that the SPP
+    /// code makes (the RAM-only VALSET of the two message outputs).
+    fn do_spp_steps(&mut self, steps: Vec<SwitchStep>) {
+        for step in steps {
+            match step {
+                SwitchStep::Start(run) => {
+                    self.model.spp.start(run);
+                    self.send(Command::StartSpp(run));
+                }
+                SwitchStep::Stop => {
+                    self.model.spp.stop();
+                    self.send(Command::StopSpp);
+                }
+                SwitchStep::RawOutputsOn => self.queue_automatic(spp_outputs_request()),
+            }
         }
     }
 
@@ -522,7 +567,10 @@ impl eframe::App for App {
             self.model.mark_ended(Instant::now());
             self.session = None;
         }
-        if wants_idle_repaint(self.session.is_some(), &self.model.live, Instant::now()) {
+        let now = Instant::now();
+        if wants_idle_repaint(self.session.is_some(), &self.model.live, now)
+            || self.model.spp.any_fresh(now)
+        {
             ctx.request_repaint_after(IDLE_REPAINT);
         }
     }
@@ -538,6 +586,7 @@ impl App {
     fn draw(&mut self, ui: &mut egui::Ui) {
         let mut action = None;
         let mut config_button = None;
+        let mut spp_change = None;
         egui::Panel::bottom("status_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(&self.model.status);
@@ -614,6 +663,17 @@ impl App {
                         ended,
                     );
                 }
+                View::Rtklib2 => {
+                    spp_change = rtklib2::show(
+                        ui,
+                        &self.model.spp,
+                        &self.model.history,
+                        self.spp_switch.is_on(),
+                        self.model.connected,
+                        view_time,
+                        now,
+                    );
+                }
             }
         });
         if let Some(action) = action {
@@ -621,6 +681,10 @@ impl App {
         }
         if let Some(button) = config_button {
             self.do_config_button(button);
+        }
+        if let Some(on) = spp_change {
+            let steps = self.spp_switch.set(on, self.session.is_some());
+            self.do_spp_steps(steps);
         }
     }
 }
@@ -900,6 +964,7 @@ mod tests {
             Event::RecordingStopped { .. } => "recording stopped",
             Event::RecordingFailed(_) => "recording failed",
             Event::Disconnected(_) => "disconnected",
+            Event::Spp(_) => "spp",
         }
     }
 
@@ -939,6 +1004,11 @@ mod tests {
                 bytes: 0,
             },
             Event::RecordingFailed("x".to_owned()),
+            Event::Spp(crate::live_spp::tests::update(
+                1,
+                Vec::new(),
+                Instant::now(),
+            )),
             Event::Disconnected("x".to_owned()),
         ]
     }
@@ -952,7 +1022,7 @@ mod tests {
         let mut kinds: Vec<&str> = events.iter().map(event_kind).collect();
         kinds.sort_unstable();
         kinds.dedup();
-        assert_eq!(kinds.len(), 9, "every kind of event is in the list");
+        assert_eq!(kinds.len(), 10, "every kind of event is in the list");
         for options in hand_made_options() {
             for event in &events {
                 let request = request_after_event(event, options);
@@ -1223,6 +1293,49 @@ mod tests {
         assert_eq!(model.history.epochs(now).count(), 1);
         model.apply(Event::Message(pvt_decoded(2000), now));
         assert_eq!(model.history.epochs(now).count(), 2);
+    }
+
+    // T11 (RR-34): an SPP update of the current run and a NAV-PVT of the same epoch give one
+    // difference sample in the history, in both orders of arrival; an update of another
+    // run gives none; the status text does not change and no request follows the event.
+    #[test]
+    fn spp_events_reach_the_model_and_pairs_reach_the_history() {
+        use crate::live_spp::SppRun;
+        use crate::live_spp::tests::{ecef, pvt as fix, solved, update};
+        let now = Instant::now();
+        let fix_message = |itow| Decoded::NavPvt(Box::new(fix(itow, true, Some(0.0))));
+        let spp_event =
+            |run| Event::Spp(update(run, vec![solved(1.0, ecef(1e-5, 0.0, 10.0))], now));
+        // The NAV-PVT first.
+        let mut model = connected_model(Vec::new());
+        model.spp.start(SppRun::test(1));
+        let status = model.status.clone();
+        model.apply(Event::Message(fix_message(1000), now));
+        assert_eq!(model.history.differences(now).count(), 0);
+        let event = spp_event(1);
+        assert_eq!(request_after_event(&event, DeviceOptions::default()), None);
+        assert!(!model.apply(event));
+        let samples: Vec<_> = model.history.differences(now).collect();
+        assert_eq!(samples.len(), 1);
+        // The point is 1e-5 deg north of the fix: 1.1057 m (T7 of `history.rs`).
+        assert!((samples[0].1.north - 1.1057).abs() < 1e-3, "{samples:?}");
+        assert_eq!(model.status, status);
+        // The solution first.
+        let mut model = connected_model(Vec::new());
+        model.spp.start(SppRun::test(1));
+        model.apply(spp_event(1));
+        assert_eq!(model.history.differences(now).count(), 0);
+        model.apply(Event::Message(fix_message(1000), now));
+        assert_eq!(model.history.differences(now).count(), 1);
+        assert_eq!(model.status, status);
+        // Another run: nothing.
+        let mut model = connected_model(Vec::new());
+        model.spp.start(SppRun::test(2));
+        model.apply(Event::Message(fix_message(1000), now));
+        model.apply(spp_event(1));
+        assert_eq!(model.history.differences(now).count(), 0);
+        assert!(model.spp.newest().is_none());
+        assert!(model.take_outbox().is_empty());
     }
 
     // The status text of the old test: the version comes from the kept MON-VER.
