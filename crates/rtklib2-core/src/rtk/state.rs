@@ -432,10 +432,10 @@ mod tests {
         ]);
     }
 
-    /// Rule 4: `init` clears the row and the column (C `initx`, 460-461) and keeps the other
-    /// entries; a new key goes to its place in the order; `init(key, 0.0, 0.0)` removes it.
+    /// Rule 4: `init` clears the row and the column of the key (C `initx`, 460-461) and
+    /// keeps the other entries.
     #[test]
-    fn init_clears_the_row_and_the_column_and_zero_removes_the_key() {
+    fn init_clears_the_row_and_the_column() {
         let (mut s, [a, b, c]) = three();
         s.init(b, 7.0, 9.0);
         assert_eq!((s.value(b), s.variance(b)), (7.0, 9.0));
@@ -444,27 +444,39 @@ mod tests {
         }
         assert_eq!((s.covariance(a, c), s.covariance(c, a)), (2.0, 2.0));
         assert_eq!((s.variance(a), s.variance(c), s.value(a)), (4.0, 6.0, 1.0));
+    }
+
+    /// A new key goes to its place in the key order and keeps the other entries.
+    #[test]
+    fn a_new_key_goes_to_its_place_in_the_order() {
+        let (mut s, [a, _, c]) = three();
         let (ion, bias) = (StateKey::Ionosphere(g01()), StateKey::Bias(0, g01()));
         s.init(bias, 6.0, 3.0);
         s.init(ion, 5.0, 2.0);
         s.init(StateKey::Position(3), 8.0, 4.0);
         assert_eq!(s.keys()[3..], [StateKey::Position(3), ion, bias]);
         assert_eq!((s.covariance(a, c), s.variance(ion)), (2.0, 2.0));
+    }
+
+    /// Rule 4: `init(key, 0.0, 0.0)` removes the key and a kept variance (C `initx(0,0)`).
+    #[test]
+    fn init_with_zero_value_and_variance_removes_the_key() {
+        let (mut s, [a, b, c]) = three();
         s.init(b, 0.0, 0.0);
         assert!(!s.contains(b));
         assert_eq!(
             (s.value(b), s.variance(b), s.covariance(a, c)),
             (0.0, 0.0, 2.0)
         );
-        s.add_variance(StateKey::Bias(1, g01()), 0.5); // a kept variance goes too
-        s.init(StateKey::Bias(1, g01()), 0.0, 0.0);
-        assert_eq!(s.variance(StateKey::Bias(1, g01())), 0.0);
+        let bias = StateKey::Bias(1, g01());
+        s.add_variance(bias, 0.5);
+        s.init(bias, 0.0, 0.0);
+        assert_eq!(s.variance(bias), 0.0);
     }
 
-    /// Rule 4: `set_zero` keeps only the variance and the key leaves `filter_keys`;
-    /// `add_variance` on a key that is not held makes `variance` return the sum.
+    /// Rule 4: `set_zero` keeps only the variance and the key leaves `filter_keys`.
     #[test]
-    fn set_zero_and_add_variance_keep_only_the_variance() {
+    fn set_zero_keeps_only_the_variance() {
         let (mut s, [a, b, c]) = three();
         s.set_zero(b);
         assert_eq!(
@@ -476,6 +488,14 @@ mod tests {
         assert_eq!(s.variance(b), 5.25);
         s.init(b, 3.0, 2.0);
         assert_eq!((s.variance(b), s.covariance(b, c)), (2.0, 0.0));
+        s.set_zero(StateKey::Position(7)); // not held: nothing happens
+        assert_eq!(s.variance(StateKey::Position(7)), 0.0);
+    }
+
+    /// Rule 4: `add_variance` on a key that is not held makes `variance` return the sum.
+    #[test]
+    fn add_variance_works_for_a_key_that_is_not_held() {
+        let (mut s, [a, ..]) = three();
         s.add_variance(a, 0.5);
         assert_eq!(s.variance(a), 4.5);
         let bias = StateKey::Bias(1, g01());
@@ -484,8 +504,6 @@ mod tests {
         assert_eq!((s.variance(bias), s.contains(bias)), (0.75, false));
         s.add_variance(bias, -0.75);
         assert_eq!(s.variance(bias), 0.0);
-        s.set_zero(StateKey::Position(7)); // not held: nothing happens
-        assert_eq!(s.variance(StateKey::Position(7)), 0.0);
     }
 
     /// The writers work for held keys only.
