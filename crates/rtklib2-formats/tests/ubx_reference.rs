@@ -24,7 +24,7 @@ use rtklib2_core::Error;
 use rtklib2_core::ephemeris::{GroupDelay, Navigation, ura_index};
 use rtklib2_core::obs::ObsEpoch;
 use rtklib2_core::sat::System;
-use rtklib2_core::spp::{Solution, Spp, SppOptions};
+use rtklib2_core::spp::{Solution, SppOptions};
 use rtklib2_core::time::Time;
 use rtklib2_formats::rinex::{read_nav_file, read_obs_file};
 
@@ -497,11 +497,10 @@ fn check_spp_rules(results: &[Result<Solution, Error>], lines: &[PosLine], count
 /// with the system GPS only (`app/consapp/rnx2rtkp/rnx2rtkp.c:141-154`). RAIM is not set:
 /// run 3 used no RAIM (the default is off), and a changed default fails the rule on the
 /// counts or the rule `Raim`.
-fn run_spp(epochs: &[ObsEpoch], nav: &Navigation) -> Vec<Result<Solution, Error>> {
+fn run_gps_spp(epochs: &[ObsEpoch], nav: &Navigation) -> Vec<Result<Solution, Error>> {
     let mut options = SppOptions::default();
     options.systems = vec![System::Gps];
-    let mut spp = Spp::new(options);
-    epochs.iter().map(|epoch| spp.solve(epoch, nav)).collect()
+    convbin::run_spp(options, epochs, nav)
 }
 
 /// Rules S0 to S3 (RR-29, comment 19323 and 19324, D13 to D15): the GPS single point
@@ -564,7 +563,7 @@ fn local_spp() {
         "S0 the store does not hold every record"
     );
 
-    let results = run_spp(&epochs, &nav);
+    let results = run_gps_spp(&epochs, &nav);
     let lines = local_pos_lines(&folder);
     check_spp_rules(&results, &lines, &spp_counts(&record));
 }
@@ -596,7 +595,7 @@ fn local_spp_rinex() {
         "S4 P-S2 two epochs are not more than DTTOL apart"
     );
 
-    let results = run_spp(&obs.epochs, &nav);
+    let results = run_gps_spp(&obs.epochs, &nav);
     let lines = local_pos_lines(&folder);
     check_spp_rules(&results, &lines, &spp_counts(&record));
 }

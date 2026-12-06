@@ -14,14 +14,14 @@ mod convbin;
 use common::PosLine;
 use convbin::{
     DTTOL, SppCounts, SppRule, WrittenSat, compare_spp_run, epochs_apart, gps_index0_is_l1c,
-    round_ephemeris, round_epoch_time, round_klobuchar, round_obs_value, same_solution_time,
-    spp_epoch, unique_gps_toe,
+    round_ephemeris, round_epoch_time, round_klobuchar, round_obs_value, run_spp,
+    same_solution_time, spp_epoch, unique_gps_toe,
 };
 use convbin::{
     ION_DIGITS, MAXOBS, NAV_DIGITS, NFREQ, NavValue, RINEX_VERSION, SECOND_DECIMALS, SLOTS, TTOL,
-    VALUE_DECIMALS, WrittenEpoch, c_nav_text, c_slot, c_slots, decode_ubx_log, nav_value_matches,
-    parse_nav_211, parse_nav_value, parse_obs_211, print_bound, rinex2_slot, ttr_value,
-    written_epochs,
+    VALUE_DECIMALS, WrittenEpoch, c_nav_text, c_round_nav, c_slot, c_slots, decode_ubx_log,
+    nav_value_matches, parse_nav_211, parse_nav_value, parse_obs_211, print_bound, rinex2_slot,
+    ttr_value, written_epochs,
 };
 use rtklib2_core::Error;
 use rtklib2_core::atmos::Klobuchar;
@@ -29,7 +29,7 @@ use rtklib2_core::ephemeris::{Ephemeris, GroupDelay, Navigation};
 use rtklib2_core::obs::{ObsEpoch, SatObs, SignalObs};
 use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::signal::Code;
-use rtklib2_core::spp::{Solution, Spp, SppOptions};
+use rtklib2_core::spp::{Solution, SppOptions};
 use rtklib2_core::time::Time;
 use rtklib2_formats::navmsg::NavEvent;
 use rtklib2_formats::rinex::{read_nav_file, read_obs_file};
@@ -1871,9 +1871,9 @@ fn made_up_ephemeris() -> Ephemeris {
         code: 1,
         flag: 0,
         toe: week_time(99, 1.0),
-        toc: week_time(99, 7200.26),
-        ttr: week_time(99, 7300.5),
-        a: 26_560_000.0,
+        toc: week_time(99, 10.26),
+        ttr: week_time(99, 20.5),
+        a: 7.0,
         e: value(8.0),
         i0: value(14.0),
         omg0: value(12.0),
@@ -1903,12 +1903,13 @@ fn made_up_ephemeris() -> Ephemeris {
 /// back is `k.1234567891`. For k = 10 to 18 the exponent is 2: the digits are the value
 /// times 1e10, `kk1234567890.98765`, which prints as `kk1234567891`, so the value read
 /// back is `kk.1234567891`. No case is an exact half. `a` is the square of the 12-digit
-/// `sqrt(a)` (`src/rinex.c:2829`, `src/rinex.c:1220`): `sqrt(26560000)` is
-/// 5153.639490690050..., the exponent is 4, the digits are the value times 1e8,
-/// `515363949069.005...`, so the root read back is 5153.63949069. The TGD 1.23456789098765e-8
+/// `sqrt(a)` (`src/rinex.c:2829`, `src/rinex.c:1220`): `sqrt(7)` is 2.6457513110645..., the
+/// exponent is 1, the digits are the value times 1e11, `264575131106.45...`, which prints
+/// as `264575131106`, so the root read back is 2.64575131106. The TGD 1.23456789098765e-8
 /// has the exponent -7: the digits are the value times 1e19, `123456789098.765`, which
-/// prints as `123456789099`. `toc` has 1 decimal (`src/rinex.c:2808`): the seconds 0.26
-/// print as 0.3. The whole numbers stay.
+/// prints as `123456789099`. `toc` has 1 decimal (`src/rinex.c:2808`): the seconds 10.26
+/// print as 10.3. `ttr` 20.5 prints as `.205000000000D+02` and reads back as 20.5. The
+/// whole numbers stay.
 #[test]
 fn round_ephemeris_rounds_every_value_to_twelve_digits() {
     let eph = made_up_ephemeris();
@@ -1936,13 +1937,13 @@ fn round_ephemeris_rounds_every_value_to_twelve_digits() {
         GroupDelay::Tgd(0.123456789099e-7),
         "the TGD"
     );
-    let root = 5153.63949069_f64;
+    let root = 2.64575131106_f64;
     assert_eq!(rounded.a, root * root);
     assert!(rounded.a != eph.a);
-    // toc 7200.26 prints as 7200.3; toe is the week 99 and the rounded time of week.
-    assert!(near(rounded.toc, week_time(99, 7200.3), 1e-9));
+    // toc 10.26 prints as 10.3; toe is the week 99 and the rounded time of week.
+    assert!(near(rounded.toc, week_time(99, 10.3), 1e-9));
     assert!(near(rounded.toe, week_time(99, 10.1234567891), 1e-9));
-    assert!(near(rounded.ttr, week_time(99, 7300.5), 1e-9));
+    assert!(near(rounded.ttr, week_time(99, 20.5), 1e-9));
     // The fields that stay.
     assert_eq!(rounded.satellite, eph.satellite);
     assert_eq!(
@@ -1956,21 +1957,49 @@ fn round_ephemeris_rounds_every_value_to_twelve_digits() {
 /// R11d, the weeks. Source: `src/rinex.c:1230-1231` (`adjweek` of `gpst2time(week,data)`
 /// with `toc`) and `src/rinex.c:2874-2880` (the printed transmission time is the time of
 /// week of `ttr` plus (week of `ttr` minus `week`) times 604800). The record has the week
-/// 99 and `toc` at 604000 s of week 99. `toes` 1000 gives `gpst2time(99,1000)`, 603000 s
-/// before `toc`: more than half a week, so `adjweek` adds a week: the week 100 and 1000 s.
-/// `ttr` is 500 s of week 100: the printed value is 500 + 604800 = 605300, and
-/// `gpst2time(99,605300)` is 1300 s after `toc`, so it stays: the week 100 and 500 s.
+/// 99 and `toc` 80 s before the end of week 99 (`WEEK_SECONDS - 80`). `toes` 20 gives
+/// `gpst2time(99,20)`, `WEEK_SECONDS - 100` s before `toc`: more than half a week, so
+/// `adjweek` adds a week: the week 100 and 20 s. `ttr` is 30 s of week 100: the printed
+/// value is 30 + 604800 (`WEEK_SECONDS`), and `gpst2time(99,604800+30)` is 110 s after
+/// `toc`, so it stays: the week 100 and 30 s.
 #[test]
 fn round_ephemeris_puts_toe_and_ttr_in_the_week_of_toc() {
+    let toc = convbin::WEEK_SECONDS - 80.0;
     let mut eph = made_up_ephemeris();
-    eph.toc = week_time(99, 604_000.0);
-    eph.toes = 1000.0;
-    eph.ttr = week_time(100, 500.0);
+    eph.toc = week_time(99, toc);
+    eph.toes = 20.0;
+    eph.ttr = week_time(100, 30.0);
     let rounded = round_ephemeris(&eph).expect("a rounded record");
-    assert!(near(rounded.toe, week_time(100, 1000.0), 1e-9));
-    assert!(near(rounded.ttr, week_time(100, 500.0), 1e-9));
-    assert!(near(rounded.toc, week_time(99, 604_000.0), 1e-9));
+    assert!(near(rounded.toe, week_time(100, 20.0), 1e-9));
+    assert!(near(rounded.ttr, week_time(100, 30.0), 1e-9));
+    assert!(near(rounded.toc, week_time(99, toc), 1e-9));
     assert_eq!(rounded.week, 99);
+}
+
+/// R11d, `ttr` that `adjweek` moves (`src/rinex.c:1231`). The record has the week 99 and
+/// `toc` 80 s before the end of week 99. `ttr` is 20 s of week 99, which is
+/// `WEEK_SECONDS - 100` s before `toc`: more than half a week. The printed value is 20
+/// (the same week, `src/rinex.c:2874-2880`), `gpst2time(99,20)` is more than half a week
+/// before `toc`, so `adjweek` adds a week: the week 100 and 20 s.
+#[test]
+fn round_ephemeris_moves_a_ttr_that_is_half_a_week_before_toc() {
+    let mut eph = made_up_ephemeris();
+    eph.toc = week_time(99, convbin::WEEK_SECONDS - 80.0);
+    eph.ttr = week_time(99, 20.0);
+    let rounded = round_ephemeris(&eph).expect("a rounded record");
+    assert!(near(rounded.ttr, week_time(100, 20.0), 1e-9));
+    assert!(!near(rounded.ttr, eph.ttr, 1.0));
+}
+
+/// M2, the two edge cases of `outnavf_n` (`src/rinex.c:2598-2601`), by hand. 0.9999999999996:
+/// `e = floor(log10(v)+1)` is 0 (log10 is about -1.7e-13), the digits are `v * 1e12 =
+/// 999999999999.6`, which prints as `1000000000000` (13 digits) with the exponent 0, so C
+/// reads `.1000000000000E+00`, which is 0.1. 5e-100 is below 1e-99 (`src/rinex.c:2598`):
+/// `e` is 0, the digits are `5e-100 * 1e12`, which prints as 0, so C reads 0.
+#[test]
+fn c_round_nav_edge_cases_of_outnavf_n() {
+    assert_eq!(c_round_nav(0.9999999999996, NAV_DIGITS), 0.1);
+    assert_eq!(c_round_nav(5e-100, NAV_DIGITS), 0.0);
 }
 
 /// A group delay that is not a GPS TGD gives no rounded record.
@@ -2030,12 +2059,17 @@ fn full_signal(
 
 /// R11f. Source: the rules of the list of `spp_epoch` (D13 of the record): all written
 /// satellites stay, sorted by satellite (`src/postpos.c:782`, `src/rtkcmn.c:3097-3104`:
-/// GPS 3 before GPS 7 before the GLONASS satellite); only the slots that a header type of
+/// GPS 3, 7 and 11 before the GLONASS satellite); only the slots that a header type of
 /// their kind takes (`src/rinex.c:2388-2428`; the types `C1`, `L1` and `S1` take the L1C
 /// slot 0 and give the pseudorange, the phase and the strength; no `D1`, so no Doppler;
 /// no type of the band 2, so the signal of slot 1 has no value and is left out); the values
-/// as the file prints them (`src/rinex.c:2363`); the LLI as written; `code_selection` is
-/// `None`; the time of 7.12345674 s prints as 7.1234567 (`src/rinex.c:2513`).
+/// as the file prints them (`%14.3f`, `src/rinex.c:2363`); the LLI as written;
+/// `code_selection` is `None`; the time of 7.12345674 s prints as 7.1234567
+/// (`src/rinex.c:2513`). By hand: 21.12345 prints 21.123; 11.98765 prints 11.988 (the next
+/// digits 65 are above the half); 20.4994 prints 20.499; 19.0004 prints 19.000.
+/// GPS 11 (M1): a phase of -0.0004 prints `-0.000` and a strength of 0.0004 prints
+/// `0.000`; C reads both as 0.0 (`src/rtkcmn.c:1576-1591`, `strtod`), which is no value
+/// (a pseudorange of 0 makes no row, `src/pntpos.c:123`), so both are `None`.
 #[test]
 fn spp_epoch_keeps_the_values_that_a_type_takes_and_rounds_them() {
     let types: Vec<String> = ["C1", "L1", "S1"].iter().map(|t| t.to_string()).collect();
@@ -2048,36 +2082,25 @@ fn spp_epoch_keeps_the_values_that_a_type_takes_and_rounds_them() {
                 vec![
                     (
                         0,
-                        full_signal(
-                            Code::L1C,
-                            21_000_000.123_45,
-                            110_000_000.987_65,
-                            1234.5678,
-                            45.5,
-                            3,
-                        ),
+                        full_signal(Code::L1C, 21.123_45, 11.987_65, 12.5678, 45.5, 3),
                     ),
-                    (
-                        1,
-                        full_signal(Code::L2L, 22_000_000.5, 120_000_000.5, 900.5, 40.5, 0),
-                    ),
+                    (1, full_signal(Code::L2L, 22.5, 12.5, 90.5, 40.5, 0)),
                 ],
             ),
             written_sat(
                 3,
                 System::Gps,
-                vec![(
-                    0,
-                    full_signal(Code::L1C, 20_000_000.499_4, 0.0, 0.0, 0.0, 0),
-                )],
+                vec![(0, full_signal(Code::L1C, 20.499_4, 0.0, 0.0, 0.0, 0))],
+            ),
+            written_sat(
+                11,
+                System::Gps,
+                vec![(0, full_signal(Code::L1C, 20.5, -0.000_4, 0.0, 0.000_4, 0))],
             ),
             written_sat(
                 5,
                 System::Glonass,
-                vec![(
-                    0,
-                    full_signal(Code::L1C, 19_000_000.000_4, 1.5, 2.5, 30.25, 1),
-                )],
+                vec![(0, full_signal(Code::L1C, 19.000_4, 1.5, 2.5, 30.25, 1))],
             ),
         ],
     };
@@ -2092,25 +2115,35 @@ fn spp_epoch_keeps_the_values_that_a_type_takes_and_rounds_them() {
         .collect();
     assert_eq!(
         order,
-        [(System::Gps, 3), (System::Gps, 7), (System::Glonass, 5)]
+        [
+            (System::Gps, 3),
+            (System::Gps, 7),
+            (System::Gps, 11),
+            (System::Glonass, 5)
+        ]
     );
     // GPS 3: a zero phase, Doppler and strength are no values.
     let g3 = &epoch.satellites[0].signals;
     assert_eq!(g3.len(), 1);
-    assert_eq!(g3[0].pseudorange, Some(20_000_000.499));
+    assert_eq!(g3[0].pseudorange, Some(20.499));
     assert_eq!((g3[0].phase, g3[0].doppler, g3[0].snr), (None, None, None));
     // GPS 7: slot 0 only, no Doppler, the LLI as written.
     let g7 = &epoch.satellites[1].signals;
     assert_eq!(g7.len(), 1);
     assert_eq!(g7[0].code, Code::L1C);
-    assert_eq!(g7[0].pseudorange, Some(21_000_000.123));
-    assert_eq!(g7[0].phase, Some(110_000_000.988));
+    assert_eq!(g7[0].pseudorange, Some(21.123));
+    assert_eq!(g7[0].phase, Some(11.988));
     assert_eq!(g7[0].doppler, None);
     assert_eq!(g7[0].snr, Some(45.5));
     assert_eq!(g7[0].lli, 3);
+    // GPS 11: a value that prints as 0.000 is no value (M1).
+    let g11 = &epoch.satellites[2].signals;
+    assert_eq!(g11.len(), 1);
+    assert_eq!(g11[0].pseudorange, Some(20.5));
+    assert_eq!((g11[0].phase, g11[0].snr), (None, None));
     // GLONASS 5: the digits after the third decimal (0.0004) are below the half.
-    let r5 = &epoch.satellites[2].signals;
-    assert_eq!(r5[0].pseudorange, Some(19_000_000.0));
+    let r5 = &epoch.satellites[3].signals;
+    assert_eq!(r5[0].pseudorange, Some(19.0));
     assert_eq!(r5[0].phase, Some(1.5));
     assert_eq!(r5[0].snr, Some(30.25));
 }
@@ -2120,7 +2153,8 @@ fn gps_obs(signals: Vec<SignalObs>) -> ObsEpoch {
 }
 
 /// R11g, P-S1. Source: the rule of the premise (D14): the only GPS signal of index 0 is
-/// `L1C`, which C reads from the type `C1` as `C1C` (`src/rinex.c:2388-2391`).
+/// `L1C`, which C reads from the type `C1` as `C1C` (the reader `convcode`,
+/// `src/rinex.c:278-280`; the writer puts `L1C` into `C1`, `src/rinex.c:2388-2391`).
 #[test]
 fn premise_gps_index0_is_l1c() {
     assert!(gps_index0_is_l1c(&gps_obs(vec![range_only(Code::L1C)])));
@@ -2191,14 +2225,11 @@ fn premise_unique_gps_toe() {
         eph.toe = week_time(99, tow);
         eph
     };
-    assert!(unique_gps_toe(&[
-        with_toe(5, 7200.0),
-        with_toe(5, 14_400.0)
-    ]));
-    assert!(unique_gps_toe(&[with_toe(5, 7200.0), with_toe(6, 7200.0)]));
-    assert!(!unique_gps_toe(&[with_toe(5, 7200.0), with_toe(5, 7200.0)]));
+    assert!(unique_gps_toe(&[with_toe(5, 10.0), with_toe(5, 20.0)]));
+    assert!(unique_gps_toe(&[with_toe(5, 10.0), with_toe(6, 10.0)]));
+    assert!(!unique_gps_toe(&[with_toe(5, 10.0), with_toe(5, 10.0)]));
     // The same whole second, another fraction.
-    assert!(!unique_gps_toe(&[with_toe(5, 7200.0), with_toe(5, 7200.4)]));
+    assert!(!unique_gps_toe(&[with_toe(5, 10.0), with_toe(5, 10.4)]));
     assert!(unique_gps_toe(&[]));
 }
 
@@ -2263,16 +2294,6 @@ fn counts_of(epochs: usize, lines: &[PosLine]) -> SppCounts {
         without_solution: (epochs - lines.len()) as u64,
         per_q,
     }
-}
-
-/// One `Spp` over the epochs in order.
-fn run_spp(
-    options: SppOptions,
-    epochs: &[ObsEpoch],
-    nav: &Navigation,
-) -> Vec<Result<Solution, Error>> {
-    let mut spp = Spp::new(options);
-    epochs.iter().map(|epoch| spp.solve(epoch, nav)).collect()
 }
 
 /// The positive control: the public GPS data of RR-10 and its C output
