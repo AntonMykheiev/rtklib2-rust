@@ -3,12 +3,15 @@
 //! Bit fields of a byte buffer, most significant bit first.
 //!
 //! The functions are the owner of the bit access of all navigation message decoders
-//! (GPS LNAV, GLONASS and Galileo I/NAV now, RTCM 3 later). They port `getbitu`
-//! (`src/rtkcmn.c:848`), `getbits` (`src/rtkcmn.c:855`), `setbitu` (`src/rtkcmn.c:869`) and
-//! the sign-magnitude reader `getbitg` (`src/rcvraw.c:110-114`) of the reference commit. It
-//! also owns the exact power of two `p2_neg`, the moving reader `Cursor` that the decoders
-//! use for the index `i` of the C code, the CRC-24Q `crc24q` (`src/rtkcmn.c:912-921`), the
-//! constant `SC2RAD` and the week rule `week_of_toe`, which more than one decoder needs.
+//! (GPS and QZSS LNAV, GLONASS, Galileo I/NAV and BeiDou D1/D2 now, RTCM 3 later). They port
+//! `getbitu` (`src/rtkcmn.c:848`), `getbits` (`src/rtkcmn.c:855`), `setbitu`
+//! (`src/rtkcmn.c:869`), the sign-magnitude reader `getbitg` (`src/rcvraw.c:110-114`) and the
+//! readers of a field that is split in parts, `getbitu2`, `getbitu3`, `getbits2` and
+//! `getbits3` (`src/rcvraw.c:73-99`), as `get_bitu_parts` and `get_bits_parts`, of the
+//! reference commit. It also owns the exact power of two `p2_neg`, the moving reader `Cursor`
+//! that the decoders use for the index `i` of the C code, the CRC-24Q `crc24q`
+//! (`src/rtkcmn.c:912-921`), the constant `SC2RAD` and the week rule `week_of_toe`, which
+//! more than one decoder needs.
 //!
 //! Known difference from C: the C functions read and write outside the buffer when
 //! the position is too large and take `int` arguments; these functions give `None`
@@ -57,12 +60,53 @@ pub(crate) fn get_bitu(buff: &[u8], pos: usize, len: usize) -> Option<u32> {
 /// C: `getbits`, `src/rtkcmn.c:855`. A field of 0 bits is 0; a field of 32 bits is
 /// the `u32` value read as `i32`. Gives `None` as [`get_bitu`] does.
 pub(crate) fn get_bits(buff: &[u8], pos: usize, len: usize) -> Option<i32> {
-    let bits = get_bitu(buff, pos, len)?;
+    Some(sign_extend(get_bitu(buff, pos, len)?, len))
+}
+
+/// The two's complement number of the low `len` bits of `bits` (`len` is at most 32). A
+/// field of 0 bits is 0.
+fn sign_extend(bits: u32, len: usize) -> i32 {
     if len == 0 || len >= MAX_FIELD_BITS || bits & (1_u32 << (len - 1)) == 0 {
-        return Some(bits as i32);
+        return bits as i32;
     }
     // Extend the sign (C: `bits|(~0u<<len)`).
-    Some((bits | (u32::MAX << len)) as i32)
+    (bits | (u32::MAX << len)) as i32
+}
+
+/// The total width of the parts of a split field (the sum of the lengths).
+fn parts_width(parts: &[(usize, usize)]) -> Option<usize> {
+    let width = parts
+        .iter()
+        .try_fold(0_usize, |sum, (_, len)| sum.checked_add(*len))?;
+    (width <= MAX_FIELD_BITS).then_some(width)
+}
+
+/// Reads a field that is split in parts as an unsigned number. Each part is `(pos, len)`,
+/// the most significant part first; the bits of the parts are joined in this order.
+///
+/// C: `getbitu2` (`src/rcvraw.c:73-76`) for two parts, `getbitu3` (`src/rcvraw.c:85-90`) for
+/// three, and `merge_two_u` (`src/rcvraw.c:101-104`) for the join of two values; the join is
+/// `(a<<n)+b` there, and here the same number as an OR after the shift. Gives `None` when
+/// the total width is above 32 bits or a part is not inside `buff`. No part gives 0.
+pub(crate) fn get_bitu_parts(buff: &[u8], parts: &[(usize, usize)]) -> Option<u32> {
+    parts_width(parts)?;
+    let mut joined = 0_u64;
+    for (pos, len) in parts {
+        joined = (joined << len) | u64::from(get_bitu(buff, *pos, *len)?);
+    }
+    u32::try_from(joined).ok()
+}
+
+/// Reads a field that is split in parts as a two's complement number of the total width.
+/// The first bit of the first part is the sign.
+///
+/// C: `getbits2` (`src/rcvraw.c:77-83`), `getbits3` (`src/rcvraw.c:91-99`) and
+/// `merge_two_s` (`src/rcvraw.c:105-108`): C joins the sign-extended first part with the
+/// other parts, which is the two's complement number of the whole width. Gives `None` as
+/// [`get_bitu_parts`] does. No part gives 0.
+pub(crate) fn get_bits_parts(buff: &[u8], parts: &[(usize, usize)]) -> Option<i32> {
+    let width = parts_width(parts)?;
+    Some(sign_extend(get_bitu_parts(buff, parts)?, width))
 }
 
 /// Reads `len` bits at the bit position `pos` as a sign-magnitude number: the first bit
@@ -84,8 +128,17 @@ pub(crate) fn get_bitg(buff: &[u8], pos: usize, len: usize) -> Option<f64> {
 /// `src/rtklib.h:534-557`; `P2P11` and so on, `src/rcvraw.c:64-68`); the factor here is the
 /// exact power. The decoders name the literals of C that are not exact in their module
 /// documentation (differences from C).
+///
+/// Each halving is exact, so the result is exact for every `n` up to 1022 (a normal `f64`);
+/// BeiDou needs `2^-66` (`P2_66`, `src/rcvraw.c:62`), which does not fit a `u64` shift.
 pub(crate) const fn p2_neg(n: u32) -> f64 {
-    1.0 / (1_u64 << n) as f64
+    let mut value = 1.0;
+    let mut halvings = 0;
+    while halvings < n {
+        value /= 2.0;
+        halvings += 1;
+    }
+    value
 }
 
 /// A reader of bit fields that moves forward, as the index `i` of the C decoders. A field
@@ -138,8 +191,8 @@ impl<'a> Cursor<'a> {
 )]
 pub(crate) const SC2RAD: f64 = 3.1415926535898;
 
-/// Half a week (s). C: `302400.0`, `src/rcvraw.c:1086-1087` (GPS) and `src/rcvraw.c:331-332`
-/// (Galileo).
+/// Half a week (s). C: `302400.0`, `src/rcvraw.c:1086-1087` (GPS), `src/rcvraw.c:331-332`
+/// (Galileo) and `src/rcvraw.c:615-616`, `803-804` (BeiDou).
 const HALF_WEEK_S: f64 = 302400.0;
 
 /// The week of `toe` for a message that has the week `week` and the time of week `tow`
@@ -154,8 +207,11 @@ const HALF_WEEK_S: f64 = 302400.0;
 /// `toes>tow+302400.0`: one rule serves both. The limits are not part of the change (`>` and
 /// `<`, as C).
 ///
-/// BeiDou has the opposite rule (`src/rcvraw.c:615-616`, `803-804`) and must not use this
-/// function.
+/// BeiDou D1 and D2 use this function too (KB1 of [`beidou`](super::beidou)). C has the
+/// opposite form there (`src/rcvraw.c:615-616`, `803-804`: `toes>sow1+302400.0` gives
+/// `week++` and `toes<sow1-302400.0` gives `week--`), which moves the week the wrong way
+/// when the toe and the transmission lie in two weeks. The rule is a property of the time, not
+/// of the system, so one function serves all four systems and the port corrects C.
 pub(crate) fn week_of_toe(week: i64, tow: f64, toes: f64) -> i64 {
     if toes < tow - HALF_WEEK_S {
         week + 1
@@ -239,6 +295,49 @@ pub(crate) fn set_bitu(buff: &mut [u8], pos: usize, len: usize, data: u32) -> Op
         }
     }
     Some(())
+}
+
+/// Helpers of the unit tests of the decoders that make a record from chosen integers. They are
+/// not code of the decoders: the expected values of a test are an integer times an exact power
+/// of two, with the value of pi of the interface documents.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use crate::navmsg::NavEvent;
+    use rtklib2_core::ephemeris::Ephemeris;
+
+    /// The value of pi of the interface documents, `SC2RAD` of C (`src/rtklib.h:90`). It is
+    /// written again here so that a test does not use the constant of the decoder.
+    #[allow(
+        clippy::approx_constant,
+        reason = "the value is the pi of the interface documents that C SC2RAD uses \
+                  (src/rtklib.h:90), not core::f64::consts::PI"
+    )]
+    pub(crate) const PI_IS: f64 = 3.1415926535898;
+
+    /// The exact power of two `2^n`.
+    pub(crate) fn two(n: i32) -> f64 {
+        2.0_f64.powi(n)
+    }
+
+    /// The integer `raw` times the exact power of two `2^n` (both are exact in `f64`, so the
+    /// product is exact).
+    pub(crate) fn scaled(raw: i64, n: i32) -> f64 {
+        raw as f64 * two(n)
+    }
+
+    /// A semi-circle field: the scaled integer times pi (one rounding, as in C
+    /// `getbits(...)*P2_n*SC2RAD`, `src/rcvraw.c:1044-1067`).
+    pub(crate) fn semicircles(raw: i64, n: i32) -> f64 {
+        scaled(raw, n) * PI_IS
+    }
+
+    /// The ephemeris of an event that must be one; any other event is a test failure.
+    pub(crate) fn ephemeris(event: Option<NavEvent>) -> Ephemeris {
+        match event {
+            Some(NavEvent::Ephemeris(eph)) => eph,
+            other => panic!("expected an ephemeris, got {other:?}"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -535,6 +634,11 @@ mod tests {
             p2_neg(40) * f64::from(1_u32 << 20) * f64::from(1_u32 << 20),
             1.0
         );
+        // 2^-66 times 2^30, 2^30 and 2^6 is 1 (the shift of a `u64` cannot make 2^66)
+        assert_eq!(
+            p2_neg(66) * f64::from(1_u32 << 30) * f64::from(1_u32 << 30) * 64.0,
+            1.0
+        );
     }
 
     #[test]
@@ -566,6 +670,96 @@ mod tests {
             assert_eq!(get_bitu(&buff, pos, len), Some(data));
         }
     }
+    /// One part is the plain reader. Bits 7 to 14 of `BUFF` are 1 0111 111 (see the
+    /// tests above).
+    #[test]
+    fn one_part_equals_the_plain_readers() {
+        assert_eq!(get_bitu_parts(&BUFF, &[(7, 8)]), get_bitu(&BUFF, 7, 8));
+        assert_eq!(get_bitu_parts(&BUFF, &[(7, 8)]), Some(0b1011_1111));
+        assert_eq!(get_bits_parts(&BUFF, &[(7, 8)]), get_bits(&BUFF, 7, 8));
+        assert_eq!(get_bits_parts(&BUFF, &[(7, 8)]), Some(0b1011_1111 - 256));
+        assert_eq!(get_bits_parts(&BUFF, &[(8, 8)]), Some(126));
+    }
+
+    /// Two, three and four parts, by hand from the C formulas (`src/rcvraw.c:73-99`): the
+    /// parts are joined, the first one is the most significant. Patterns of `BUFF`: byte 0
+    /// is 1000 0001, byte 1 is 0111 1110, byte 2 is 1111 1111.
+    #[test]
+    fn parts_are_joined_most_significant_first() {
+        // getbitu2: (0b1000 << 4) + 0b1110 (bits 0 to 3, then bits 12 to 15)
+        assert_eq!(get_bitu_parts(&BUFF, &[(0, 4), (12, 4)]), Some(0x8E));
+        // the other order gives the other number: (0b1110 << 4) + 0b1000
+        assert_eq!(get_bitu_parts(&BUFF, &[(12, 4), (0, 4)]), Some(0xE8));
+        // getbitu3: bits 4 to 7 (0001), 8 to 11 (0111), 16 to 19 (1111)
+        assert_eq!(
+            get_bitu_parts(&BUFF, &[(4, 4), (8, 4), (16, 4)]),
+            Some(0b0001_0111_1111)
+        );
+        // four parts: bits 0 to 1 (10), 6 to 7 (01), 8 to 9 (01), 16 to 17 (11)
+        assert_eq!(
+            get_bitu_parts(&BUFF, &[(0, 2), (6, 2), (8, 2), (16, 2)]),
+            Some(0b1001_0111)
+        );
+    }
+
+    /// The sign is the first bit of the first part: the value is the two's complement
+    /// number of the total width. C: `getbits2` adds the unsigned rest to the sign extended
+    /// first part (`src/rcvraw.c:77-83`).
+    #[test]
+    fn signed_parts_use_the_sign_of_the_first_part() {
+        // first part 1, second part 011: 1011 of 4 bits = 11 - 16 = -5; C: (-1 << 3) + 3
+        assert_eq!(get_bits_parts(&BUFF, &[(0, 1), (8, 3)]), Some(-5));
+        // first part 0, second part 011: 0011 = 3
+        assert_eq!(get_bits_parts(&BUFF, &[(1, 1), (8, 3)]), Some(3));
+        // first part 10 (-2 of 2 bits), second part 1110 (14): C (-2 << 4) + 14 = -18
+        assert_eq!(get_bits_parts(&BUFF, &[(0, 2), (12, 4)]), Some(-18));
+        // four parts 1001 0111 of 8 bits: 151 - 256 = -105
+        assert_eq!(
+            get_bits_parts(&BUFF, &[(0, 2), (6, 2), (8, 2), (16, 2)]),
+            Some(-105)
+        );
+    }
+
+    /// A total of 32 bits, also the pattern of `i32::MIN`; a total of 33 bits gives `None`.
+    #[test]
+    fn a_total_of_32_bits_is_the_widest() {
+        // bits 0 to 31 of `BUFF` are 0x817eff00, in two parts of 16 bits
+        assert_eq!(
+            get_bitu_parts(&BUFF, &[(0, 16), (16, 16)]),
+            Some(0x817e_ff00)
+        );
+        assert_eq!(
+            get_bits_parts(&BUFF, &[(0, 16), (16, 16)]),
+            Some(0x817e_ff00_u32 as i32)
+        );
+        let min = [0x80, 0, 0, 0];
+        assert_eq!(get_bitu_parts(&min, &[(0, 8), (8, 24)]), Some(0x8000_0000));
+        assert_eq!(get_bits_parts(&min, &[(0, 8), (8, 24)]), Some(i32::MIN));
+        assert_eq!(get_bitu_parts(&BUFF, &[(0, 16), (16, 17)]), None);
+        assert_eq!(get_bits_parts(&BUFF, &[(0, 16), (16, 17)]), None);
+        assert_eq!(get_bitu_parts(&BUFF, &[(0, 32), (32, 1)]), None);
+        assert_eq!(get_bits_parts(&BUFF, &[(0, 33)]), None);
+        // the total cannot overflow
+        assert_eq!(get_bitu_parts(&BUFF, &[(0, usize::MAX), (0, 2)]), None);
+    }
+
+    /// A part outside the buffer gives `None`; no part gives 0.
+    #[test]
+    fn bad_parts_and_no_part() {
+        // the end of the buffer is bit 80
+        assert_eq!(get_bitu_parts(&BUFF, &[(0, 8), (79, 2)]), None);
+        assert_eq!(get_bits_parts(&BUFF, &[(0, 8), (80, 1)]), None);
+        assert_eq!(get_bitu_parts(&BUFF, &[(usize::MAX, 1)]), None);
+        assert_eq!(
+            get_bitu_parts(&BUFF, &[(0, 8), (79, 1)]),
+            Some(0x81_u32 << 1 | 1)
+        );
+        assert_eq!(get_bitu_parts(&BUFF, &[]), Some(0));
+        assert_eq!(get_bits_parts(&BUFF, &[]), Some(0));
+        // a part of 0 bits adds nothing, also outside the buffer end
+        assert_eq!(get_bitu_parts(&BUFF, &[(0, 4), (80, 0)]), Some(0b1000));
+    }
+
     /// The text and the check value of the CRC catalogue entry CRC-24/LTE-A
     /// (https://reveng.sourceforge.io/crc-catalogue/17plus.htm#crc.cat.crc-24-lte-a:
     /// width=24 poly=0x864cfb init=0 refin=false refout=false xorout=0 check=0xcde703

@@ -99,6 +99,7 @@ use super::Message;
 use super::frame::Fields;
 use super::ids;
 use crate::Error;
+use crate::navmsg::beidou::is_geo;
 
 /// Class of UBX-RXM (3.17).
 const CLASS_RXM: u8 = 0x02;
@@ -175,14 +176,6 @@ const INVALID_PHASE_CYCLES: f64 = -0.5;
 /// Shift of the phase of a BeiDou GEO satellite (cycles). C: `L+=0.5`,
 /// `src/rcv/ublox.c:496`.
 const BEIDOU_GEO_PHASE_SHIFT_CYCLES: f64 = 0.5;
-
-/// A BeiDou satellite with a PRN up to this value is a GEO. C: `prn<=5`,
-/// `src/rcv/ublox.c:495`.
-const BEIDOU_GEO_LAST_LOW_PRN: u8 = 5;
-
-/// A BeiDou satellite with a PRN from this value is a GEO. C: `prn>=59`,
-/// `src/rcv/ublox.c:495`.
-const BEIDOU_GEO_FIRST_HIGH_PRN: u8 = 59;
 
 /// For SBAS the half cycle is valid when the lock time is above this value (ms). C:
 /// `lockt>8000`, `src/rcv/ublox.c:499`.
@@ -364,15 +357,6 @@ fn c_keeps(system: System, code: Code) -> bool {
     !(system == System::BeiDou && matches!(code, Code::L1P | Code::L1D))
 }
 
-/// Whether a BeiDou satellite is a GEO by its PRN. C: `prn<=5||prn>=59`,
-/// `src/rcv/ublox.c:495`.
-///
-/// The decoder cannot see a PRN above 50, because [`ids::satellite`] drops it as C
-/// `satno` does; the upper rule is here for the day that range changes.
-fn is_beidou_geo(prn: u8) -> bool {
-    prn <= BEIDOU_GEO_LAST_LOW_PRN || prn >= BEIDOU_GEO_FIRST_HIGH_PRN
-}
-
 impl RawxDecoder {
     /// A decoder with no state: no lock time, no half-cycle bit, no slip, no GLONASS
     /// channel, and the limit of a generation 8 receiver (as C at the start).
@@ -443,7 +427,7 @@ impl RawxDecoder {
             if !c_keeps(system, code) {
                 continue; // src/rcv/ublox.c:485-488
             }
-            if system == System::BeiDou && is_beidou_geo(satellite.prn()) && phase != 0.0 {
+            if system == System::BeiDou && is_geo(satellite.prn()) && phase != 0.0 {
                 phase += BEIDOU_GEO_PHASE_SHIFT_CYCLES; // src/rcv/ublox.c:495-497
             }
             let half_cycle_valid = if system == System::Sbas {
@@ -1106,19 +1090,6 @@ mod tests {
         assert_eq!(one(1, m).unwrap().phase, None);
         // Other systems with a small PRN are not shifted.
         assert_eq!(one(1, meas(GPS, 2)).unwrap().phase, Some(110_000_000.25));
-    }
-
-    #[test]
-    fn beidou_geo_rule_by_prn() {
-        // Line 495, with the PRNs of the task: 5 and 59 yes, 6 and 58 no. The decoder
-        // cannot reach PRN 59 (the C range stops at 50), so the rule is tested alone.
-        assert!(is_beidou_geo(5));
-        assert!(is_beidou_geo(59));
-        assert!(is_beidou_geo(63));
-        assert!(!is_beidou_geo(6));
-        assert!(!is_beidou_geo(58));
-        assert!(is_beidou_geo(1));
-        assert!(is_beidou_geo(0));
     }
 
     #[test]
