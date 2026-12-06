@@ -378,7 +378,7 @@ pub struct Solution {
     /// by side), and the dropped record can be one that the first solve did not use (no
     /// satellite state, below the elevation mask). The other values of the solution are
     /// those of the accepted trial: `time`, `position`, `covariance`, `clock_bias`,
-    /// `time_offsets` and `satellites`.
+    /// `time_offsets`, `satellites` and `velocity`.
     pub raim_excluded: Option<Satellite>,
     /// The receiver velocity and clock drift from the Doppler measurements, or `None` when
     /// there is no estimate.
@@ -391,12 +391,13 @@ pub struct Solution {
     /// its pseudorange, and a satellite velocity that is not 0 (`src/pntpos.c:565-567`).
     /// The value is `None` when fewer than 4 records count, when the normal matrix cannot be
     /// inverted or its inverse is not finite, or when the iteration does not converge in 10
-    /// iterations, which a Doppler that is not finite causes. It is also `None` when the
-    /// epoch has no Doppler at all.
+    /// iterations, which a Doppler that is not finite in a counted record causes. It is also
+    /// `None` when the epoch has no Doppler at all.
     ///
-    /// Known difference D5: C prints a velocity 0 and the standard deviations of the last
-    /// epoch that had a velocity (`src/rtkpos.c:2374`, `src/pntpos.c:450`), and after a kept
-    /// RAIM trial 0 and 0 (`src/pntpos.c:478`, `531`); a user cannot tell that from a result.
+    /// Known difference D5: C prints a velocity 0 and the standard deviations of the `qv`
+    /// that C still holds: the one of the last epoch with a velocity (`src/rtkpos.c:2374`,
+    /// `src/pntpos.c:450`, `622-627`), or 0 after a kept RAIM trial (`src/pntpos.c:478`,
+    /// `531`). A user cannot tell that from a result.
     pub velocity: Option<Velocity>,
 }
 
@@ -992,12 +993,13 @@ impl Spp {
     ///   [`Error::SingularMatrix`].
     /// * D5: [`Solution::velocity`] is `None` where C has no velocity result (fewer than 4
     ///   rows, `src/pntpos.c:611`; a failed least squares, 615; no convergence, 608-630). C
-    ///   prints a velocity 0 and the standard deviations of the last epoch that had a
-    ///   velocity, and after a kept RAIM trial 0 and 0 (`src/pntpos.c:450`, `478`, `531`).
+    ///   prints a velocity 0 and the standard deviations of the `qv` that C still holds: the
+    ///   one of the last epoch with a velocity, or 0 after a kept RAIM trial
+    ///   (`src/pntpos.c:450`, `478`, `531`, `622-627`).
     /// * SBAS ranging is not ported: [`Navigation::satellite_state`] gives no state for SBAS.
     /// * K14: the satellite velocity and clock drift are the difference of two states 1 ms
     ///   apart, as in C (`src/ephemeris.c:554`, `588`, `589`). A difference in the last bits
-    ///   of a satellite position is about 1000 times larger in the velocity, so the receiver
+    ///   of a satellite position is divided by that 1 ms in the velocity, so the receiver
     ///   velocity can differ from C by more than the last bits. The reference test compares
     ///   it within one print step of the `.pos` file.
     /// * K13: in a RAIM trial with two records of one satellite side by side, C also reads
@@ -1016,7 +1018,8 @@ impl Spp {
     ///
     /// Input that is not finite (NaN or infinity in a pseudorange or an ephemeris
     /// value) never panics; the epoch gives an error. A Doppler that is not finite does not
-    /// change the position; the velocity of the epoch is then `None`.
+    /// change the position. In a record that the velocity uses (see [`Solution::velocity`])
+    /// it gives `velocity` `None`.
     ///
     /// [`ObsEpoch::code_selection`]: crate::obs::ObsEpoch::code_selection
     /// [`SatObs::pseudorange`]: crate::obs::SatObs::pseudorange
@@ -2806,7 +2809,7 @@ mod tests {
 
     /// The receiver velocity of the velocity tests in ECEF (m/s): three non-zero values that
     /// differ. It is large (a vehicle) so that the Earth rotation term of the satellite
-    /// position with the receiver velocity (`rs[1+i*6]*x[0]-rs[i*6]*x[1]`, C line 581) is
+    /// position with the receiver velocity (`rs[1+i*6]*x[0]-rs[i*6]*x[1]`, C lines 580-581) is
     /// above 10 times `VELOCITY_RULE_BOUND`.
     const RECEIVER_VELOCITY: [f64; 3] = [12.5, -19.0, 4.5];
 
@@ -2826,6 +2829,17 @@ mod tests {
     /// `FREQ1_GLO` (C: `sat2freq`, `src/rtkcmn.c:772-779`).
     const GLONASS_TEST_CHANNEL: i32 = 5;
 
+    /// Rule 3: each part of the Earth rotation term must be above this factor times
+    /// `VELOCITY_RULE_BOUND` for at least one record.
+    const EARTH_ROTATION_FACTOR: f64 = 10.0;
+
+    /// The offset (Hz) of the Doppler of a satellite with a zero velocity from its model Doppler
+    /// in T4: well above `DOPPLER_ERROR_HZ`, and below `DOPPLER_BLUNDER_HZ`.
+    const ZERO_VELOCITY_DOPPLER_OFFSET_HZ: f64 = 50.0;
+
+    /// The satellite number of the record below the mask (it differs from the plan numbers).
+    const BELOW_MASK_PRN: u8 = 20;
+
     /// The blunder of the pseudorange of the records that RAIM must drop (m).
     const PSEUDORANGE_BLUNDER: f64 = 2500.0;
 
@@ -2842,7 +2856,8 @@ mod tests {
     }
 
     /// The carrier frequency of a record of the tests (Hz), from the constants of
-    /// `src/rtklib.h:107-111` (GPS L1 and GLONASS G1 with the channel).
+    /// `src/rtklib.h:103` (`FREQL1`), `110` and `111` (`FREQ1_GLO`, `DFRQ1_GLO`): GPS L1 and
+    /// GLONASS G1 with the channel.
     fn test_frequency(sat: &SatData) -> f64 {
         match sat.satellite.system() {
             System::Glonass => FREQ1_GLO + DFRQ1_GLO * f64::from(sat.channel.unwrap()),
@@ -2973,7 +2988,7 @@ mod tests {
     #[test]
     fn t1_the_velocity_and_the_drift_come_back_from_the_model_dopplers() {
         let sats = velocity_sats(&MIXED_PLAN_7);
-        assert_eq!(sats.len(), 7);
+        assert_eq!(sats.len(), MIXED_PLAN_7.len());
         // Premises: the velocity axes are non-zero and differ; the satellite drifts are
         // non-zero and differ from each other and from the receiver drift.
         let mut drifts = Vec::new();
@@ -2998,11 +3013,11 @@ mod tests {
         // least one record, so a missing part is seen.
         let parts: Vec<Model> = sats.iter().map(known_doppler).collect();
         assert_eq!(parts.len(), sats.len());
-        let wide = 10.0 * VELOCITY_RULE_BOUND;
+        let wide = EARTH_ROTATION_FACTOR * VELOCITY_RULE_BOUND;
         assert!(parts.iter().any(|m| m.velocity_part.abs() > wide));
         assert!(parts.iter().any(|m| m.position_part.abs() > wide));
         let solution = solve_velocity_sats(sats);
-        assert_eq!(solution.satellites, 7);
+        assert_eq!(solution.satellites, MIXED_PLAN_7.len());
         assert_at_receiver(&solution);
         assert_known_velocity(&solution);
     }
@@ -3020,8 +3035,23 @@ mod tests {
         sats[3].doppler = Some(0.0);
         let solution = solve_velocity_sats(sats);
         // Premise: the position uses both records.
-        assert_eq!(solution.satellites, 7);
+        assert_eq!(solution.satellites, MIXED_PLAN_7.len());
         assert_known_velocity(&solution);
+    }
+
+    /// A GPS record below the elevation mask of the receiver (the point opposite to it on the
+    /// Earth) with a state, a pseudorange and the known Doppler; `k` is the index in the list.
+    fn below_the_mask_record(k: usize) -> SatData {
+        let rr = receiver();
+        let rs = satellite_above(-35.0, -41.0);
+        let (r, _, el, _) = look(&rr, &rs);
+        assert!(el < MASK);
+        let mut state = healthy_state(rs);
+        state.velocity = satellite_velocity(k);
+        state.clock_drift = satellite_drift(k);
+        let mut low = sat_in(System::Gps, BELOW_MASK_PRN, Some(state), Some(r + 300.0));
+        low.doppler = Some(known_doppler(&low).doppler);
+        low
     }
 
     /// T3: a record that the position does not use (below the mask) with a Doppler 1000 Hz
@@ -3029,21 +3059,14 @@ mod tests {
     #[test]
     fn t3_a_record_that_the_position_does_not_use_is_not_used() {
         let mut sats = velocity_sats(&GPS_PLAN_6);
-        let rr = receiver();
-        let rs = satellite_above(-35.0, -41.0);
-        let (r, _, el, _) = look(&rr, &rs);
-        assert!(el < MASK);
-        let mut state = healthy_state(rs);
-        state.velocity = satellite_velocity(sats.len());
-        state.clock_drift = satellite_drift(sats.len());
-        let mut low = sat_in(System::Gps, 20, Some(state), Some(r + 300.0));
+        let mut low = below_the_mask_record(sats.len());
         low.doppler = Some(known_doppler(&low).doppler + DOPPLER_BLUNDER_HZ);
         // Premise: it has a state, a pseudorange and a Doppler.
         assert!(low.state.is_some() && low.observation.is_some() && low.doppler.is_some());
         sats.push(low);
         let solution = solve_velocity_sats(sats);
         // Premise: the position leaves it out.
-        assert_eq!(solution.satellites, 6);
+        assert_eq!(solution.satellites, GPS_PLAN_6.len());
         assert_known_velocity(&solution);
     }
 
@@ -3054,14 +3077,14 @@ mod tests {
         let mut sats = velocity_sats(&MIXED_PLAN_7);
         let state = sats[2].state.as_mut().unwrap();
         state.velocity = [0.0; 3];
-        // Premise: its Doppler differs by more than 1 Hz from the model Doppler of the zero
-        // velocity.
+        // Premise: its Doppler differs by more than the Doppler error of one measurement from
+        // the model Doppler of the zero velocity.
         let at_zero = known_doppler(&sats[2]).doppler;
-        let wrong = at_zero + 50.0;
+        let wrong = at_zero + ZERO_VELOCITY_DOPPLER_OFFSET_HZ;
         sats[2].doppler = Some(wrong);
-        assert!((wrong - at_zero).abs() > 1.0);
+        assert!((wrong - at_zero).abs() > DOPPLER_ERROR_HZ);
         let solution = solve_velocity_sats(sats);
-        assert_eq!(solution.satellites, 7);
+        assert_eq!(solution.satellites, MIXED_PLAN_7.len());
         assert_known_velocity(&solution);
     }
 
@@ -3070,15 +3093,15 @@ mod tests {
     #[test]
     fn t5_fewer_than_four_rows_give_no_velocity() {
         let sats = velocity_sats(&GPS_PLAN_4);
-        assert_eq!(sats.len(), 4);
+        assert_eq!(sats.len(), GPS_PLAN_4.len());
         assert!(sats.iter().all(|sat| sat.doppler.is_some()));
         let solution = solve_velocity_sats(sats);
-        assert_eq!(solution.satellites, 4);
+        assert_eq!(solution.satellites, GPS_PLAN_4.len());
         assert_known_velocity(&solution);
         let mut sats = velocity_sats(&GPS_PLAN_4);
         sats[1].doppler = None;
         let solution = solve_velocity_sats(sats);
-        assert_eq!(solution.satellites, 4);
+        assert_eq!(solution.satellites, GPS_PLAN_4.len());
         assert_at_receiver(&solution);
         assert_eq!(solution.velocity, None);
         assert_eq!(solution.velocity_enu(), None);
@@ -3089,12 +3112,12 @@ mod tests {
     #[test]
     fn an_epoch_without_dopplers_has_no_velocity() {
         let mut sats = velocity_sats(&GPS_PLAN_6);
-        assert_eq!(sats.len(), 6);
+        assert_eq!(sats.len(), GPS_PLAN_6.len());
         for sat in &mut sats {
             sat.doppler = None;
         }
         let solution = solve_velocity_sats(sats);
-        assert_eq!(solution.satellites, 6);
+        assert_eq!(solution.satellites, GPS_PLAN_6.len());
         assert_eq!(solution.velocity, None);
     }
 
@@ -3123,7 +3146,7 @@ mod tests {
             .unwrap();
         // Premise: RAIM leaves out the record k.
         assert_eq!(solution.raim_excluded, Some(t6_sats()[k].satellite));
-        assert_eq!(solution.satellites, 5);
+        assert_eq!(solution.satellites, GPS_PLAN_6.len() - 1);
         assert_at_receiver(&solution);
         assert_known_velocity(&solution);
     }
@@ -3149,7 +3172,7 @@ mod tests {
     fn t7_a_pair_in_the_kept_trial_is_not_used_for_the_velocity() {
         let sats = t7_sats();
         // Premises: the pair stands side by side and B is another satellite.
-        assert_eq!(sats.len(), 8);
+        assert_eq!(sats.len(), GPS_PLAN_8.len());
         assert_eq!(sats[4].satellite, sats[5].satellite);
         assert!(sats[2].satellite != sats[4].satellite);
         // Premise: the first solve fails.
@@ -3159,22 +3182,34 @@ mod tests {
             .unwrap();
         // Premises: the kept trial drops B, not a record of the pair; it has 5 satellites.
         assert_eq!(solution.raim_excluded, Some(t7_sats()[2].satellite));
-        assert_eq!(solution.satellites, 5);
+        // The pair (2 records) and B are not used.
+        assert_eq!(solution.satellites, GPS_PLAN_8.len() - 3);
         assert_at_receiver(&solution);
         assert_known_velocity(&solution);
     }
 
     /// T8: a Doppler that is not finite in a used record gives no velocity and no panic, and
-    /// the position is valid (C: the iteration does not converge, `src/pntpos.c:608-630`).
+    /// the position is valid (C: the iteration does not converge, `src/pntpos.c:608-630`). The
+    /// same Doppler in a record that the velocity does not use (below the mask) changes
+    /// nothing.
     #[test]
     fn t8_a_doppler_that_is_not_finite_gives_no_velocity() {
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let mut sats = velocity_sats(&MIXED_PLAN_7);
             sats[3].doppler = Some(bad);
             let solution = solve_velocity_sats(sats);
-            assert_eq!(solution.satellites, 7);
+            assert_eq!(solution.satellites, MIXED_PLAN_7.len());
             assert_at_receiver(&solution);
             assert_eq!(solution.velocity, None, "{bad}");
+            // The same value in a record below the mask: the velocity does not use it.
+            let mut sats = velocity_sats(&GPS_PLAN_6);
+            let mut low = below_the_mask_record(sats.len());
+            low.doppler = Some(bad);
+            sats.push(low);
+            let solution = solve_velocity_sats(sats);
+            // Premise: the position leaves the record out.
+            assert_eq!(solution.satellites, GPS_PLAN_6.len(), "{bad}");
+            assert_known_velocity(&solution);
         }
     }
 
