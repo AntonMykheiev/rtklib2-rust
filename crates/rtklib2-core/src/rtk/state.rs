@@ -34,7 +34,10 @@ pub(crate) enum StateKey {
     #[allow(dead_code, reason = "made by RR-70 (estimated ionosphere, C `udion`)")]
     Ionosphere(Satellite),
     /// Troposphere of a receiver: zenith wet delay (0) and the two gradients (1, 2).
-    #[allow(dead_code, reason = "made by RR-70 (estimated troposphere, C `udtrop`)")]
+    #[allow(
+        dead_code,
+        reason = "made by RR-70 (estimated troposphere, C `udtrop`)"
+    )]
     Troposphere(Receiver, usize),
     /// Phase bias of a frequency (index from 0) and a satellite.
     Bias(usize, Satellite),

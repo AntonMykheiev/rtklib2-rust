@@ -25,8 +25,8 @@ use super::slip::{LLI_SLIP, track_for, used_frequencies};
 use super::state::{MAX_FREQUENCIES, ObsRecord, StateKey, States};
 use super::update::{TimeUpdate, position, update_states};
 use super::{Receiver, Rtk, RtkEvent, RtkOptions};
-use crate::error::Error;
 use crate::ephemeris::{Navigation, SatState};
+use crate::error::Error;
 use crate::math;
 use crate::obs::{ObsEpoch, SatObs};
 use crate::sat::{Satellite, System};
@@ -163,12 +163,8 @@ fn records(epoch: &ObsEpoch, receiver: Receiver) -> Vec<ObsRecord> {
             time: epoch.time,
             code: array::from_fn(|f| sat.pseudorange(f, selection).map(|(code, _)| code)),
             phase: array::from_fn(|f| sat.phase(f, selection).map(|(_, value)| value)),
-            pseudorange: array::from_fn(|f| {
-                sat.pseudorange(f, selection).map(|(_, value)| value)
-            }),
-            doppler: array::from_fn(|f| {
-                sat.doppler(f, selection).map(|(_, value)| value as f32)
-            }),
+            pseudorange: array::from_fn(|f| sat.pseudorange(f, selection).map(|(_, value)| value)),
+            doppler: array::from_fn(|f| sat.doppler(f, selection).map(|(_, value)| value as f32)),
             snr: array::from_fn(|f| sat.snr(f, selection).map(|(_, value)| value as f32)),
             lli: array::from_fn(|f| sat.lli(f, selection)),
         })
@@ -189,9 +185,10 @@ fn satellite_states(
         .satellites
         .iter()
         .map(|sat| {
-            sat.transmission_pseudorange(selection).and_then(|pseudorange| {
-                nav.satellite_state_at(sat.satellite, selection_time, epoch.time, pseudorange)
-            })
+            sat.transmission_pseudorange(selection)
+                .and_then(|pseudorange| {
+                    nav.satellite_state_at(sat.satellite, selection_time, epoch.time, pseudorange)
+                })
         })
         .collect()
 }
@@ -242,14 +239,9 @@ pub(super) fn solve(
     if base.satellites.is_empty() {
         rtk.events.push(RtkEvent::NoBaseObservations); // 2413
         failure = Some(Error::NoBaseObservations);
-    } else if let Err(error) = relative_position(
-        rtk,
-        (&rover, &base),
-        &obs,
-        rover_count,
-        base_position,
-        nav,
-    ) {
+    } else if let Err(error) =
+        relative_position(rtk, (&rover, &base), &obs, rover_count, base_position, nav)
+    {
         failure = Some(error);
     }
     debug_assert!(

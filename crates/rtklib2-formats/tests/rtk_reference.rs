@@ -6,16 +6,22 @@
 //! `testdata/reference/` (`.pos` files and trace extracts), described in
 //! `testdata/reference/commands.txt`, sections 13 to 15, and the counts named in the record
 //! of task RR-74. A test here is a rule (an assert) or information (a print); the comment of
-//! each test says which. RR-68 adds the end-to-end test of the engine to this file.
+//! each test says which. The end-to-end test of the engine (RR-68) compares the `.pos` file
+//! of the run `rtk_gps_kin`.
 
 mod common;
 
 mod rtk_harness;
 
-use common::{RTK_RUNS, parse_pos_lines, parse_rtk_trace_extract, read_rtk_run_file};
+use common::{
+    Largest, PosDifference, RTK_RUNS, assert_rtk_pos_line, compare_pos_line, conf_value,
+    parse_pos_lines, parse_rtk_trace_extract, print_largest, read_rtk_run_file,
+};
 use rtk_harness::{RtkRun, navsys_systems, pair_base_epochs, read_rtk_run};
 use rtklib2_core::obs::ObsEpoch;
+use rtklib2_core::rtk::{Rtk, RtkEvent, RtkMode, RtkOptions};
 use rtklib2_core::sat::System;
+use rtklib2_core::spp::Solution;
 use rtklib2_core::time::Time;
 
 /// Number of epochs of every run and of every trace extract (RR-63, `commands.txt`,
@@ -223,4 +229,163 @@ fn navsys_bits_give_the_systems_in_the_order_of_the_bits() {
         ]
     );
     assert!(navsys_systems(0).is_empty());
+}
+
+/// The options of the engine for a stored run of GPS only with the C defaults, with a check
+/// of each key of the stored option file that a field stands for. The value of each key is
+/// the one that the C program ran with; the field is named in the comment.
+fn gps_kin_options(run: &RtkRun) -> RtkOptions {
+    let conf = |key: &str| conf_value(&run.conf, key).trim();
+    assert_eq!(conf("pos1-posmode"), "kinematic"); // mode
+    assert_eq!(conf("pos1-frequency"), "l1+l2"); // frequencies
+    assert_eq!(conf("pos1-soltype"), "forward"); // the engine runs forward
+    assert_eq!(conf("pos1-elmask"), "15"); // elevation_mask (15 degrees)
+    assert_eq!(conf("pos1-dynamics"), "on"); // dynamics
+    assert_eq!(conf("pos1-ionoopt"), "brdc"); // ionosphere (Off)
+    assert_eq!(conf("pos1-tropopt"), "saas"); // troposphere (Model)
+    assert_eq!(conf("pos1-posopt5"), "off"); // raim
+    assert_eq!(conf("pos1-navsys"), "1"); // systems (GPS)
+    assert_eq!(conf("pos2-armode"), "off"); // no ambiguity resolution
+    assert_eq!(conf("pos2-arthres1"), "0.25"); // acceleration_variance_limit
+    assert_eq!(conf("pos2-arlockcnt"), "0"); // min_lock
+    assert_eq!(conf("pos2-aroutcnt"), "20"); // max_outage
+    assert_eq!(conf("pos2-maxage"), "30"); // max_age
+    assert_eq!(conf("pos2-slipthres"), "0.05"); // slip_threshold_gf
+    assert_eq!(conf("pos2-dopthres"), "0"); // slip_threshold_doppler (None)
+    assert_eq!(conf("pos2-rejphase"), "5"); // max_innovation_phase
+    assert_eq!(conf("pos2-rejcode"), "30"); // max_innovation_code
+    assert_eq!(conf("pos2-niter"), "1"); // iterations
+    assert_eq!(conf("pos2-baselen"), "0"); // baseline (None)
+    assert_eq!(conf("pos2-basesig"), "0"); // baseline (None)
+    assert_eq!(conf("out-outsingle"), "off"); // output_single
+    assert_eq!(conf("misc-timeinterp"), "off"); // interpolate_base
+    for key in [
+        "stats-eratio1",
+        "stats-eratio2",
+        "stats-eratio5",
+        "stats-eratio6",
+    ] {
+        assert_eq!(conf(key), "300"); // error_ratio
+    }
+    assert_eq!(conf("stats-errphase"), "0.003"); // phase_error
+    assert_eq!(conf("stats-errphaseel"), "0.003"); // phase_error_elevation
+    assert_eq!(conf("stats-errphasebl"), "0"); // phase_error_baseline
+    assert_eq!(conf("stats-snrmax"), "52"); // snr_max
+    assert_eq!(conf("stats-errsnr"), "0"); // snr_error
+    assert_eq!(conf("stats-stdbias"), "30"); // bias_std
+    assert_eq!(conf("stats-stdiono"), "0.03"); // ionosphere_std
+    assert_eq!(conf("stats-stdtrop"), "0.3"); // troposphere_std
+    assert_eq!(conf("stats-prnaccelh"), "0.1"); // acceleration_noise_horizontal
+    assert_eq!(conf("stats-prnaccelv"), "0.01"); // acceleration_noise_vertical
+    assert_eq!(conf("stats-prnbias"), "0.0001"); // bias_noise
+    assert_eq!(conf("stats-prniono"), "0.001"); // ionosphere_noise
+    assert_eq!(conf("stats-prntrop"), "0.0001"); // troposphere_noise
+    assert_eq!(conf("stats-clkstab"), "5e-12"); // clock_stability
+    assert_eq!(run.systems, vec![System::Gps]);
+    let mut options = RtkOptions::default();
+    options.systems = run.systems.clone();
+    assert_eq!(options.mode, RtkMode::Kinematic);
+    options
+}
+
+/// The number of events of the kinds that the stored trace extract counts (RR-68 F7): point
+/// position errors, rejected outliers, large residuals, position resets and outage resets.
+fn event_counts(events: &[RtkEvent], counts: &mut [usize; 5]) {
+    for event in events {
+        let index = match event {
+            RtkEvent::PointPositionFailed { .. } => 0,
+            RtkEvent::OutlierRejected { .. } => 1,
+            RtkEvent::LargeResidual { .. } => 2,
+            RtkEvent::PositionReset { .. } => 3,
+            RtkEvent::OutageReset { .. } => 4,
+            _ => continue,
+        };
+        counts[index] += 1;
+    }
+}
+
+/// The index of the largest value of a column and the value.
+fn largest_at(
+    differences: &[PosDifference],
+    column: impl Fn(&PosDifference) -> f64,
+) -> (usize, f64) {
+    differences
+        .iter()
+        .enumerate()
+        .map(|(index, d)| (index, column(d)))
+        .fold(
+            (0, 0.0),
+            |best, item| if item.1 > best.1 { item } else { best },
+        )
+}
+
+/// Rule and information. Source: the 120 lines of the stored `rtk_gps_kin.pos` (RR-63; C
+/// `rtkpos`, `relpos` and `outsols`, `src/solution.c:1725`). Rule: `solve` gives `Ok` for each
+/// of the 120 rover epochs (the file has 120 lines); the line `k` belongs to the epoch `k`
+/// and has the same week, Q, ns and age text and the ratio 0.0; time, position and the six
+/// deviations are within the bounds of `common/mod.rs` (start values for RTK, not tested
+/// before this test). Information (printed, not asserted): the largest difference of each
+/// column and its epoch, the number of lines of each Q, and the number of events of the kinds
+/// that the trace extract counts.
+#[test]
+fn rtk_gps_kin_agrees_with_the_c_program() {
+    let run = read_rtk_run("gps_kin");
+    let lines = parse_pos_lines(&read_rtk_run_file("gps_kin", ".pos"));
+    assert_eq!(lines.len(), EPOCHS);
+    assert_eq!(run.rover.len(), EPOCHS);
+    let mut rtk = Rtk::new(gps_kin_options(&run)).expect("valid options");
+    let mut results: Vec<Result<Solution, rtklib2_core::Error>> = Vec::new();
+    let mut counts = [0; 5];
+    for (index, epoch) in run.rover.iter().enumerate() {
+        let base = run.base_epoch(index).expect("a base epoch for every epoch");
+        results.push(rtk.solve(epoch, base, &run.base_position, &run.nav));
+        event_counts(rtk.events(), &mut counts);
+    }
+    // information
+    let differences: Vec<PosDifference> = results
+        .iter()
+        .zip(&lines)
+        .filter_map(|(result, line)| result.as_ref().ok().map(|s| compare_pos_line(s, line)))
+        .collect();
+    let columns: [(&str, Box<dyn Fn(&PosDifference) -> f64>); 10] = [
+        ("time", Box::new(|d| d.time)),
+        ("north", Box::new(|d| d.position[0])),
+        ("east", Box::new(|d| d.position[1])),
+        ("up", Box::new(|d| d.position[2])),
+        ("sdn", Box::new(|d| d.deviations[0])),
+        ("sde", Box::new(|d| d.deviations[1])),
+        ("sdu", Box::new(|d| d.deviations[2])),
+        ("sdne", Box::new(|d| d.deviations[3])),
+        ("sdeu", Box::new(|d| d.deviations[4])),
+        ("sdun", Box::new(|d| d.deviations[5])),
+    ];
+    for (name, column) in &columns {
+        let (index, value) = largest_at(&differences, column);
+        println!("largest difference of {name}: {value:.3e} at epoch {index}");
+    }
+    let mut status_counts = [0; 7];
+    for solution in results.iter().flatten() {
+        status_counts[usize::from(solution.status.q())] += 1;
+    }
+    println!(
+        "epochs with a solution: {}; lines of Q 2: {}, Q 4: {}, Q 5: {}",
+        results.iter().filter(|r| r.is_ok()).count(),
+        status_counts[2],
+        status_counts[4],
+        status_counts[5]
+    );
+    println!(
+        "events: point position error {}, outlier rejected {}, large residual {}, \
+         position reset {}, outage reset {}",
+        counts[0], counts[1], counts[2], counts[3], counts[4]
+    );
+    // rule
+    let mut largest = Largest::default();
+    for (index, (result, line)) in results.iter().zip(&lines).enumerate() {
+        let solution = result
+            .as_ref()
+            .unwrap_or_else(|error| panic!("epoch {index}: {error}"));
+        assert_rtk_pos_line("", index, solution, line, &mut largest);
+    }
+    print_largest(&largest);
 }
