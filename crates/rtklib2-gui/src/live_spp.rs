@@ -79,10 +79,13 @@ const LIVE_SYSTEMS: [System; 5] = [
 /// the live path is checked against C only with fixed lists (RR-35, runs 4 and 5). The
 /// elevation mask of 15 degrees and RAIM off stay as the library gives them.
 ///
-/// A system without records does not block the others. In C `satposs` leaves the
-/// position of a satellite without ephemeris at 0 and goes on (`src/ephemeris.c:825-829`),
-/// `rescode` skips it, and a clock group without a used satellite only gets a constraint
-/// row on its own state (`src/pntpos.c:361-367`). The library does the same; the test
+/// A system without records does not block the others. In C the position of a satellite
+/// without a record stays 0 (`src/ephemeris.c:792-794`); `ephclk` finds no record, so
+/// there is no broadcast clock and `satposs` goes on (`:818-821`; `:825-829` is the other
+/// exit, a record exists and `satpos` fails). `rescode` skips the satellite
+/// (`src/pntpos.c:310`; `geodist` gives -1, `src/rtkcmn.c:3604`), and a clock group
+/// without a used satellite only gets a constraint row (`src/pntpos.c:361-367`). The
+/// library does the same; the test
 /// `a_system_without_ephemerides_does_not_block_the_others` checks it.
 pub(crate) fn spp_options() -> SppOptions {
     let mut options = SppOptions::default();
@@ -1183,8 +1186,10 @@ pub(crate) mod tests {
     // A system without records does not block the others (RR-78). Public data: the
     // station STR1 (`testdata/rinex`). The expected result of the run with the five
     // systems of the GUI and a store of the subset S is the run with only the systems of
-    // S: a satellite without a record is not used (`src/ephemeris.c:825-829`,
-    // `src/pntpos.c:361-367`) and a system that is not listed is not read
+    // S: a satellite without a record has position 0 (`src/ephemeris.c:792-794`) and no
+    // broadcast clock (`:818-821`), `rescode` skips it (`src/pntpos.c:310`, `geodist`
+    // gives -1 at `src/rtkcmn.c:3604`), and an empty clock group only gets a constraint
+    // row (`src/pntpos.c:361-367`). A system that is not listed is not read
     // (`src/rtkcmn.c:540`). For S2 that run is the one that
     // `four_systems_without_gps_agree_with_the_c_program` checks against the C output
     // `testdata/reference/spp_nogps_str1.pos`.

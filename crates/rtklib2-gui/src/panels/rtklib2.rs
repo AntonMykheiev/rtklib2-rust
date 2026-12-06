@@ -231,8 +231,8 @@ fn state_text(newest: &Newest, spp: &SppModel, options: &SppOptions) -> String {
 }
 
 /// The systems other than GPS and SBAS that the solution used (`Solution::time_offsets`),
-/// in the order of `System`: "GLONASS, Galileo, BeiDou", or "none". The solution does not
-/// say whether GPS was used.
+/// in the order of `System`: "GLONASS, Galileo, BeiDou", or "none". No field of the
+/// solution names GPS.
 fn other_systems_text(solution: &Solution) -> String {
     let mut systems: Vec<System> = solution
         .time_offsets
@@ -514,7 +514,7 @@ mod tests {
             spp_view(&model, true, true, now).state,
             "No solution: too few satellites: 3 used"
         );
-        // GPS records: the same rule.
+        // GPS records: the reason of the library, as `Display` gives it.
         model.on_update(with_store(vec![failed(3.0, error)], now));
         assert_eq!(
             spp_view(&model, true, true, now).state,
