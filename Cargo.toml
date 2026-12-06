@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 license = "BSD-2-Clause"
-repository = "https://github.com/AntonMykheiev/rtklib2-rust"
+repository = "https://github.com/dark-defence/rtklib2-rust"
 
 [workspace.dependencies]
 nalgebra = { version = "0.35.0", default-features = false }
