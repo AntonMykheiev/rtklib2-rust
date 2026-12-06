@@ -992,3 +992,150 @@ Parse templates (line kinds that tests read)
       15 fields of the list in section 9 (week, tow, latitude, longitude, height, Q,
       ns, sdn, sde, sdu, sdne, sdeu, sdun, age, ratio), as the runs of sections 6 and
       9. The time is GPS time.
+
+
+11. RAIM runs on a data set with an injected pseudorange fault
+
+The working folder is the repository root. <bin>, <out> and the line ends are as in
+section 4. NAV is as in section 9. OBS is the file of section 8:
+
+  OBS = testdata/rinex/STR100AUS_R_20263000000_01H_30S_MO.rnx
+  NAV = testdata/rinex/STR100AUS_R_20263000000_01D_MN.rnx
+  FAULT = testdata/rinex/str1_raim_fault.rnx
+
+Date of the runs: 2026-12-06. Platform: as section 3. Task RR-55.
+
+The fault file FAULT (changed data of Geoscience Australia, CC BY 4.0: the attribution of
+section 8 applies; it is OBS cut after the epoch 20 with 10 changed values)
+  Content:    the lines 1 to 1108 of OBS (the header, 58 lines, and the epochs 1 to 20,
+              00:00:00 to 00:09:30), byte for byte, except one field in 10 lines: the
+              columns 4 to 17 (the first observation, the code C1C, F14.3) of the line of
+              the GPS satellite G12 in the epochs 6 to 15 (00:02:30 to 00:07:00). Each of
+              them has 100000000.000 m (1.0e8 m) added. The loss of lock indicator, the
+              signal strength and the rest of the line are kept. The header line "SYS / #
+              / OBS TYPES" of G has C1C as its first type, and the C program reads only
+              the first slot of a GPS satellite (prange in src/pntpos.c reads P[0], the
+              code[0]; the first slot of GPS in this file is C1C), so the fault reaches
+              the C program. G12 has a C1C value, a "4 satposs" line (elevation 64.9 to
+              69.6 degrees) and a healthy ephemeris in all 20 epochs.
+  Command:    awk 'NR>1108{exit} /^>/{e++} (e>=6 && e<=15 && substr($0,1,4)=="G12 ") { v=substr($0,4,14)+1.0e8; $0=substr($0,1,3) sprintf("%14.3f",v) substr($0,18) } {print}' OBS > FAULT
+  Stored:     testdata/rinex/str1_raim_fault.rnx, 1108 lines, 332406 bytes, line ends LF.
+              SHA-256 ab39028cf6720b47d3335f1270cd4b2ecdd9445a0a373eeaecad40ce685c68a7
+  Check:      head -n 1108 OBS | diff - FAULT shows exactly 10 changed lines (the 10 lines
+              of G12, each with the 13 digits of the value 1.0e8 m larger, as in "G12
+              120812278.011 8" in place of "G12  20812278.011 8" in the epoch 6).
+
+The option file testdata/reference/spp_raim.conf, two lines (line ends LF, the same column
+of = as in spp_vel.conf, section 9):
+                pos1-posopt5       =on
+                out-timeform       =tow
+  RAIM is off by default: the default options of the program have no posopt, and
+  rnx2rtkp has no command line option for it (src/rtkcmn.c prcopt_default, src/options.c
+  line 87). The option file switches it on. -k loads the file after it sets all options
+  to the defaults of the library, whose time format is hms, so the file sets tow, as
+  spp_vel.conf. After -k the line "% program" says "RTKLIB ver.EX 2.5.1" (K12, section
+  9, run spp_vel_str1); the tests compare the solution lines only.
+
+When RAIM runs (the fork RTKLIB-EX): pntpos in src/pntpos.c calls raim_fde only when the
+first estpos failed (lines 686 to 691: "if (!stat&&n>=6&&opt->posopt[4])"). The fork does
+not fail the solution on a large chi-square value: valsol only writes a warning (lines
+382 to 385, "/* return 0; */"). So RAIM runs when estpos stops with "lack of valid sats"
+(line 422), "lsq error" (433), "iteration divergent" (466) or "gdop error" (395). The
+value 1.0e8 m makes the first solve and every trial that keeps G12 stop in the first
+iteration with "lack of valid sats".
+
+Filter F, used for the three runs, written for the trace file <out>/<name>.pos.trace:
+  grep -E '^(3 satposs : teph=|3 raim_fde: |2 [0-9:.]+: .*(excluded by raim|point pos error))' <out>/<name>.pos.trace
+
+Run spp_raim_off_fault
+  Purpose:    the fault file with RAIM off (the default options).
+  Command:    <bin>/rnx2rtkp -x 3 -p 0 -sys G,R,E,J,C -o <out>/spp_raim_off_fault.pos FAULT NAV
+  Filter:     F on <out>/spp_raim_off_fault.pos.trace > testdata/reference/spp_raim_off_fault_trace.txt
+  Stored:     testdata/reference/spp_raim_off_fault.pos, 10 solution lines (the epochs 1 to
+              5 and 16 to 20; 18 lines with the header).
+              SHA-256 f6ede534fe9a4d73204086fcd7f851e2f671d4148f07a94bda21622f7f821fe5
+              testdata/reference/spp_raim_off_fault_trace.txt, 30 lines (20 lines "3
+              satposs" and 10 lines "2 ...: point pos error (lack of valid sats ns=6)", one
+              for each of the epochs 6 to 15; no line (r1) to (r5)).
+              SHA-256 cdaa443f375f9c9cfd2ecd4466ce6cb85c07a1d89f5a298e8fe4cee4b9fca063
+  Epochs without a solution line: 6 to 15 (00:02:30 to 00:07:00), 10 epochs.
+  Not stored: <out>/spp_raim_off_fault_events.pos (header lines only), the full trace and
+              rnx2rtkp.trace in the working folder (delete it after the run).
+
+Run spp_raim_on_fault
+  Purpose:    the fault file with RAIM on.
+  Command:    <bin>/rnx2rtkp -k testdata/reference/spp_raim.conf -x 3 -p 0 -sys G,R,E,J,C -o <out>/spp_raim_on_fault.pos FAULT NAV
+  Filter:     F on <out>/spp_raim_on_fault.pos.trace > testdata/reference/spp_raim_on_fault_trace.txt
+  Stored:     testdata/reference/spp_raim_on_fault.pos, 20 solution lines (28 lines with
+              the header).
+              SHA-256 1cada2f23a88ab39816395f928d1bf7407ea50aafd9d22a54bc528b341fab791
+              testdata/reference/spp_raim_on_fault_trace.txt, 536 lines: 20 lines "3
+              satposs", 10 lines (r1), 486 lines (r2), 10 lines (r4), 10 lines (r5), no
+              line (r3) and no line (e).
+              SHA-256 cea8257c8a541abdb6f92e4b8991afdd84952312ca10ddc108be4ee768ccb1f3
+  Epochs without a solution line: none.
+  RAIM epochs: 6 to 15. Each has one line (r5), "G12 excluded by raim", and one line (r4),
+              the trial of exsat=12 (the C number of G12), with an rms of 0.569 to 0.652 m.
+              Every other trial has a line (r2): the first solve and every trial that
+              keeps G12 fail. So there is one candidate trial in each epoch and no near
+              tie. The number of records n of the epochs 6 to 15 is 50, 49, 50, 50, 50, 48,
+              50, 50, 50, 49. The 10 lines (r1) have these n.
+  Difference to spp_raim_off_fault.pos: the first 132 characters of the solution lines of
+              the epochs 1 to 5 are byte equal (checked: cut -c1-132 of the solution
+              lines without CR, then cmp). The first 132 characters of the lines of the
+              epochs 16 to 20 are byte equal too. This is a fact of these two files, not a
+              rule: the start position of an epoch differs after a RAIM epoch (src/pntpos.c
+              lines 450 and 531).
+  Not stored: <out>/spp_raim_on_fault_events.pos (header lines only), the full trace and
+              rnx2rtkp.trace in the working folder (delete it after the run).
+  The option file is the same file as in the run spp_raim_on_str1 below.
+
+Run spp_raim_on_str1 (not stored)
+  Purpose:    RAIM on the clean hour: the check that RAIM changes nothing when no solve
+              fails.
+  Command:    <bin>/rnx2rtkp -k testdata/reference/spp_raim.conf -x 3 -p 0 -sys G,R,E,J,C -o <out>/spp_raim_on_str1.pos OBS NAV
+  Result:     120 solution lines. The first 132 characters of every solution line (without
+              CR) equal those of testdata/reference/spp_multi_str1.pos (cut -c1-132 and
+              cmp, as in section 9, run spp_vel_str1). F gives only the 120 lines "3
+              satposs": no line (r1) to (r5) and no point pos error, so raim_fde is never
+              called on the clean hour.
+  Not stored: the .pos file, its events file, the trace and rnx2rtkp.trace in the working
+              folder (delete it after the run).
+
+Line kinds of the extracts of the runs spp_raim_off_fault and spp_raim_on_fault. The
+satellite number exsat is the number of the program (section 9, "Satellite numbers": GPS
+1 to 32 is the PRN, GLONASS 32 plus slot, Galileo 59 plus PRN, QZSS Jnn 95 plus nn, BeiDou
+105 plus PRN). Each epoch is one block: the line "3 satposs :" first, then the lines of
+this epoch.
+  (c) 3 satposs : teph=<yyyy/mm/dd hh:mm:ss.sss> n=<int> ephopt=<int>
+              As in section 9: the epoch marker. n is the number of records of the epoch
+              of the systems of -sys.
+  (r1) 3 raim_fde: <yyyy/mm/dd hh:mm:ss> n=<%2d>
+              The start of raim_fde (src/pntpos.c line 483). The time is GPS time of
+              obs[0] with 0 decimals. n is the number of records of the epoch (the n of
+              the line (c)), also those that have no satellite state.
+  (r2) 3 raim_fde: exsat=<%2d> (<text>)
+              A trial whose estpos failed (line 503). exsat is the satellite of the
+              record that the trial left out. The text (the variable msg of raim_fde) is not
+              the message of the trial: it is the message of the first solve or, after an
+              accepted trial, the text that line 535 copied from msg_e.
+  (r3) 3 raim_fde: exsat=<%2d> lack of satellites nvsat=<%2d>
+              A trial with fewer than 5 used satellites (lines 512 and 513). The data
+              of this section has no such line.
+  (r4) 3 raim_fde: exsat=<%2d> rms=<%8.3f>
+              A trial that converged with 5 or more used satellites (line 518). rms is
+              the root of the mean of the squares of the residuals in m (lines 506 to
+              516).
+  (r5) 2 <hh:mm:ss.ss>: <id> excluded by raim
+              The kept trial (lines 538 to 541). The time is the time of obs[0] with 2
+              decimals, id the satellite as satno2id writes it (src/rtkcmn.c lines 508
+              to 522, for example G12).
+  (e) 2 <hh:mm:ss.ss>: point pos error (<message>)
+              As in section 6 (rtkpos, src/rtkpos.c lines 2374 and 2375), the time is
+              the time of rtk->sol.time. The messages: "lack of valid sats ns=<nv>"
+              (src/pntpos.c line 422), "iteration divergent i=10" (466), "lsq error
+              info=<int>" (433), "gdop error nv=<nv> gdop=<%.1f>" (395). nv counts the
+              constraint rows of the C program; the Rust engine does not build them.
+  The line level number is written first: trace writes "%d " and the text
+  (src/trace.c lines 57 to 74). A failed epoch has no line in the .pos file (outsols,
+  src/solution.c lines 1725 and 1745).

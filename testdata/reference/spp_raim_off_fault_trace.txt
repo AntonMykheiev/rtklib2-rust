@@ -1,0 +1,30 @@
+3 satposs : teph=2026/10/27 00:00:00.000 n=50 ephopt=0
+3 satposs : teph=2026/10/27 00:00:30.000 n=50 ephopt=0
+3 satposs : teph=2026/10/27 00:01:00.000 n=49 ephopt=0
+3 satposs : teph=2026/10/27 00:01:30.000 n=50 ephopt=0
+3 satposs : teph=2026/10/27 00:02:00.000 n=50 ephopt=0
+3 satposs : teph=2026/10/27 00:02:30.000 n=50 ephopt=0
+2 00:02:30.00: point pos error (lack of valid sats ns=6)
+3 satposs : teph=2026/10/27 00:03:00.000 n=49 ephopt=0
+2 00:03:00.00: point pos error (lack of valid sats ns=6)
+3 satposs : teph=2026/10/27 00:03:30.000 n=50 ephopt=0
+2 00:03:30.00: point pos error (lack of valid sats ns=6)
+3 satposs : teph=2026/10/27 00:04:00.000 n=50 ephopt=0
+2 00:04:00.00: point pos error (lack of valid sats ns=6)
+3 satposs : teph=2026/10/27 00:04:30.000 n=50 ephopt=0
+2 00:04:30.00: point pos error (lack of valid sats ns=6)
+3 satposs : teph=2026/10/27 00:05:00.000 n=48 ephopt=0
+2 00:05:00.00: point pos error (lack of valid sats ns=6)
+3 satposs : teph=2026/10/27 00:05:30.000 n=50 ephopt=0
+2 00:05:30.00: point pos error (lack of valid sats ns=6)
+3 satposs : teph=2026/10/27 00:06:00.000 n=50 ephopt=0
+2 00:06:00.00: point pos error (lack of valid sats ns=6)
+3 satposs : teph=2026/10/27 00:06:30.000 n=50 ephopt=0
+2 00:06:30.00: point pos error (lack of valid sats ns=6)
+3 satposs : teph=2026/10/27 00:07:00.000 n=49 ephopt=0
+2 00:07:00.00: point pos error (lack of valid sats ns=6)
+3 satposs : teph=2026/10/27 00:07:30.000 n=48 ephopt=0
+3 satposs : teph=2026/10/27 00:08:00.000 n=48 ephopt=0
+3 satposs : teph=2026/10/27 00:08:30.000 n=49 ephopt=0
+3 satposs : teph=2026/10/27 00:09:00.000 n=50 ephopt=0
+3 satposs : teph=2026/10/27 00:09:30.000 n=50 ephopt=0
