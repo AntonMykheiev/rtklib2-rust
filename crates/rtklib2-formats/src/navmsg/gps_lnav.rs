@@ -79,7 +79,7 @@ use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::time::Time;
 
 use super::NavEvent;
-use super::bits::{Cursor, get_bitu, p2_neg, set_bitu};
+use super::bits::{Cursor, SC2RAD, get_bitu, p2_neg, set_bitu, week_of_toe};
 
 /// Number of words of a subframe (C: the loop `i<10`, `src/rcv/ublox.c:905`).
 pub const WORDS_PER_SUBFRAME: usize = 10;
@@ -174,9 +174,6 @@ const WEEK_MODULO: i64 = 1024;
 /// `src/rtkcmn.c:2033`).
 const MIN_REFERENCE_WEEK: i64 = 1560;
 
-/// Half a week (s). C: `302400.0`, `src/rcvraw.c:1086-1087`.
-const HALF_WEEK_S: f64 = 302400.0;
-
 /// Fit interval (h) of GPS when the fit flag is 0 (C: `getbitu(buff,i,1)?6:4`,
 /// `src/rcvraw.c:1052`).
 const FIT_SHORT_H: f64 = 4.0;
@@ -210,14 +207,6 @@ const ION_VALUES_AT: usize = 56;
 /// Width of each of the eight ionosphere values (C: `getbits(buff,i,8)`,
 /// `src/rcvraw.c:1225-1232`).
 const ION_VALUE_BITS: usize = 8;
-
-/// Number of semi-circles to radians: the value of pi of the GPS interface document.
-/// C: `SC2RAD`, `src/rtklib.h:90` (the same value, 3.1415926535898).
-#[allow(
-    clippy::approx_constant,
-    reason = "the value is the pi of the GPS interface document that C SC2RAD uses (src/rtklib.h:90), not core::f64::consts::PI"
-)]
-const SC2RAD: f64 = 3.1415926535898;
 
 const P2_5: f64 = p2_neg(5);
 const P2_19: f64 = p2_neg(19);
@@ -339,14 +328,9 @@ fn decode_ephemeris(subframes: &Subframes, satellite: Satellite, time: Time) -> 
         return None;
     }
 
-    let mut week = full_week(week, time);
+    let week = full_week(week, time);
     let ttr = Time::from_gps_week(i32::try_from(week).ok()?, tow1).ok()?;
-    if toes < tow1 - HALF_WEEK_S {
-        week += 1;
-    } else if toes > tow1 + HALF_WEEK_S {
-        week -= 1;
-    }
-    let week = i32::try_from(week).ok()?;
+    let week = i32::try_from(week_of_toe(week, tow1, toes)).ok()?;
     let toe = Time::from_gps_week(week, toes).ok()?;
     let toc = Time::from_gps_week(week, toc).ok()?;
 
