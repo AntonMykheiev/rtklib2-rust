@@ -1,0 +1,650 @@
+// Derived from RTKLIB-EX (commit 62d4677), Copyright (c) 2007-2020, T. Takasu. BSD 2-Clause license, see LICENSE.
+
+//! Relative positioning (RTK) with a rover and a base station: the options, the public
+//! types, and the building blocks of the float engine.
+//!
+//! Slice S4 ports the float path of the C functions `rtkpos` and `relpos`
+//! (`src/rtkpos.c:2346` and `1977`), without ambiguity resolution: the rover and base
+//! observations give zero-difference residuals (`zdres`), double differences (`ddres`),
+//! a time update of the states (`udstate`, with the cycle slip detection `detslp_*`) and
+//! a Kalman filter measurement update (`filter`, `src/rtkcmn.c:1479`). The C chain of one
+//! epoch is `rtkpos`, then `pntpos` for the rover, then `relpos` with `udstate`, the
+//! iterations of `zdres`, `ddres` and `filter`, the post-fit `ddres` and `valpos`. A solution
+//! is a float solution.
+//!
+//! This module holds the types that the engine and its callers share: [`RtkOptions`],
+//! [`RtkEvent`] (the C messages `errmsg` of `src/rtkpos.c:366`) and the status views
+//! [`SatelliteStatus`], [`FrequencyStatus`] and [`RtkStates`] (the C status lines of
+//! `rtkoutstat`, `src/rtkpos.c:217-323`). It also holds two crate-private building blocks:
+//! the store of the states (C `rtk->x`, `rtk->P`, `rtk->ssat`) and the measurement update.
+//!
+//! # Memory
+//!
+//! The store keeps only the states in use, with a dense covariance of these states; C keeps
+//! a dense matrix of all possible states (425 x 425 values, 1.44 MB, for two frequencies with
+//! dynamics). With `n` states and `m` double differences, one update needs about
+//! `8 * (2 n^2 + 3 n m + m^2)` bytes. This is an estimate, not a measured value: GPS only
+//! with 10 satellites, L1 and L2, with dynamics (n = 29, m = 36) about 50 KB; 40 satellites
+//! of four systems (n = 89, m = 144) about 600 KB.
+//!
+//! # Known differences from C
+//!
+//! K11: the inverse of the measurement update is the LU of `nalgebra`, not `matinv`; the last
+//! bits can differ. D12: events have no length limit (C `MAXERRMSG`, `src/rtklib.h:290`).
+
+use crate::error::Error;
+use crate::sat::{Satellite, System};
+use crate::signal::Code;
+use crate::spp::SppOptions;
+use alloc::vec::Vec;
+
+mod state;
+
+mod filter;
+
+const DEFAULT_FREQUENCIES: usize = 2; // C: `nf`, `src/rtkcmn.c:206`
+const DEFAULT_MAX_OUTAGE: u32 = 20; // C: `maxout`, `src/rtkcmn.c:209`
+const DEFAULT_MIN_LOCK: i32 = 0; // C: `minlock`, `src/rtkcmn.c:209`
+const DEFAULT_MAX_AGE: f64 = 30.0; // C: `maxtdif`, `src/rtkcmn.c:220`
+const DEFAULT_SLIP_THRESHOLD_GF: f64 = 0.05; // C: `thresslip`, `src/rtkcmn.c:219`
+const DEFAULT_MAX_INNOVATION_PHASE: f64 = 5.0; // C: `maxinno[0]`, `src/rtkcmn.c:221`
+const DEFAULT_MAX_INNOVATION_CODE: f64 = 30.0; // C: `maxinno[1]`, `src/rtkcmn.c:221`
+const DEFAULT_ITERATIONS: u32 = 1; // C: `niter`, `src/rtkcmn.c:211`
+const DEFAULT_ERROR_RATIO: f64 = 300.0; // C: `eratio[]`, `src/rtkcmn.c:213`
+const DEFAULT_PHASE_ERROR: f64 = 0.003; // C: `err[1]`, `src/rtkcmn.c:214`
+const DEFAULT_PHASE_ERROR_ELEVATION: f64 = 0.003; // C: `err[2]`, `src/rtkcmn.c:214`
+const DEFAULT_PHASE_ERROR_BASELINE: f64 = 0.0; // C: `err[3]`, `src/rtkcmn.c:214`
+const DEFAULT_SNR_MAX: f64 = 52.0; // C: `err[5]`, `src/rtkcmn.c:214`
+const DEFAULT_SNR_ERROR: f64 = 0.0; // C: `err[6]`, `src/rtkcmn.c:214`
+const DEFAULT_CLOCK_STABILITY: f64 = 5e-12; // C: `sclkstab`, `src/rtkcmn.c:217`
+const DEFAULT_BIAS_STD: f64 = 30.0; // C: `std[0]`, `src/rtkcmn.c:215`
+const DEFAULT_IONOSPHERE_STD: f64 = 0.03; // C: `std[1]`, `src/rtkcmn.c:215`
+const DEFAULT_TROPOSPHERE_STD: f64 = 0.3; // C: `std[2]`, `src/rtkcmn.c:215`
+const DEFAULT_BIAS_NOISE: f64 = 1e-4; // C: `prn[0]`, `src/rtkcmn.c:216`
+const DEFAULT_IONOSPHERE_NOISE: f64 = 1e-3; // C: `prn[1]`, `src/rtkcmn.c:216`
+const DEFAULT_TROPOSPHERE_NOISE: f64 = 1e-4; // C: `prn[2]`, `src/rtkcmn.c:216`
+const DEFAULT_ACCELERATION_NOISE_HORIZONTAL: f64 = 1e-1; // C: `prn[3]`, `src/rtkcmn.c:216`
+const DEFAULT_ACCELERATION_NOISE_VERTICAL: f64 = 1e-2; // C: `prn[4]`, `src/rtkcmn.c:216`
+const DEFAULT_ACCELERATION_VARIANCE_LIMIT: f64 = 0.25; // C: `thresar[1]`, `src/rtkcmn.c:218`
+
+/// The kind of the solution. C: `pos1-posmode`, `PMODE_KINEMA` and `PMODE_STATIC`
+/// (`src/rtklib.h`).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RtkMode {
+    /// The rover moves. C: `PMODE_KINEMA`, the default (`src/rtkcmn.c:205`).
+    Kinematic,
+    /// The rover stands still: the position state is set once and is not changed by the
+    /// time update (C `udpos`, `src/rtkpos.c:505`). C: `PMODE_STATIC`.
+    Static,
+}
+
+/// How the ionosphere is treated. C: `pos1-ionoopt`.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RtkIonosphere {
+    /// No ionosphere state. C: `IONOOPT_OFF` and `IONOOPT_BRDC` give the same RTK result;
+    /// `IONOOPT_BRDC` is the default (`src/rtkcmn.c:210`).
+    Off,
+    /// The ionosphere-free linear combination. C: `IONOOPT_IFLC`.
+    IonoFree,
+    /// One ionosphere delay state for each satellite. C: `IONOOPT_EST`.
+    Estimate,
+}
+
+/// How the troposphere is treated. C: `pos1-tropopt`.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RtkTroposphere {
+    /// The Saastamoinen model only. C: `TROPOPT_OFF` and `TROPOPT_SAAS` give the same RTK
+    /// result (`src/rtkpos.c:1063-1065`); `TROPOPT_SAAS` is the default (`src/rtkcmn.c:210`).
+    Model,
+    /// A zenith wet delay state for the rover and one for the base. C: `TROPOPT_EST`.
+    Estimate,
+    /// A zenith wet delay and two gradient states for the rover and for the base. C:
+    /// `TROPOPT_ESTG`.
+    EstimateGradient,
+}
+
+/// The baseline length constraint. C: `pos2-baselen` and `pos2-basesig`, `baseline[0..1]`
+/// (`src/options.c:122-123`, `src/rtkpos.c:1118-1156`).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BaselineConstraint {
+    /// Known length of the baseline (m). C: `baseline[0]`.
+    pub length: f64,
+    /// Standard deviation of the length (m). C: `baseline[1]`.
+    pub sigma: f64,
+}
+
+impl BaselineConstraint {
+    /// Makes a constraint of `length` (m) with the standard deviation `sigma` (m).
+    pub fn new(length: f64, sigma: f64) -> BaselineConstraint {
+        BaselineConstraint { length, sigma }
+    }
+}
+
+/// The receiver of an observation: the rover (the moving receiver) or the base station.
+/// C: the receiver number `rcv` of `obsd_t` (1 rover, 2 base, `src/rtklib.h:588-603`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Receiver {
+    /// The rover.
+    Rover,
+    /// The base station.
+    Base,
+}
+
+/// The kind of a residual. C: the type bits of `vflg` (`src/rtkpos.c:1962-1964`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidualKind {
+    /// A carrier phase double difference (C type 0, text "L").
+    Phase,
+    /// A pseudorange double difference (C type 1, text "P").
+    Code,
+    /// The baseline length constraint (C type 3, text "C").
+    BaselineLength,
+}
+
+/// The options of the RTK engine. The defaults are the C defaults of `rnx2rtkp`
+/// (`prcopt_default`, `src/rtkcmn.c:204-226`).
+///
+/// Each field names its C option key (`src/options.c`) and the line of its default in
+/// `src/rtkcmn.c` (`prcopt_default`).
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RtkOptions {
+    /// Kinematic or static. C: `pos1-posmode`, default kinematic (`src/rtkcmn.c:205`).
+    pub mode: RtkMode,
+    /// Number of frequencies, 1 to 4. C: `pos1-frequency`, default 2 (`src/rtkcmn.c:206`).
+    pub frequencies: usize,
+    /// The systems used. C: `pos1-navsys`, default GPS, GLONASS, Galileo, BeiDou
+    /// (`src/rtkcmn.c:206`), as [`SppOptions::systems`].
+    pub systems: Vec<System>,
+    /// Elevation mask (rad). C: `pos1-elmask` (deg), default 15 degrees (`src/rtkcmn.c:207`),
+    /// as [`SppOptions::elevation_mask`].
+    pub elevation_mask: f64,
+    /// Estimate velocity and acceleration of the rover. C: `pos1-dynamics`, default on
+    /// (`src/rtkcmn.c:210`).
+    pub dynamics: bool,
+    /// The ionosphere. C: `pos1-ionoopt`, default broadcast model = `Off` (`src/rtkcmn.c:210`).
+    pub ionosphere: RtkIonosphere,
+    /// The troposphere. C: `pos1-tropopt`, default Saastamoinen = `Model` (`src/rtkcmn.c:210`).
+    pub troposphere: RtkTroposphere,
+    /// RAIM of the rover single point position. C: `pos1-posopt5` (`posopt[4]`), default off
+    /// (not set in `src/rtkcmn.c:204-226`).
+    pub raim: bool,
+    /// Epochs without a satellite before its bias is reset. C: `pos2-aroutcnt`, default 20 (209).
+    pub max_outage: u32,
+    /// Start of the lock count (0 minus this) of a new bias. C: `pos2-arlockcnt`, default 0 (209).
+    pub min_lock: i32,
+    /// Largest age of the base observations (s). C: `pos2-maxage`, default 30 (220).
+    pub max_age: f64,
+    /// Threshold of the geometry-free phase jump (m); `None` turns the test off. C:
+    /// `pos2-slipthres` (`thresslip`), default 0.05, 0 is off (`src/rtkcmn.c:219`).
+    pub slip_threshold_gf: Option<f64>,
+    /// Threshold of the Doppler slip test (m); `None` turns the test off. C:
+    /// `pos2-dopthres` (`thresdop`), default 0 which is off (`src/rtkcmn.c:219`).
+    pub slip_threshold_doppler: Option<f64>,
+    /// Innovation limit of a phase double difference (m). C: `pos2-rejphase`, default 5 (221).
+    pub max_innovation_phase: f64,
+    /// Innovation limit of a code double difference (m). C: `pos2-rejcode`, default 30 (221).
+    pub max_innovation_code: f64,
+    /// Number of filter iterations. C: `pos2-niter`, default 1 (`src/rtkcmn.c:211`).
+    pub iterations: u32,
+    /// Give the single point solution when the relative solution fails. C: `out-outsingle`,
+    /// default off (not set in `src/rtkcmn.c:204-226`).
+    pub output_single: bool,
+    /// Interpolate the base observations to the rover time. C: `misc-timeinterp`, default off (211).
+    pub interpolate_base: bool,
+    /// The baseline length constraint. C: `pos2-baselen`, `pos2-basesig`, default 0 = `None`
+    /// (`src/rtkcmn.c:222`).
+    pub baseline: Option<BaselineConstraint>,
+    /// Code to phase error ratio of each frequency. C: `stats-eratio1`, `-eratio2`,
+    /// `-eratio5`, `-eratio6` (`eratio`), default 300 each (`src/rtkcmn.c:213`).
+    pub error_ratio: [f64; 4],
+    /// Phase error, constant part (m). C: `stats-errphase`, default 0.003 (214).
+    pub phase_error: f64,
+    /// Phase error, elevation part (m). C: `stats-errphaseel`, default 0.003 (214).
+    pub phase_error_elevation: f64,
+    /// Phase error, baseline part (m per 10 km). C: `stats-errphasebl`, default 0 (214).
+    pub phase_error_baseline: f64,
+    /// SNR above which the SNR error term is 0 (dB-Hz). C: `stats-snrmax`, default 52 (214).
+    pub snr_max: f64,
+    /// Factor of the SNR error term (m). C: `stats-errsnr`, default 0 (214).
+    pub snr_error: f64,
+    /// Stability of the satellite clock (s/s). C: `stats-clkstab`, default 5e-12 (217).
+    pub clock_stability: f64,
+    /// Initial standard deviation of a phase bias (m). C: `stats-stdbias`, default 30 (215).
+    pub bias_std: f64,
+    /// Initial standard deviation of an ionosphere delay (m). C: `stats-stdiono`, default 0.03 (215).
+    pub ionosphere_std: f64,
+    /// Initial standard deviation of a troposphere delay (m). C: `stats-stdtrop`, default 0.3 (215).
+    pub troposphere_std: f64,
+    /// Process noise of a phase bias (m). C: `stats-prnbias`, default 1e-4 (216).
+    pub bias_noise: f64,
+    /// Process noise of an ionosphere delay (m). C: `stats-prniono`, default 1e-3 (216).
+    pub ionosphere_noise: f64,
+    /// Process noise of a troposphere delay (m). C: `stats-prntrop`, default 1e-4 (216).
+    pub troposphere_noise: f64,
+    /// Horizontal acceleration noise (m/s^2). C: `stats-prnaccelh`, default 0.1 (216).
+    pub acceleration_noise_horizontal: f64,
+    /// Vertical acceleration noise (m/s^2). C: `stats-prnaccelv`, default 0.01 (216).
+    pub acceleration_noise_vertical: f64,
+    /// Position variance below which the time update has the acceleration term (m^2). C:
+    /// `pos2-arthres1` (`thresar[1]`), default 0.25 (218; the test is `src/rtkpos.c:537`).
+    pub acceleration_variance_limit: f64,
+}
+
+impl Default for RtkOptions {
+    /// The C defaults (`prcopt_default`, `src/rtkcmn.c:204-226`). The systems and the
+    /// elevation mask come from [`SppOptions::default`].
+    fn default() -> RtkOptions {
+        let spp = SppOptions::default();
+        RtkOptions {
+            mode: RtkMode::Kinematic,
+            frequencies: DEFAULT_FREQUENCIES,
+            systems: spp.systems,
+            elevation_mask: spp.elevation_mask,
+            dynamics: true,
+            ionosphere: RtkIonosphere::Off,
+            troposphere: RtkTroposphere::Model,
+            raim: false,
+            max_outage: DEFAULT_MAX_OUTAGE,
+            min_lock: DEFAULT_MIN_LOCK,
+            max_age: DEFAULT_MAX_AGE,
+            slip_threshold_gf: Some(DEFAULT_SLIP_THRESHOLD_GF),
+            slip_threshold_doppler: None,
+            max_innovation_phase: DEFAULT_MAX_INNOVATION_PHASE,
+            max_innovation_code: DEFAULT_MAX_INNOVATION_CODE,
+            iterations: DEFAULT_ITERATIONS,
+            output_single: false,
+            interpolate_base: false,
+            baseline: None,
+            error_ratio: [DEFAULT_ERROR_RATIO; 4],
+            phase_error: DEFAULT_PHASE_ERROR,
+            phase_error_elevation: DEFAULT_PHASE_ERROR_ELEVATION,
+            phase_error_baseline: DEFAULT_PHASE_ERROR_BASELINE,
+            snr_max: DEFAULT_SNR_MAX,
+            snr_error: DEFAULT_SNR_ERROR,
+            clock_stability: DEFAULT_CLOCK_STABILITY,
+            bias_std: DEFAULT_BIAS_STD,
+            ionosphere_std: DEFAULT_IONOSPHERE_STD,
+            troposphere_std: DEFAULT_TROPOSPHERE_STD,
+            bias_noise: DEFAULT_BIAS_NOISE,
+            ionosphere_noise: DEFAULT_IONOSPHERE_NOISE,
+            troposphere_noise: DEFAULT_TROPOSPHERE_NOISE,
+            acceleration_noise_horizontal: DEFAULT_ACCELERATION_NOISE_HORIZONTAL,
+            acceleration_noise_vertical: DEFAULT_ACCELERATION_NOISE_VERTICAL,
+            acceleration_variance_limit: DEFAULT_ACCELERATION_VARIANCE_LIMIT,
+        }
+    }
+}
+
+impl RtkOptions {
+    /// Checks the options. C does not check them.
+    ///
+    /// Gives [`Error::InvalidOptions`] when `frequencies` is not 1 to 4, `iterations` is 0,
+    /// a number is not finite, or a standard deviation, noise, ratio, limit or threshold is
+    /// below 0.
+    // Used first by `Rtk::new` of task RR-68.
+    #[allow(dead_code)]
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        let frequencies_ok = (1..=state::MAX_FREQUENCIES).contains(&self.frequencies);
+        #[rustfmt::skip]
+        let mut non_negative = alloc::vec![
+            self.max_age, self.max_innovation_phase, self.max_innovation_code,
+            self.phase_error, self.phase_error_elevation, self.phase_error_baseline,
+            self.snr_error, self.clock_stability, self.bias_std, self.ionosphere_std,
+            self.troposphere_std, self.bias_noise, self.ionosphere_noise,
+            self.troposphere_noise, self.acceleration_noise_horizontal,
+            self.acceleration_noise_vertical, self.acceleration_variance_limit,
+        ];
+        non_negative.extend(self.error_ratio);
+        non_negative.extend(self.slip_threshold_gf);
+        non_negative.extend(self.slip_threshold_doppler);
+        if let Some(baseline) = &self.baseline {
+            non_negative.extend([baseline.length, baseline.sigma]);
+        }
+        let finite_ok = self.elevation_mask.is_finite() && self.snr_max.is_finite();
+        let non_negative_ok = non_negative.iter().all(|v| v.is_finite() && *v >= 0.0);
+        if frequencies_ok && self.iterations > 0 && finite_ok && non_negative_ok {
+            Ok(())
+        } else {
+            Err(Error::InvalidOptions)
+        }
+    }
+}
+
+/// A message of the RTK engine: one variant for each C message of `errmsg` (and the two
+/// `trace` lines that the status comparison needs). Frequency indexes start at 0, C prints
+/// them from 1 in most messages. The events of a call are in the order of the C code.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub enum RtkEvent {
+    /// The single point position of the rover failed. C: "point pos error", `src/rtkpos.c:2375`.
+    PointPositionFailed {
+        /// The error of the single point position.
+        error: Error,
+    },
+    /// The code of a signal changed (a slip). C: "slip detected, code change", `src/rtkpos.c:668`.
+    SlipCodeChange {
+        /// The satellite.
+        satellite: Satellite,
+        /// The receiver.
+        receiver: Receiver,
+        /// Frequency index.
+        frequency: usize,
+        /// The code before.
+        from: Code,
+        /// The code now.
+        to: Code,
+    },
+    /// The loss of lock indicator reports a slip. C: "slip detected forward" and "backward",
+    /// `src/rtkpos.c:695` and `702`.
+    SlipLossOfLock {
+        /// The satellite.
+        satellite: Satellite,
+        /// The receiver.
+        receiver: Receiver,
+        /// Frequency index.
+        frequency: usize,
+        /// The indicator bits: of the observation going forward, the saved ones backward.
+        lli: u8,
+        /// The time step was negative (backward run).
+        backward: bool,
+    },
+    /// The half-cycle flag changed. C: "slip detected half-cyc", `src/rtkpos.c:710`.
+    SlipHalfCycle {
+        /// The satellite.
+        satellite: Satellite,
+        /// The receiver.
+        receiver: Receiver,
+        /// Frequency index.
+        frequency: usize,
+        /// The indicator bits of the epoch before.
+        previous: u8,
+        /// The indicator bits now.
+        current: u8,
+    },
+    /// The geometry-free phase jumped. C: "slip detected GF jump", `src/rtkpos.c:747`.
+    SlipGeometryFree {
+        /// The satellite.
+        satellite: Satellite,
+        /// Index of the second frequency (the first is 0).
+        frequency: usize,
+        /// Previous minus current geometry-free phase (m), C `dGF`.
+        jump: f64,
+    },
+    /// The Doppler test found a slip. C: "slip detected doppler", `src/rtkpos.c:798`.
+    SlipDoppler {
+        /// The satellite.
+        satellite: Satellite,
+        /// The receiver.
+        receiver: Receiver,
+        /// Frequency index.
+        frequency: usize,
+        /// Doppler difference minus the mean (m), C `dL`.
+        difference: f64,
+        /// The mean Doppler difference (m), C `off`.
+        offset: f64,
+        /// Time since the saved phase (s), C `tt`.
+        interval: f64,
+    },
+    /// A double difference was rejected. C: "outlier rejected", `src/rtkpos.c:1378`.
+    OutlierRejected {
+        /// The reference satellite.
+        reference: Satellite,
+        /// The other satellite.
+        satellite: Satellite,
+        /// Phase or code.
+        kind: ResidualKind,
+        /// Frequency index.
+        frequency: usize,
+        /// The residual (m).
+        residual: f64,
+    },
+    /// A residual after the update is large. C: "large residual", `src/rtkpos.c:1965`.
+    LargeResidual {
+        /// The reference satellite; `None` for the baseline constraint.
+        reference: Option<Satellite>,
+        /// The other satellite; `None` for the baseline constraint.
+        satellite: Option<Satellite>,
+        /// The kind of the residual.
+        kind: ResidualKind,
+        /// Frequency index.
+        frequency: usize,
+        /// The residual (m).
+        residual: f64,
+        /// The standard deviation of the residual (m).
+        sigma: f64,
+    },
+    /// The base position is not known. C: "initial base station position error", `src/rtkpos.c:2016`.
+    BasePositionError,
+    /// The base observations are too old. C: "age of differential error", `src/rtkpos.c:2032`.
+    AgeOfDifferential {
+        /// Time difference between rover and base (s).
+        age: f64,
+    },
+    /// No satellite is in common. C: "no common satellite", `src/rtkpos.c:2039`.
+    NoCommonSatellite,
+    /// The rover position is not known. C: "rover initial position error", `src/rtkpos.c:2080`.
+    RoverPositionError,
+    /// Fewer than 4 double differences. C: "not enough double-differenced residual", `src/rtkpos.c:2097`.
+    TooFewDoubleDifferences {
+        /// Number of double differences.
+        count: usize,
+    },
+    /// The filter update failed. C: "filter error", `src/rtkpos.c:2107`.
+    FilterError,
+    /// The base has no observations. C: "no base station observation data for rtk", `src/rtkpos.c:2413`.
+    NoBaseObservations,
+    /// The position states were set again because their variance is too large. C: "reset rtk
+    /// position due to large variance", `src/rtkpos.c:521`.
+    PositionReset {
+        /// Mean variance of the three position states (m^2).
+        variance: f64,
+    },
+    /// A phase bias was reset after an outage. C: "udbias : obs outage counter overflow",
+    /// `src/rtkpos.c:851`.
+    OutageReset {
+        /// The satellite.
+        satellite: Satellite,
+        /// Frequency index.
+        frequency: usize,
+        /// The outage counter, as C prints it.
+        count: u32,
+    },
+}
+
+/// The state of one frequency of a satellite. C: the fields of `ssat_t`
+/// (`src/rtklib.h:1191-1214`) and the `$SAT` line of `rtkoutstat` (`src/rtkpos.c:312`).
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrequencyStatus {
+    /// Code residual (m), C `resp` (`$SAT` field 7); `None` where C has 0.
+    pub code_residual: Option<f64>,
+    /// Phase residual (m), C `resc` (`$SAT` field 8); `None` where C has 0.
+    pub phase_residual: Option<f64>,
+    /// The satellite was used in the last update. C: `vsat` (`$SAT` field 9).
+    pub valid: bool,
+    /// SNR of the rover (dB-Hz). C: `snr_rover` (`$SAT` field 10); `None` where C has 0.
+    pub snr_rover: Option<f64>,
+    /// Cycle slip bits (C `slip`, `$SAT` field 12).
+    pub slip: u8,
+    /// Lock count of the phase. C: `lock` (`$SAT` field 13).
+    pub lock: i32,
+    /// Epochs without observation. C: `outc` (`$SAT` field 14).
+    pub outage: u32,
+    /// Number of cycle slips. C: `slipc` (`$SAT` field 15).
+    pub slip_count: u32,
+    /// Number of rejected double differences. C: `rejc` (`$SAT` field 16).
+    pub reject_count: u32,
+    /// Phase bias state. C: `x[IB]` (`$SAT` field 17); `None` where C prints 0.
+    pub bias: Option<f64>,
+    /// Variance of the phase bias. C: `P[IB,IB]` (`$SAT` field 18); `None` where C prints 0.
+    pub bias_variance: Option<f64>,
+}
+
+/// The state of a satellite. C: the fields of `ssat_t` (`src/rtklib.h:1191-1214`) and the
+/// `$SAT` and `$ION` lines of `rtkoutstat` (`src/rtkpos.c:273-284` and `306-319`).
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SatelliteStatus {
+    /// The satellite.
+    pub satellite: Satellite,
+    /// The satellite was used by the single point position. C: `vs`.
+    pub spp_valid: bool,
+    /// Azimuth (rad). C: `azel[0]` (`$SAT` field 5, `$ION` field 5); `None` when unknown.
+    pub azimuth: Option<f64>,
+    /// Elevation (rad). C: `azel[1]` (`$SAT` field 6, `$ION` field 6); `None` when unknown.
+    pub elevation: Option<f64>,
+    /// One entry for each frequency.
+    pub frequencies: Vec<FrequencyStatus>,
+    /// Ionosphere delay state (m). C: `x[II]` (`$ION` field 7); `None` without the state.
+    pub ionosphere: Option<f64>,
+}
+
+/// The position, velocity, acceleration and troposphere states. C: the `$POS`, `$VELACC`
+/// and `$TROP` lines of `rtkoutstat` (`src/rtkpos.c:239`, `249-265` and `286-293`).
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub struct RtkStates {
+    /// Position (ECEF, m). C: `x[0..2]` (`$POS`); `None` before the first update.
+    pub position: Option<[f64; 3]>,
+    /// Velocity (ECEF, m/s). C: `x[3..5]` (`$VELACC`); `None` without dynamics.
+    pub velocity: Option<[f64; 3]>,
+    /// Acceleration (ECEF, m/s^2). C: `x[6..8]` (`$VELACC`); `None` without dynamics.
+    pub acceleration: Option<[f64; 3]>,
+    /// Zenith wet delay and the two gradients (m) of the rover and of the base, in this
+    /// order. C: `x[IT]` (`$TROP`); `None` without the state.
+    pub troposphere: [Option<[f64; 3]>; 2],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::f64::consts::PI;
+
+    /// Rule 1: every default is the C value, with the C line of `prcopt_default`
+    /// printed at the reference commit on 2026-12-06.
+    #[test]
+    fn default_options_equal_the_c_defaults() {
+        let o = RtkOptions::default();
+        assert_eq!(o.mode, RtkMode::Kinematic); // 205 PMODE_KINEMA
+        assert_eq!(o.frequencies, 2); // 206 nf
+        // 206 navsys GPS|GLO|GAL|CMP: the order has no meaning
+        assert_eq!(o.systems.len(), 4);
+        for system in [
+            System::Gps,
+            System::Glonass,
+            System::Galileo,
+            System::BeiDou,
+        ] {
+            assert!(o.systems.contains(&system));
+        }
+        assert_eq!(o.elevation_mask, 15.0 * (PI / 180.0)); // 207 15.0*D2R
+        assert!(o.dynamics); // 210 dynamics 1
+        assert_eq!(o.ionosphere, RtkIonosphere::Off); // 210 ionoopt 1 (brdc)
+        assert_eq!(o.troposphere, RtkTroposphere::Model); // 210 tropopt 1 (saas)
+        assert!(!o.raim); // posopt[4] is not set
+        assert_eq!(o.max_outage, 20); // 209 maxout
+        assert_eq!(o.min_lock, 0); // 209 minlock
+        assert_eq!(o.max_age, 30.0); // 220 maxtdif
+        assert_eq!(o.slip_threshold_gf, Some(0.05)); // 219 thresslip
+        assert_eq!(o.slip_threshold_doppler, None); // 219 thresdop 0
+        assert_eq!(o.max_innovation_phase, 5.0); // 221 maxinno[0]
+        assert_eq!(o.max_innovation_code, 30.0); // 221 maxinno[1]
+        assert_eq!(o.iterations, 1); // 211 niter
+        assert!(!o.output_single); // outsingle is not set
+        assert!(!o.interpolate_base); // 211 intpref 0
+        assert_eq!(o.baseline, None); // 222 baseline 0
+        assert_eq!(o.error_ratio, [300.0; 4]); // 213 eratio
+        assert_eq!(o.phase_error, 0.003); // 214 err[1]
+        assert_eq!(o.phase_error_elevation, 0.003); // 214 err[2]
+        assert_eq!(o.phase_error_baseline, 0.0); // 214 err[3]
+        assert_eq!(o.snr_max, 52.0); // 214 err[5]
+        assert_eq!(o.snr_error, 0.0); // 214 err[6]
+        assert_eq!(o.clock_stability, 5e-12); // 217 sclkstab
+        assert_eq!(o.bias_std, 30.0); // 215 std[0]
+        assert_eq!(o.ionosphere_std, 0.03); // 215 std[1]
+        assert_eq!(o.troposphere_std, 0.3); // 215 std[2]
+        assert_eq!(o.bias_noise, 1e-4); // 216 prn[0]
+        assert_eq!(o.ionosphere_noise, 1e-3); // 216 prn[1]
+        assert_eq!(o.troposphere_noise, 1e-4); // 216 prn[2]
+        assert_eq!(o.acceleration_noise_horizontal, 1e-1); // 216 prn[3]
+        assert_eq!(o.acceleration_noise_vertical, 1e-2); // 216 prn[4]
+        assert_eq!(o.acceleration_variance_limit, 0.25); // 218 thresar[1]
+    }
+
+    /// Rule 2: the default is accepted.
+    #[test]
+    fn validate_accepts_the_default() {
+        assert_eq!(RtkOptions::default().validate(), Ok(()));
+        let edge = RtkOptions {
+            frequencies: 4,
+            baseline: Some(BaselineConstraint::new(10.0, 0.0)),
+            slip_threshold_doppler: Some(0.0),
+            elevation_mask: -0.1,
+            ..RtkOptions::default()
+        };
+        assert_eq!(edge.validate(), Ok(()));
+    }
+
+    fn rejects(change: impl FnOnce(&mut RtkOptions)) {
+        let mut o = RtkOptions::default();
+        change(&mut o);
+        assert_eq!(o.validate(), Err(Error::InvalidOptions));
+    }
+
+    /// Rule 2: 1 to 4 frequencies (0 and 5 are the edges) and at least one iteration.
+    #[test]
+    fn validate_rejects_a_bad_count() {
+        rejects(|o| o.frequencies = 0);
+        rejects(|o| o.frequencies = 5);
+        rejects(|o| o.iterations = 0);
+    }
+
+    /// Rule 2: a number that is not finite, in a field that may be negative or not.
+    #[test]
+    fn validate_rejects_a_number_that_is_not_finite() {
+        rejects(|o| o.elevation_mask = f64::NAN);
+        rejects(|o| o.snr_max = f64::INFINITY);
+        rejects(|o| o.max_age = f64::NAN);
+        rejects(|o| o.bias_std = f64::INFINITY);
+        rejects(|o| o.error_ratio[3] = f64::NAN);
+        rejects(|o| o.slip_threshold_gf = Some(f64::NAN));
+        rejects(|o| o.baseline = Some(BaselineConstraint::new(f64::INFINITY, 1.0)));
+    }
+
+    /// Rule 2: a standard deviation, a noise, a ratio, a limit or a threshold below 0.
+    #[test]
+    fn validate_rejects_a_negative_number() {
+        let negative: [fn(&mut RtkOptions); 22] = [
+            |o| o.bias_std = -1.0,
+            |o| o.ionosphere_std = -1.0,
+            |o| o.troposphere_std = -1.0,
+            |o| o.bias_noise = -1e-4,
+            |o| o.ionosphere_noise = -1e-4,
+            |o| o.troposphere_noise = -1e-4,
+            |o| o.acceleration_noise_horizontal = -0.1,
+            |o| o.acceleration_noise_vertical = -0.1,
+            |o| o.error_ratio[2] = -300.0,
+            |o| o.acceleration_variance_limit = -0.25,
+            |o| o.max_age = -30.0,
+            |o| o.max_innovation_phase = -5.0,
+            |o| o.max_innovation_code = -30.0,
+            |o| o.phase_error = -0.003,
+            |o| o.phase_error_elevation = -0.003,
+            |o| o.phase_error_baseline = -1.0,
+            |o| o.snr_error = -1.0,
+            |o| o.clock_stability = -5e-12,
+            |o| o.slip_threshold_gf = Some(-0.05),
+            |o| o.slip_threshold_doppler = Some(-1.0),
+            |o| o.baseline = Some(BaselineConstraint::new(-1.0, 1.0)),
+            |o| o.baseline = Some(BaselineConstraint::new(1.0, -1.0)),
+        ];
+        for change in negative {
+            rejects(change);
+        }
+    }
+}
