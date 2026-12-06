@@ -59,6 +59,10 @@ const GLONASS_MIN_CHANNEL: i32 = -7;
 /// C: `fcn>6`, `src/rtkcmn.c:629` and `633`.
 const GLONASS_MAX_CHANNEL: i32 = 6;
 
+/// The channel number that C `sat2freq` uses for a GLONASS satellite without a known
+/// channel. C: `fcn=-8`, `src/rtkcmn.c:768`.
+const NO_GLONASS_CHANNEL: i32 = -8;
+
 /// The carrier of a code in a system, before the channel number is known.
 #[derive(Clone, Copy)]
 enum Carrier {
@@ -279,12 +283,14 @@ impl Code {
     /// The carrier frequency (Hz) of the code of a satellite of `system`, as the C
     /// function `sat2freq` finds it (`src/rtkcmn.c:766-785`). GLONASS takes
     /// [`Code::glonass_frequency`] with the channel number of the satellite (the caller
-    /// gives the channel of the first record of the satellite); the other systems take
-    /// [`Code::frequency`]. `None` replaces the C result 0.0, also for a GLONASS code
-    /// when the channel is not known.
+    /// gives the channel of the first record of the satellite); when no channel is known
+    /// it takes the C start value -8 (`src/rtkcmn.c:768`), so a band 1 or 2 code gives
+    /// `None` (C: `code2freq_GLO` accepts only -7 to 6, `src/rtkcmn.c:629`, `633`) and a
+    /// band 3, 4 or 6 code gives its frequency (`src/rtkcmn.c:636-638`). The other systems
+    /// take [`Code::frequency`]. `None` replaces the C result 0.0.
     pub(crate) fn carrier_frequency(self, system: System, channel: Option<i32>) -> Option<f64> {
         if system == System::Glonass {
-            self.glonass_frequency(channel?)
+            self.glonass_frequency(channel.unwrap_or(NO_GLONASS_CHANNEL))
         } else {
             self.frequency(system)
         }
@@ -705,5 +711,11 @@ mod tests {
             Code::L2C.glonass_frequency(-4)
         );
         assert_eq!(Code::L1C.carrier_frequency(System::Glonass, None), None);
+        assert_eq!(Code::L2C.carrier_frequency(System::Glonass, None), None);
+        // band 3 needs no channel: `FREQ3_GLO`, `src/rtklib.h:114`
+        assert_eq!(
+            Code::L3I.carrier_frequency(System::Glonass, None),
+            Some(1.202025E9)
+        );
     }
 }
