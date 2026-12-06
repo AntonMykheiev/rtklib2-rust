@@ -17,9 +17,9 @@ use common::PosLine;
 use convbin::{NavValue, Q_VALUES, SppCounts, SppRule};
 use local_record::{
     LOCAL_FOLDER_PREFIX, LOCAL_RECORD, LocalRecord, RECORD_SYSTEM_ORDER, RECORD_SYSTEMS,
-    ZEDF9P_20261205, ZEDF9P_20261205_COUNTS, data_set_files, local_file, read_local_record,
-    rinex2_gnav_relative, rinex2_nav_relative, rinex2_obs_relative, spp_gps_pos_relative,
-    ubx_log_relative,
+    ZEDF9P_20261205, ZEDF9P_20261205_COUNTS, data_set_files, local_file, quiet_panics,
+    read_local_record, rinex2_gnav_relative, rinex2_nav_relative, rinex2_obs_relative,
+    spp_gps_pos_relative, ubx_log_relative,
 };
 use rtklib2_core::Error;
 use rtklib2_core::ephemeris::{GroupDelay, Navigation, ura_index};
@@ -59,17 +59,6 @@ fn counts_per_system(
         }
     }
     counts
-}
-
-/// Sets a panic hook that writes only the location of the panic. So no text of an
-/// `assert!` and no value of a panic of a slice or of a parser reaches the output.
-fn quiet_panics() {
-    std::panic::set_hook(Box::new(|info| {
-        let (file, line) = info
-            .location()
-            .map_or(("unknown", 0), |at| (at.file(), at.line()));
-        eprintln!("local test failed at {file}:{line}");
-    }));
 }
 
 /// Rule R4: the block of the data set passes the rules P1 to P11 with the table, it

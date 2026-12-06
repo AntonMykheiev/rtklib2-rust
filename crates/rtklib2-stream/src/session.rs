@@ -264,6 +264,15 @@ impl UbxSppSession {
                     .merge(Navigation::new(Vec::new(), Some(klobuchar)));
                 out.push(SessionEvent::Klobuchar);
             }
+            NavEvent::GlonassEphemeris(ephemeris) => {
+                let satellite = ephemeris.satellite;
+                self.navigation.insert_glonass(ephemeris);
+                out.push(SessionEvent::Ephemeris { satellite });
+            }
+            // `NavEvent` is `#[non_exhaustive]` and lives in another crate, so the match
+            // needs this arm. A variant that a later task adds is ignored until that task
+            // adds its own arm.
+            _ => {}
         }
     }
 
