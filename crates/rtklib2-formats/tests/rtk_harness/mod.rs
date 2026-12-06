@@ -452,9 +452,14 @@ pub fn assert_status_views(
 
 /// The rows of `rows` against the `3 sat=` lines of the trace epoch `c` (rule R2 a, b and d
 /// of RR-75). `iterations` is the count of iteration passes of the run (`pos2-niter`). C has
-/// no pass marker, so the split follows from the C order: the rows are `iterations` parts of
-/// `Iteration(k)`, k from 0, then one `PostFit` part, all of equal length (an epoch that
-/// ends early has no row at all). Panics on a difference; `largest` gets every difference.
+/// no pass marker, and the helper takes the rows as `iterations` parts of `Iteration(k)`, k
+/// from 0, then one `PostFit` part, all of equal length. That is the C order only for an
+/// epoch where every pass ran (C 2065-2113 and 2118) and kept the same double differences:
+/// true in every epoch of `gps_nodyn` (rule R2 c). It is not true when the outlier test (C
+/// 1375) rejects other double differences in another pass (`gps_kin`, epoch 00:03:30: 4
+/// lines, then 8), or when the epoch ends inside the iteration loop or at C 2115 after a
+/// pass with rows; the helper panics on such an epoch. An epoch without rows passes when C
+/// has no line. Panics on a difference; `largest` gets every difference.
 pub fn assert_double_differences(
     context: &str,
     index: usize,

@@ -848,14 +848,17 @@ const FIRST_EPOCH_TRACE_LINES: usize = 48;
 /// close to the center of the earth (probe: its norm is about 97 km, not above
 /// `RE_WGS84/2`), so the zero differences of the rover after the update fail (C 2115 with the
 /// test of 1036, `norm(rr) <= RE_WGS84/2`): `valpos` (2121) and the copy (2124-2125) are not
-/// reached, and the states stay as the time update left them. Expected: `Float` and no event
-/// (C 1985); the rows of the first C pass of epoch 0 (keys from the stored trace of
+/// reached, and the states stay as the time update left them. Expected: `Float` (C 1985,
+/// written at 2231) and no event (with these limits the outlier test of 1375 rejects nothing,
+/// and the path of 2115 writes no message: `valpos` with its message of 1965 is not
+/// reached); the rows of the first C pass of epoch 0 (keys from the stored trace of
 /// `gps_kin`: half of its 48 lines) and no `PostFit` row (2118 not reached); the position of
 /// the engine's `Spp` (C 498 and 509 set it from `sol.rr`, which `pntpos` wrote); the
 /// covariance `VAR_POS` (C 66, 498) on the diagonal and 0 elsewhere (`initx` clears the row
 /// and the column, 459-462; with dynamics `tt` is 0 at the first epoch, so `F` is I, 533-535;
 /// without dynamics 509 sets the position again); the satellite count of that `Spp` (2128-2133
-/// not reached); and the position state equal to the solution position (no copy at 2124-2125).
+/// not reached); and the position state equal to the solution position (C 2194; with the
+/// position of the `Spp` above, this shows that 2124-2125 did not copy `xp`).
 #[test]
 fn rtk_with_failed_post_fit_residuals_keeps_the_predicted_states() {
     let (run, mut options) = kinematic_options();

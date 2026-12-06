@@ -18,9 +18,9 @@
 //! This module holds the engine [`Rtk`] and the types that the engine and its callers share:
 //! [`RtkOptions`], [`RtkEvent`] (the C messages `errmsg` of `src/rtkpos.c:366`), the status
 //! views [`SatelliteStatus`], [`FrequencyStatus`] and [`RtkStates`] (the C status lines of
-//! `rtkoutstat`, `src/rtkpos.c:217-323`) and the rows [`DoubleDifference`] and
-//! [`DoubleDifferencePass`] (the C trace lines of `ddres`). The engine is built from crate-private modules, one
-//! for each part of the C code:
+//! `rtkoutstat`, `src/rtkpos.c:217-323`) and the rows [`DoubleDifference`] with their pass
+//! [`DoubleDifferencePass`] (the C trace lines of `ddres`, `src/rtkpos.c:1418-1420`). The
+//! engine is built from crate-private modules, one for each part of the C code:
 //!
 //! * `state`: the store of the states (C `rtk->x`, `rtk->P`), the satellite tracks (C
 //!   `rtk->ssat`) and the observation records;
@@ -279,7 +279,8 @@ impl Rtk {
     /// update failed). A rover epoch without a record of the systems gives
     /// [`Error::NoObservations`] and changes no state of the engine: the satellites and the
     /// states stay, and the events and the double differences of the call are empty (known
-    /// difference D15 of this engine). [`Rtk::events`] lists what happened in the call, also after an `Err`.
+    /// difference D15 of this engine). [`Rtk::events`] lists what happened in the call, also
+    /// after an `Err`.
     ///
     /// The static start of C (`src/rtkpos.c:2386-2394`) is not ported.
     ///
