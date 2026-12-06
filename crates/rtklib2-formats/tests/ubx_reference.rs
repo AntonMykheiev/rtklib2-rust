@@ -711,8 +711,9 @@ fn local_galileo_records() {
     }
 }
 
-/// The half of a week in seconds: the BeiDou week of the receiver time is checked against the
-/// toe within this distance (premise B0D; C `rcvraw.c:615-616`, `803-804`, KB1).
+/// The half of a week in seconds: the BDT time of week of the transmission time `ttr` is
+/// checked against `toes` within this distance (premise B0D; C `src/rcvraw.c:615-616`,
+/// `803-804`, KB1).
 const HALF_WEEK_S: f64 = 302_400.0;
 
 /// Checks one value of a BeiDou record, as `same_galileo_value` does, with its own text.
@@ -731,7 +732,9 @@ fn same_beidou_value(x: f64, p: &NavValue) {
 /// B0A the log has an epoch. B0B the log has no TRK-SFRBX frame (C decodes BeiDou from it, the
 /// library does not). B0C the log has no GEO UTC page (subframe 5, page 102: C writes it past
 /// its row, KB3). B0D every event has its transmission time of week within half a week of
-/// the toe: then the week rule of the library (KB1) and the one of C give the same week.
+/// the toe: then the week rule of the library (KB1) and the one of C give the same week (true
+/// for a time of week below 604800 s: the field has 20 bits and `to_gps_week` wraps a larger
+/// value).
 /// B1A the file has a `C` record. B1B the parsed `C` records equal the record. B1C the events
 /// equal the parsed `C` records. B2 the PRN, the time of clock and the 29 values of
 /// template (h) (`src/rinex.c:2815-2893`).
