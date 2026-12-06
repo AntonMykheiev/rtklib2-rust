@@ -20,6 +20,10 @@ use alloc::vec::Vec;
 /// `every_system_has_a_row_of_the_selection` checks that each system has a row below it.
 const SELECTION_SYSTEMS: usize = 7;
 
+/// The bits of the loss of lock indicator that a RINEX file gives to a slot. C: `&3`,
+/// `src/rinex.c:834`.
+const RINEX_LLI_MASK: u8 = 0x03;
+
 /// For each system and frequency index, the one observation code whose values count as
 /// the signal of that index.
 ///
@@ -294,7 +298,69 @@ impl SatObs {
         frequency_index: usize,
         selection: Option<&CodeSelection>,
     ) -> Option<(Code, f64)> {
-        let value = |signal: &SignalObs| signal.doppler;
+        self.value(frequency_index, selection, |signal| signal.doppler)
+    }
+
+    /// The carrier phase (cycles) of one frequency index, as stored.
+    ///
+    /// The choice of the signal is the one of [`SatObs::doppler`]: with `Some`, the phase
+    /// of the selected code only; with `None`, the phase of the signal of the index with
+    /// the highest [`Code::priority`] among the signals that have a phase. C: the slot
+    /// `L[p]` gets the phase type of the slot's index, `src/rinex.c:920` (the choice of
+    /// the index: `src/rinex.c:850`, `1034-1036`).
+    pub fn phase(
+        &self,
+        frequency_index: usize,
+        selection: Option<&CodeSelection>,
+    ) -> Option<(Code, f64)> {
+        self.value(frequency_index, selection, |signal| signal.phase)
+    }
+
+    /// The signal strength (dB-Hz) of one frequency index, as stored.
+    ///
+    /// The choice of the signal is the one of [`SatObs::doppler`]. C: `SNR[p]`,
+    /// `src/rinex.c:925`.
+    pub fn snr(
+        &self,
+        frequency_index: usize,
+        selection: Option<&CodeSelection>,
+    ) -> Option<(Code, f64)> {
+        self.value(frequency_index, selection, |signal| signal.snr)
+    }
+
+    /// The loss of lock indicator of one frequency index: the bits 0 and 1 of `lli` (0 to
+    /// 3), or 0 when the slot has nothing.
+    ///
+    /// C: `LLI[p]=lli[i]` with `lli[i]=...&3` (`src/rinex.c:921` and `834`). The slot has
+    /// the LLI of the signal that has the phase of [`SatObs::phase`]. When no signal of the
+    /// index (with a selection: the selected code) has a phase, C still keeps a type whose
+    /// value is 0 but whose LLI is not 0 (`src/rinex.c:914`, the LLI is stored with the
+    /// phase type, `:920-921`); then this is the LLI of the signal of the index with the
+    /// highest [`Code::priority`] whose bits 0 and 1 are not 0.
+    pub fn lli(&self, frequency_index: usize, selection: Option<&CodeSelection>) -> u8 {
+        if let Some((code, _)) = self.phase(frequency_index, selection) {
+            return self
+                .signals
+                .iter()
+                .find(|signal| signal.code == code && signal.phase.is_some())
+                .map_or(0, |signal| signal.lli & RINEX_LLI_MASK);
+        }
+        let blank_with_lli = |signal: &SignalObs| {
+            (signal.phase.is_none() && signal.lli & RINEX_LLI_MASK != 0)
+                .then_some(f64::from(signal.lli & RINEX_LLI_MASK))
+        };
+        self.value(frequency_index, selection, blank_with_lli)
+            .map_or(0, |(_, lli)| lli as u8)
+    }
+
+    /// The one rule that chooses the signal of a slot for the value that `value` gives
+    /// (see [`SatObs::doppler`]).
+    fn value(
+        &self,
+        frequency_index: usize,
+        selection: Option<&CodeSelection>,
+        value: impl Fn(&SignalObs) -> Option<f64>,
+    ) -> Option<(Code, f64)> {
         match selection {
             Some(selection) => self.selected_value(frequency_index, selection, value),
             None => self.best_value(frequency_index, value),
@@ -721,5 +787,118 @@ mod tests {
             gps5(vec![signal(Code::L1C, Some(2.0e7))]).doppler(0, None),
             None
         );
+    }
+
+    fn full_signal(code: Code, phase: Option<f64>, snr: Option<f64>, lli: u8) -> SignalObs {
+        SignalObs {
+            phase,
+            snr,
+            lli,
+            ..signal(code, None)
+        }
+    }
+
+    // Slot rules, C `decode_obsdata`: the phase and `LLI` go to the slot of the type's
+    // index (`src/rinex.c:920-921`), `LLI` is the digit `&3` (`:834`), a type with the value
+    // 0.0 and `LLI` 0 is skipped (`:914`), a type with `LLI` not 0 is kept. Values are inputs.
+
+    /// With a selection: the phase of the selected code only (`src/rinex.c:1034-1036`).
+    #[test]
+    fn phase_with_a_selection_is_the_one_of_the_selected_code() {
+        let mut selection = CodeSelection::default();
+        selection.select(System::Gps, &[Code::L1W, Code::L1C]);
+        // L1C (priority 14) is selected; only L1W has a phase.
+        let only_w = gps5(vec![
+            full_signal(Code::L1W, Some(1.0e8), None, 0),
+            full_signal(Code::L1C, None, None, 0),
+        ]);
+        assert_eq!(only_w.phase(0, Some(&selection)), None);
+        assert_eq!(only_w.phase(0, None), Some((Code::L1W, 1.0e8)));
+        let both = gps5(vec![
+            full_signal(Code::L1W, Some(1.0e8), None, 0),
+            full_signal(Code::L1C, Some(2.0e8), None, 0),
+        ]);
+        assert_eq!(both.phase(0, Some(&selection)), Some((Code::L1C, 2.0e8)));
+    }
+
+    /// Without a selection: the highest priority among the signals that have a phase
+    /// (`src/rinex.c:850`, as the Doppler), in either order of the list.
+    #[test]
+    fn phase_without_a_selection_is_the_one_of_the_best_code() {
+        let w = full_signal(Code::L1W, Some(1.0e8), None, 0);
+        let c = full_signal(Code::L1C, Some(2.0e8), None, 0);
+        assert!(Code::L1C.priority(System::Gps) > Code::L1W.priority(System::Gps));
+        assert_eq!(
+            gps5(vec![w.clone(), c.clone()]).phase(0, None),
+            Some((Code::L1C, 2.0e8))
+        );
+        assert_eq!(gps5(vec![c, w]).phase(0, None), Some((Code::L1C, 2.0e8)));
+        assert_eq!(gps5(vec![]).phase(0, None), None);
+    }
+
+    /// `snr` follows the rule of `doppler` (`src/rinex.c:925`).
+    #[test]
+    fn snr_follows_the_rule_of_doppler() {
+        let mut selection = CodeSelection::default();
+        selection.select(System::Gps, &[Code::L1W, Code::L1C]);
+        let sat = gps5(vec![
+            full_signal(Code::L1W, None, Some(40.5), 0),
+            full_signal(Code::L1C, None, None, 0),
+        ]);
+        assert_eq!(sat.snr(0, None), Some((Code::L1W, 40.5)));
+        assert_eq!(sat.snr(0, Some(&selection)), None);
+        assert_eq!(sat.snr(1, None), None);
+    }
+
+    /// `lli` keeps the bits 0 and 1 (`src/rinex.c:834`): the digit 5 gives 1, 4 gives 0,
+    /// 3 gives 3 and 7 gives 3.
+    #[test]
+    fn lli_masks_bit_2_and_up() {
+        for (lli, expected) in [(5, 1), (4, 0), (3, 3), (7, 3), (2, 2)] {
+            let sat = gps5(vec![full_signal(Code::L1C, Some(1.0e8), None, lli)]);
+            assert_eq!(sat.lli(0, None), expected, "lli {lli}");
+        }
+    }
+
+    /// The `lli` of the signal that has the phase counts, not the one of a higher
+    /// priority signal without a phase (`src/rinex.c:921`).
+    #[test]
+    fn lli_is_the_one_of_the_signal_with_the_phase() {
+        let sat = gps5(vec![
+            full_signal(Code::L1C, None, None, 1),
+            full_signal(Code::L1W, Some(1.0e8), None, 2),
+        ]);
+        assert_eq!(sat.lli(0, None), 2);
+    }
+
+    /// A blank phase with `LLI` 1 is kept (`src/rinex.c:914`): the slot has `LLI` 1. A
+    /// blank phase with `LLI` 0 or 4 gives 0, and so does an index with no signal.
+    #[test]
+    fn lli_of_a_blank_phase_is_kept() {
+        let blank = |lli| gps5(vec![full_signal(Code::L1C, None, None, lli)]);
+        assert_eq!(blank(1).lli(0, None), 1);
+        assert_eq!(blank(0).lli(0, None), 0);
+        assert_eq!(blank(4).lli(0, None), 0);
+        assert_eq!(blank(1).lli(1, None), 0);
+        assert_eq!(gps5(vec![]).lli(0, None), 0);
+        // Two blank signals with an LLI: the higher priority one decides.
+        let two = gps5(vec![
+            full_signal(Code::L1W, None, None, 2),
+            full_signal(Code::L1C, None, None, 1),
+        ]);
+        assert_eq!(two.lli(0, None), 1);
+    }
+
+    /// With a selection the `lli` is the one of the selected code only.
+    #[test]
+    fn lli_with_a_selection_is_the_one_of_the_selected_code() {
+        let mut selection = CodeSelection::default();
+        selection.select(System::Gps, &[Code::L1W, Code::L1C]);
+        let sat = gps5(vec![
+            full_signal(Code::L1W, Some(1.0e8), None, 2),
+            full_signal(Code::L1C, None, None, 1),
+        ]);
+        assert_eq!(sat.lli(0, Some(&selection)), 1);
+        assert_eq!(sat.lli(0, None), 2);
     }
 }
