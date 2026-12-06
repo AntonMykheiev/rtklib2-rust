@@ -248,9 +248,9 @@ impl Rtk {
     /// there was no post-fit step (an early end, a failed iteration, or post-fit residuals
     /// of the rover that failed, 2115) the count that the single point position of this
     /// call left, or that of an earlier call when that step failed or was skipped. `ratio`
-    /// is `None` (there is no ambiguity resolution). `velocity` is the last one written: by the filter (2203), by
-    /// the single point position (`src/pntpos.c:693-695`), or `None` after the zero velocity
-    /// of a position without a velocity. `time` is the C `sol.time`: the observation time
+    /// is `None` (there is no ambiguity resolution). `velocity` is the last one written: by
+    /// the filter (2203), by the single point position (`src/pntpos.c:693-695`), or `None`
+    /// after the zero velocity of a position without a velocity. `time` is the C `sol.time`: the observation time
     /// minus the clock bias when the single point position of this call converged, the
     /// observation time when it did not (`src/pntpos.c:441` and `663`) or was skipped
     /// (`src/rtkpos.c:2382`). `clock_bias` and `time_offsets` are those of the last single
