@@ -16,9 +16,10 @@
 //! its iteration fails (`src/rtkpos.c:2096-2099`, `2231`).
 //!
 //! This module holds the engine [`Rtk`] and the types that the engine and its callers share:
-//! [`RtkOptions`], [`RtkEvent`] (the C messages `errmsg` of `src/rtkpos.c:366`) and the status
+//! [`RtkOptions`], [`RtkEvent`] (the C messages `errmsg` of `src/rtkpos.c:366`), the status
 //! views [`SatelliteStatus`], [`FrequencyStatus`] and [`RtkStates`] (the C status lines of
-//! `rtkoutstat`, `src/rtkpos.c:217-323`). The engine is built from crate-private modules, one
+//! `rtkoutstat`, `src/rtkpos.c:217-323`) and the rows [`DoubleDifference`] and
+//! [`DoubleDifferencePass`] (the C trace lines of `ddres`). The engine is built from crate-private modules, one
 //! for each part of the C code:
 //!
 //! * `state`: the store of the states (C `rtk->x`, `rtk->P`), the satellite tracks (C
@@ -162,7 +163,9 @@ const DEFAULT_ACCELERATION_VARIANCE_LIMIT: f64 = 0.25; // C: `thresar[1]`, `src/
 /// # Known differences from C
 ///
 /// A rover epoch without a record of the systems gives [`Error::NoObservations`] and changes
-/// nothing (known difference D15): C `procpos` skips such an epoch (`src/postpos.c:461`).
+/// no state of the engine (known difference D15): the satellites and the states stay; the
+/// events and the double differences of the call are empty. C `procpos` skips such an epoch
+/// (`src/postpos.c:461`).
 /// C `qsort` is not stable, so of two records of one satellite in an epoch C keeps one without
 /// a fixed rule (`sortobs`, `src/rtkcmn.c:3110-3136`); the engine keeps the first.
 #[derive(Clone, Debug)]
@@ -274,8 +277,9 @@ impl Rtk {
     /// [`RtkOptions::max_age`]), [`Error::NoCommonSatellites`], [`Error::RoverPositionUnknown`],
     /// [`Error::TooFewDoubleDifferences`] and [`Error::SingularMatrix`] (the measurement
     /// update failed). A rover epoch without a record of the systems gives
-    /// [`Error::NoObservations`] and changes nothing (known difference D15 of this
-    /// engine). [`Rtk::events`] lists what happened in the call, also after an `Err`.
+    /// [`Error::NoObservations`] and changes no state of the engine: the satellites and the
+    /// states stay, and the events and the double differences of the call are empty (known
+    /// difference D15 of this engine). [`Rtk::events`] lists what happened in the call, also after an `Err`.
     ///
     /// The static start of C (`src/rtkpos.c:2386-2394`) is not ported.
     ///
@@ -312,7 +316,8 @@ impl Rtk {
     /// There is one entry for each satellite that a call wrote a value of, in the order of
     /// [`Satellite`] (the order of the C satellite numbers). C prints only the entries with
     /// [`SatelliteStatus::spp_valid`] (`src/rtkpos.c:308`); this list has all of them. Each
-    /// entry has [`RtkOptions::frequencies`] frequencies (C `nfreq`, `src/rtkpos.c:229`).
+    /// entry has one status for each frequency in use: [`RtkOptions::frequencies`], or 1 with
+    /// the ionosphere-free combination (C `NF`, `src/rtkpos.c:79`, used at 225 and 229).
     /// The ionosphere is `None` in this version (task RR-70).
     pub fn satellites(&self) -> Vec<SatelliteStatus> {
         let count = used_frequencies(&self.options);
@@ -415,7 +420,8 @@ pub struct DoubleDifference {
     /// The phase bias state of the other satellite, in cycles (m with `IonoFree`). C: `xjj`;
     /// `None` where C has 0.
     pub bias: Option<f64>,
-    /// The variance of that state, in cycles^2. C: `Pjj`; `None` where C has 0.
+    /// The variance of that state, in cycles^2 (m^2 with `IonoFree`). C: `Pjj`; `None` where C
+    /// has 0.
     pub bias_variance: Option<f64>,
 }
 
