@@ -207,13 +207,16 @@ impl States {
     fn insert_at(&mut self, pos: usize, key: StateKey) {
         let n = self.keys.len();
         let old = |k: usize| (k != pos).then(|| if k < pos { k } else { k - 1 });
-        let covariance = (0..=n)
-            .flat_map(|i| (0..=n).map(move |j| (i, j)))
-            .map(|(i, j)| match (old(i), old(j)) {
-                (Some(a), Some(b)) => self.covariance[a * n + b],
-                _ => 0.0,
-            })
-            .collect();
+        // The exact capacity: `collect` on a `flat_map` grows the vector by doubling.
+        let mut covariance = Vec::with_capacity((n + 1) * (n + 1));
+        for i in 0..=n {
+            for j in 0..=n {
+                covariance.push(match (old(i), old(j)) {
+                    (Some(a), Some(b)) => self.covariance[a * n + b],
+                    _ => 0.0,
+                });
+            }
+        }
         self.covariance = covariance;
         self.keys.insert(pos, key);
         self.values.insert(pos, 0.0);
@@ -223,10 +226,13 @@ impl States {
     fn remove_at(&mut self, pos: usize) {
         let n = self.keys.len();
         let old = |k: usize| if k < pos { k } else { k + 1 };
-        let covariance = (0..n - 1)
-            .flat_map(|i| (0..n - 1).map(move |j| (i, j)))
-            .map(|(i, j)| self.covariance[old(i) * n + old(j)])
-            .collect();
+        // The exact capacity, as in `insert_at`.
+        let mut covariance = Vec::with_capacity((n - 1) * (n - 1));
+        for i in 0..n - 1 {
+            for j in 0..n - 1 {
+                covariance.push(self.covariance[old(i) * n + old(j)]);
+            }
+        }
         self.covariance = covariance;
         self.keys.remove(pos);
         self.values.remove(pos);
@@ -451,6 +457,20 @@ mod tests {
         }
         assert_eq!((s.covariance(a, c), s.covariance(c, a)), (2.0, 2.0));
         assert_eq!((s.variance(a), s.variance(c), s.value(a)), (4.0, 6.0, 1.0));
+    }
+
+    /// The covariance has the exact capacity after an insert and after a remove. `collect` on
+    /// a `flat_map` gives the capacity 16 for 9 values (doubling from a lower size hint of 0).
+    #[test]
+    fn the_covariance_has_the_exact_capacity() {
+        let (mut s, [a, b, c]) = three();
+        assert_eq!((s.covariance.len(), s.covariance.capacity()), (9, 9));
+        let extra = StateKey::Position(3);
+        s.init(extra, 4.0, 1.0);
+        assert_eq!((s.covariance.len(), s.covariance.capacity()), (16, 16));
+        s.init(extra, 0.0, 0.0);
+        assert_eq!((s.covariance.len(), s.covariance.capacity()), (9, 9));
+        assert_eq!(s.keys(), [a, b, c]);
     }
 
     /// A new key goes to its place in the key order and keeps the other entries.
