@@ -95,12 +95,19 @@ fn frame(ctx: &egui::Context, events: Vec<egui::Event>, draw: impl FnMut(&mut eg
     Drawn { text, accesskit }
 }
 
-/// The state of the configuration model that a frame without input must not change:
-/// everything that a test can read. For each key of the screen: the current value (an
-/// edit that equals its RAM value shows here), the reason of a refusal and the item
-/// state.
+/// What the snapshot holds for one key of the screen: the key, its current value, the
+/// reason of a refusal and the item state.
 type KeySnapshot = (KeyId, Option<RawValue>, Option<String>, Option<ItemStatus>);
 
+/// The state of the configuration model that a frame without input must not change.
+/// It holds the open dialog, the layer choices, the changes, `busy()`, the note and the
+/// restart hint, and for each key of the screen a `KeySnapshot`.
+///
+/// It does not see:
+/// - an edit that equals its RAM value (`current_value` gives the RAM value again, and
+///   `changes()` and `is_changed` leave such an edit out);
+/// - the cells of the BBR, Flash and Default columns;
+/// - `has_ram_read()`.
 #[derive(Debug, PartialEq)]
 struct Snapshot {
     confirm: Option<Confirm>,
