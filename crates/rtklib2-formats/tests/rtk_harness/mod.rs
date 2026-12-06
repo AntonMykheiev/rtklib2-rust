@@ -88,6 +88,13 @@ pub fn navsys_systems(mask: u32) -> Vec<System> {
 ///   (`timediff(base,rover)>-DTTOL`, 280); the index never moves back. When no base epoch is
 ///   left, the entry is `None` (C adds no base record, 298-299), also for every later epoch.
 ///
+/// Known limit: in C the base index `iobsr` starts at 0 (`src/postpos.c:67`, `1155`) and
+/// the first `dt` is taken from `obss.data[iobsr]` (286), the first record of the whole
+/// observation list, which can be a rover record. `nextobsf` then moves `iobsr` to the first
+/// base record (196-197, 298). So for the first rover epoch C can keep the first base epoch
+/// when the second one is closer. The harness starts with a normal closest search. The 20
+/// stored runs agree with the trace extract (rule 1 of `rtk_reference.rs` holds this).
+///
 /// Each list is sorted by time. The command line tool of S6 moves this rule into the
 /// library; the harness then calls it.
 pub fn pair_base_epochs(rover: &[Time], base: &[Time], interpolate: bool) -> Vec<Option<usize>> {

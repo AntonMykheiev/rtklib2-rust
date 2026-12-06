@@ -91,7 +91,10 @@ fn age_text(run: &RtkRun, index: usize) -> (String, String) {
 
 /// Rule: the age column of each of the 120 lines of `rtk_gps_kin.pos` equals the text of
 /// the `f32` difference. Information (printed, not asserted): the number of lines where the
-/// text of the `f64` difference differs (planner count: 7, the epochs of 0.005 s).
+/// text of the `f64` difference differs. 7 epochs have a rover minus base time of 0.005 s.
+/// With the time difference of the port (`Time - Time`) the `f64` value is above 0.005 on 4
+/// of them and below on 3, so the `f64` text differs on 4 lines (measured by this test,
+/// 2026-12-06). The `f32` value gives the text of the C file on all 120 lines.
 #[test]
 fn age_of_gps_kin_is_the_float_difference() {
     let run = read_rtk_run("gps_kin");
