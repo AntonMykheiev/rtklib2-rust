@@ -10,16 +10,19 @@
 //!
 //! Every sum has the loop order of the C functions `matmul`, `matmulp` and `matmulm`
 //! (`src/rtkcmn.c:1203-1334`): the sum starts at 0.0, the inner index runs up, and the
-//! result is then stored, added to or subtracted from the target. A term whose factor is
-//! exactly 0.0 is skipped: for a finite other factor it is 0.0 and does not change a sum
-//! that starts at 0.0.
+//! result is then stored, added to or subtracted from the target (`coord::sum_products`).
+//! A term whose factor is exactly 0.0 is skipped: for a finite other factor it is 0.0 and
+//! does not change a sum that starts at 0.0. Difference from C: when the other factor is
+//! infinite or NaN, C gets NaN (`0*inf`, `0*NaN`) and the port does not; this needs a `P`,
+//! `H` or `v` that is not finite.
 //!
 //! Known difference K11: the inverse of `H' P H + R` is the LU decomposition of `nalgebra`
-//! (`geometry::invert`), not `matinv`; the last bits can differ.
+//! (`geometry::invert_finite`), not `matinv`; the last bits can differ.
 
 use super::state::{StateKey, States};
+use crate::coord::sum_products;
 use crate::error::Error;
-use crate::geometry::invert;
+use crate::geometry::invert_finite;
 use alloc::vec::Vec;
 
 /// One row of the measurement: the innovation and the coefficients of the states.
@@ -59,13 +62,14 @@ impl Matrix {
     }
 }
 
-/// The inner loop of `matmul`, `matmulp` and `matmulm`: `d=0.0; for x up: d+=a(x)*b(x)`.
-/// A term with a factor that is exactly 0.0 is left out.
+/// The inner loop of `matmul`, `matmulp` and `matmulm`: the sum of `a(x)*b(x)` for `x` up
+/// from 0 (owner: `coord::sum_products`). A term with a factor that is exactly 0.0 is left
+/// out.
 fn dot(len: usize, a: impl Fn(usize) -> f64, b: impl Fn(usize) -> f64) -> f64 {
-    (0..len).fold(0.0, |d, x| {
-        let (p, q) = (a(x), b(x));
-        if p == 0.0 || q == 0.0 { d } else { d + p * q }
-    })
+    sum_products((0..len).filter_map(|t| {
+        let (p, q) = (a(t), b(t));
+        (p != 0.0 && q != 0.0).then_some(p * q)
+    }))
 }
 
 /// The measurement update of the states. C: `filter`, `src/rtkcmn.c:1479-1502`.
@@ -75,10 +79,15 @@ fn dot(len: usize, a: impl Fn(usize) -> f64, b: impl Fn(usize) -> f64) -> f64 {
 /// `R`). Only the states in [`States::filter_keys`] change, and the covariances among them.
 ///
 /// Gives [`Error::SingularMatrix`], and changes nothing, when `H' P H + R` cannot be
-/// inverted, or when its inverse has a value that is not finite (C does not test the
-/// values). C `relpos` takes the same way: it keeps neither `x` nor `P` of a failed update
-/// (`src/rtkpos.c:2106-2110`). Gives [`Error::SingularMatrix`] also when `r` does not have
-/// `m * m` values. With no measurement it does nothing.
+/// inverted, or when its inverse has a value that is not finite (known difference K11, as
+/// the single point position words it: C does not test the values, see
+/// `geometry::invert_finite`). C `relpos` takes the same way: it keeps neither `x` nor `P`
+/// of a failed update (`src/rtkpos.c:2106-2110`). Gives [`Error::SingularMatrix`] also when
+/// `r` does not have `m * m` values. With no measurement it does nothing.
+///
+/// Memory: the matrices that are alive at the same time are counted in the module doc of
+/// `rtk`; a buffer is dropped when its last reader is done, which changes no float
+/// operation.
 // Used first by RR-68 (the engine).
 #[allow(dead_code)]
 pub(crate) fn update(states: &mut States, rows: &[Measurement], r: &[f64]) -> Result<(), Error> {
@@ -103,40 +112,39 @@ pub(crate) fn update(states: &mut States, rows: &[Measurement], r: &[f64]) -> Re
             .map_or(0.0, |(_, coefficient)| *coefficient)
     });
     // F=P*H, `matmul("NN",n,m,n,P,H,F)`, line 1468
-    let f = Matrix::from_fn(n, m, |i, j| dot(n, |x| p.get(i, x), |x| h.get(x, j)));
-    // Q=R, then Q+=H'*F, `matmulp("TN",m,m,n,H,F,Q)`, lines 1466 and 1469
-    let q = Matrix::from_fn(m, m, |i, j| {
-        r[i + j * m] + dot(n, |x| h.get(x, i), |x| f.get(x, j))
-    });
-    // `matinv(Q,m)`, line 1470; the inverse has the layout of its input
-    let q_rows: Vec<f64> = (0..m)
+    let f = Matrix::from_fn(n, m, |i, j| dot(n, |t| p.get(i, t), |t| h.get(t, j)));
+    // Q=R, then Q+=H'*F, `matmulp("TN",m,m,n,H,F,Q)`, lines 1466 and 1469. Q is made row
+    // after row: the layout that `invert_finite` takes, with the element (i, j) at i*m+j.
+    let q: Vec<f64> = (0..m)
         .flat_map(|i| (0..m).map(move |j| (i, j)))
-        .map(|(i, j)| q.get(i, j))
+        .map(|(i, j)| r[i + j * m] + dot(n, |t| h.get(t, i), |t| f.get(t, j)))
         .collect();
-    let inverse = match invert(m, &q_rows) {
-        Some(inverse) if inverse.iter().all(|v| v.is_finite()) => inverse,
-        _ => return Err(Error::SingularMatrix),
-    };
-    let q_inverse = Matrix::from_fn(m, m, |i, j| inverse[i * m + j]);
+    // `matinv(Q,m)`, line 1470; the inverse has the layout of its input
+    let inverse = invert_finite(m, &q).ok_or(Error::SingularMatrix)?;
+    drop(q);
     // K=F*Q, `matmul("NN",n,m,m,F,Q,K)`, line 1471
-    let k = Matrix::from_fn(n, m, |i, j| {
-        dot(m, |x| f.get(i, x), |x| q_inverse.get(x, j))
-    });
+    let k = Matrix::from_fn(n, m, |i, j| dot(m, |t| f.get(i, t), |t| inverse[t * m + j]));
+    drop(f);
+    drop(inverse);
     // xp=x+K*v, `matmulp("NN",n,1,m,K,v,xp)`, lines 1467 and 1472
     let x_new: Vec<f64> = x
         .iter()
         .enumerate()
-        .map(|(i, xi)| xi + dot(m, |x| k.get(i, x), |x| rows[x].v))
+        .map(|(i, xi)| xi + dot(m, |t| k.get(i, t), |t| rows[t].v))
         .collect();
+    drop(x);
     // I=I-K*H', `matmulm("NT",n,n,m,K,H,I)`, line 1473
     let identity_minus = Matrix::from_fn(n, n, |i, j| {
         let one = if i == j { 1.0 } else { 0.0 };
-        one - dot(m, |x| k.get(i, x), |x| h.get(j, x))
+        one - dot(m, |t| k.get(i, t), |t| h.get(j, t))
     });
+    drop(h);
+    drop(k);
     // Pp=I*P, `matmul("NN",n,n,n,I,P,Pp)`, line 1474
     let p_new = Matrix::from_fn(n, n, |i, j| {
-        dot(n, |x| identity_minus.get(i, x), |x| p.get(x, j))
+        dot(n, |t| identity_minus.get(i, t), |t| p.get(t, j))
     });
+    drop(identity_minus);
     // copy back, lines 1497-1500
     for (key, value) in keys.iter().zip(&x_new) {
         states.set_value(*key, *value);
@@ -276,5 +284,31 @@ mod tests {
             update(&mut empty, &[row(1.0, &[])], &[0.0]),
             Err(Error::SingularMatrix)
         );
+    }
+
+    /// K11: an inverse that is not finite is an error, and nothing changes. No state is
+    /// used and `R = 2.8e-309` (a subnormal), whose inverse overflows to infinity.
+    #[test]
+    fn an_inverse_that_is_not_finite_leaves_the_states_unchanged() {
+        let mut s = States::new();
+        s.init(key(0), 0.0, 9.0);
+        let before = s.clone();
+        let tiny = f64::MIN_POSITIVE / 8.0;
+        assert_eq!(
+            update(&mut s, &[row(1.0, &[(key(0), 1.0)])], &[tiny]),
+            Err(Error::SingularMatrix)
+        );
+        assert_eq!(s, before);
+    }
+
+    /// A key that is given twice in a row counts once, with the last value (the doc of
+    /// `Measurement::h`). The result is the one of `one_state_and_one_measurement`, where
+    /// the coefficient is 1; with the first value 5 it would be another.
+    #[test]
+    fn a_key_given_twice_uses_the_last_value() {
+        let mut s = States::new();
+        s.init(key(0), 1.0, 4.0);
+        update(&mut s, &[row(2.0, &[(key(0), 5.0), (key(0), 1.0)])], &[4.0]).unwrap();
+        assert_eq!((s.value(key(0)), s.variance(key(0))), (2.0, 2.0));
     }
 }
