@@ -25,6 +25,7 @@ use rtklib2_core::Error;
 use rtklib2_core::ephemeris::Navigation;
 use rtklib2_core::obs::ObsEpoch;
 use rtklib2_core::sat::{Satellite, System};
+use rtklib2_core::signal::Code;
 use rtklib2_core::spp::{Solution, Spp, SppOptions};
 use rtklib2_formats::rinex::{read_nav_file, read_obs_file};
 use std::sync::OnceLock;
@@ -153,15 +154,11 @@ fn compare_velocity(
             continue;
         };
         compared.largest.add(index, &difference);
-        // The values after rounding to 5 decimals (half away from zero; a tie is not
-        // expected): none is more than one print step from the printed value (the bound).
+        // Information only (the rule is `VELOCITY_BOUND`): the values that are one print step
+        // away from the printed value after rounding to 5 decimals.
         let steps = rounding_steps(solution, velocity).expect("a velocity");
-        for (axis, (count, step)) in compared.one_step.iter_mut().zip(steps).enumerate() {
-            assert!(
-                step <= 1,
-                "{name}: epoch {index}: axis {axis}: {step} print steps"
-            );
-            *count += step;
+        for (count, step) in compared.one_step.iter_mut().zip(steps) {
+            *count += usize::from(step == 1);
         }
         for (axis, value) in difference.velocity.iter().enumerate() {
             assert!(
@@ -237,4 +234,99 @@ fn the_velocity_with_raim_agrees_with_c() {
     }
     assert_eq!(excluded, RAIM_EPOCHS);
     compare_velocity("spp_raim_vel_fault.pos", &results, &lines, &earlier);
+}
+
+/// The error that the Doppler of the other code gets (Hz): 1000 Hz is about 190 m/s at the GPS
+/// L1 frequency, so a use of it moves the velocity far above any bound of this file.
+const OTHER_CODE_DOPPLER_OFFSET_HZ: f64 = 1000.0;
+
+/// A solution of the first epoch of the clean hour with a fresh engine (the start is the
+/// origin, as in C).
+fn solve_first_epoch(epoch: &ObsEpoch) -> Solution {
+    let mut options = SppOptions::default();
+    options.systems = SYSTEMS.to_vec();
+    Spp::new(options).solve(epoch, nav()).expect("a solution")
+}
+
+/// W1: the Doppler of a record is the one of the code that the code selection of the epoch
+/// gives (`SatObs::doppler`, C `src/rinex.c:1034-1036`; O1 of `obs.rs`), also in the engine:
+/// `Spp::solve` passes the selection of the epoch. A record whose selected code has a
+/// pseudorange and no Doppler, and whose other code of the frequency index 0 has a Doppler
+/// that is far off, gives no row. The expected velocity is the one of the same epoch without
+/// any Doppler of that record.
+#[test]
+fn a_doppler_of_another_code_than_the_selected_one_is_not_used() {
+    let epoch = &clean_epochs()[0];
+    let selection = epoch.code_selection.as_ref().expect("a code selection");
+    let selected = selection.code(System::Gps, 0).expect("a selected code");
+    let other = Code::L1W;
+    // Premises: the other code is another code of the index 0 of GPS.
+    assert_ne!(selected, other);
+    assert_eq!(other.frequency_index(System::Gps), Some(0));
+    // The epoch without the Doppler of the selected code of one record.
+    let without_doppler = |index: usize| {
+        let mut without = epoch.clone();
+        for signal in &mut without.satellites[index].signals {
+            if signal.code == selected {
+                signal.doppler = None;
+            }
+        }
+        without
+    };
+    // The record: a GPS satellite whose selected code has a pseudorange and a Doppler, whose
+    // other code has no Doppler, and that the velocity uses (without its Doppler the velocity
+    // changes).
+    let full = solve_first_epoch(epoch);
+    let index = (0..epoch.satellites.len())
+        .find(|&index| {
+            let sat = &epoch.satellites[index];
+            sat.satellite.system() == System::Gps
+                && sat
+                    .signals
+                    .iter()
+                    .all(|signal| signal.code != other || signal.doppler.is_none())
+                && sat.signals.iter().any(|signal| {
+                    signal.code == selected
+                        && signal.pseudorange.is_some()
+                        && signal.doppler.is_some()
+                })
+                && solve_first_epoch(&without_doppler(index)).velocity != full.velocity
+        })
+        .expect("a GPS record that the velocity uses");
+    let original = epoch.satellites[index]
+        .signals
+        .iter()
+        .find(|signal| signal.code == selected)
+        .and_then(|signal| signal.doppler)
+        .expect("a Doppler");
+    let without = without_doppler(index);
+    // The same epoch with a far-off Doppler of the other code and none of the selected code.
+    let mut with_other = without.clone();
+    let far_off = original + OTHER_CODE_DOPPLER_OFFSET_HZ;
+    let signals = &mut with_other.satellites[index].signals;
+    if let Some(signal) = signals.iter_mut().find(|signal| signal.code == other) {
+        signal.doppler = Some(far_off);
+    } else {
+        let mut extra = signals[0].clone();
+        extra.code = other;
+        extra.pseudorange = None;
+        extra.phase = None;
+        extra.doppler = Some(far_off);
+        signals.push(extra);
+    }
+    // Premises: with the selection the record has no Doppler; without it the far-off value.
+    let record = &with_other.satellites[index];
+    assert_eq!(record.doppler(0, Some(selection)), None);
+    assert_eq!(record.doppler(0, None), Some((other, far_off)));
+    assert!(record.pseudorange(0, Some(selection)).is_some());
+    // Premise: the position uses the record in all three runs (the same count); the velocity
+    // uses it in the first (chosen above).
+    let removed = solve_first_epoch(&without);
+    let extra_code = solve_first_epoch(&with_other);
+    assert_eq!(full.satellites, removed.satellites);
+    assert_eq!(full.satellites, extra_code.satellites);
+    assert!(full.velocity.is_some() && removed.velocity.is_some());
+    assert_ne!(full.velocity, removed.velocity);
+    // The far-off Doppler of the other code is not used.
+    assert_eq!(extra_code.velocity, removed.velocity);
 }

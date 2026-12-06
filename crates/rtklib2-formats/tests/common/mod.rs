@@ -828,23 +828,29 @@ pub fn read_raim_trace_extract(name: &str) -> Vec<RaimEpochBlock> {
 // made with `out-outvel=on` (task RR-56). The columns are in `testdata/reference/commands.txt`,
 // section 9, run `spp_vel_str1`, and section 12.
 
+/// One print step of the velocity columns of the `.pos` file (m/s): 5 decimals. C: the format
+/// `%10.5f` of the three velocities in `outpos`, `src/solution.c:1269`.
+pub const VELOCITY_PRINT_STEP: f64 = 1e-5;
+
+/// Float margin that is added to a bound of the velocity columns (m/s).
+const VELOCITY_FLOAT_MARGIN: f64 = 1e-9;
+
 /// Bound of one east, north or up component of the velocity (m/s): one print step of the
-/// `.pos` file, 1e-5 m/s (`%10.5f`), as `DEVIATION_BOUND`; 1e-9 is a float margin. Half a step
-/// is not enough because of the known difference K14: the satellite velocity is a difference
-/// over 1 ms, so a last-bit difference of a satellite position is about 1000 times larger
-/// there. Measured on the stored hour (`spp_vel_str1.pos`), the largest differences are
-/// 5.132e-6 (north, epoch 45), 4.980e-6 (east, epoch 13) and 5.047e-6 m/s (up, epoch 42).
-/// Rounded to 5 decimals, 357 of the 360 values equal the printed C value and 3 are one print
-/// step away (none more); all 60 values of the RAIM run equal it. The means show no bias.
-/// Not proven directly: the satellite velocities of C are in no stored output. `untested` on
-/// other data.
-pub const VELOCITY_BOUND: f64 = 1e-5 + 1e-9;
+/// `.pos` file, as `DEVIATION_BOUND`, and a float margin. Half a step is not enough because of
+/// the known difference K14: the satellite velocity is a difference over 1 ms, so a last-bit
+/// difference of a satellite position is divided by 1 ms there. Measured on the stored
+/// hour (`spp_vel_str1.pos`), the largest differences are 5.132e-6 (north, epoch 45), 4.980e-6
+/// (east, epoch 13) and 5.047e-6 m/s (up, epoch 42). Rounded to 5 decimals, 357 of the 360
+/// values equal the printed C value and 3 are one print step away (none more); all 60 values
+/// of the RAIM run equal it. Not proven directly: the satellite velocities of C are in no
+/// stored output. `untested` on other data.
+pub const VELOCITY_BOUND: f64 = VELOCITY_PRINT_STEP + VELOCITY_FLOAT_MARGIN;
 
 /// Start value of the bound of a standard deviation of the velocity (m/s): one print step,
 /// 1e-5 m/s (`%9.5f` and `%8.5f`), as `DEVIATION_BOUND` for the position; the margin covers
 /// the `float` storage of C (K10 extended). The measured largest difference is 5.006e-6 m/s
 /// (`sdvne`, epoch 14 of the stored hour). `untested` on other data.
-pub const VELOCITY_DEVIATION_BOUND: f64 = 1e-5 + 1e-9;
+pub const VELOCITY_DEVIATION_BOUND: f64 = VELOCITY_PRINT_STEP + VELOCITY_FLOAT_MARGIN;
 
 /// Number of velocity columns after the 15 fields of a solution line.
 const VELOCITY_COLUMNS: usize = 9;
@@ -998,21 +1004,21 @@ impl VelocityLargest {
     }
 }
 
-/// Counts, for each of north, east and up, the values of a solution whose rounding to 5
-/// decimals differs from the printed C value by one print step, and the values that differ by
-/// more than one. The rounding is half away from zero, as C `%10.5f` of a double does for
-/// these sizes; a tie is not expected. `None` when the solution has no velocity. The count is
-/// information, not a rule: the rule is `VELOCITY_BOUND`.
+/// For one solution, the number of print steps between the velocity rounded to 5 decimals and
+/// the printed C value, for north, east and up. The rounding is half away from zero, as C
+/// `%10.5f` of a double does for these sizes; a tie is not expected. `None` when the solution
+/// has no velocity. The result is information for the tester, not a rule: the rule is
+/// `VELOCITY_BOUND`.
 pub fn rounding_steps(solution: &Solution, line: &VelocityLine) -> Option<[usize; 3]> {
-    const PRINT_STEP: f64 = 1e-5;
     let [east, north, up] = solution.velocity_enu()?;
     let mut steps = [0; 3];
     for (out, (got, printed)) in steps
         .iter_mut()
         .zip([north, east, up].iter().zip([line.vn, line.ve, line.vu]))
     {
-        let rounded = (got * 1e5).round() / 1e5;
-        *out = ((rounded - printed).abs() / PRINT_STEP).round() as usize;
+        let rounded = (got / VELOCITY_PRINT_STEP).round();
+        let wanted = (printed / VELOCITY_PRINT_STEP).round();
+        *out = (rounded - wanted).abs() as usize;
     }
     Some(steps)
 }
