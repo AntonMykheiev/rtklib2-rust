@@ -19,7 +19,7 @@ use local_record::{
     LOCAL_FOLDER_PREFIX, LOCAL_RECORD, LocalRecord, RECORD_SYSTEM_ORDER, RECORD_SYSTEMS,
     ZEDF9P_20261205, ZEDF9P_20261205_COUNTS, data_set_files, local_file, quiet_panics,
     read_local_record, rinex2_gnav_relative, rinex2_nav_relative, rinex2_obs_relative,
-    spp_gps_pos_relative, ubx_log_relative,
+    rinex3_nav_relative, spp_gps_pos_relative, ubx_log_relative,
 };
 use rtklib2_core::Error;
 use rtklib2_core::ephemeris::{GroupDelay, Navigation, ura_index};
@@ -553,6 +553,161 @@ fn local_glonass_records() {
         same_gnav_value(eph.velocity[2] / M_TO_KM, vel_z);
         same_gnav_value(eph.acceleration[2] / M_TO_KM, acc_z);
         same_gnav_value(f64::from(eph.age), age);
+    }
+}
+
+/// Checks one value of a Galileo record: `|x - p| <= 0.51 * 10^(E-12)` as `same_nav_value`
+/// does. It has its own text and its own `#[track_caller]` line for each value that the
+/// caller names. The text holds no data.
+#[track_caller]
+fn same_galileo_value(x: f64, p: &NavValue) {
+    assert!(
+        convbin::nav_value_matches(x, p, convbin::NAV_DIGITS),
+        "E2 a value of the record"
+    );
+}
+
+/// Rules E0 to E2 (RR-31): the Galileo ephemerides that the SFRBX decoder gives, against the
+/// `E` records of the 3.04 navigation file of run 2 and against the record. The k-th Galileo
+/// event of the log pairs with the k-th `E` record of the file: both make a record at each
+/// new ephemeris, in log order, and the 3.04 file holds all systems in one file
+/// (`src/convrnx.c:1100-1171`).
+///
+/// E0 are the premises of the pairing. E0B and E0C: C decodes Galileo pages from the F/NAV
+/// frames (`sigId` 3) and from UBX-TRK-SFRBX, and the library does not, so the log must hold
+/// none of them. E1B to E1D check the parser and the file against the record script (both
+/// count the same body lines); only E1E (the events equal the parsed `E` records) and E2 check
+/// the decoder. E2 the satellite, the time of clock and the 29 values of template
+/// (h) (`src/rinex.c:2815-2893`).
+#[test]
+#[ignore = "local data (Q3)"]
+fn local_galileo_records() {
+    quiet_panics();
+    let folder = common::local_testdata_dir();
+    let record_file = local_file(&folder, LOCAL_RECORD);
+    let record = read_local_record(&record_file, ZEDF9P_20261205, &ZEDF9P_20261205_COUNTS);
+    let log_file = local_file(&folder, &ubx_log_relative(ZEDF9P_20261205));
+    let nav_file = local_file(&folder, &rinex3_nav_relative(ZEDF9P_20261205));
+    let log_bytes = std::fs::read(log_file);
+    assert!(log_bytes.is_ok(), "E0 the log can be read");
+    let log_bytes = log_bytes.unwrap_or_default();
+    let log = convbin::decode_ubx_log(&log_bytes);
+    let premises = convbin::galileo_premises(&log_bytes);
+    let nav = convbin::read_nav_304(&nav_file);
+    let events = log.galileo_ephemerides();
+
+    // E0 premises.
+    assert!(!log.epochs.is_empty(), "E0A the log has no epoch");
+    assert!(premises.fnav_pages == 0, "E0B the log has an F/NAV page");
+    assert!(
+        premises.trk_sfrbx_frames == 0,
+        "E0C the log has a TRK-SFRBX frame"
+    );
+
+    // E1B to E1D check the parser and the file against the record script (both count the
+    // same body lines); E1E and E2 check the decoder.
+    assert!(record.count("N08")[2] > 0, "E1A the file has no E record");
+    assert!(
+        as_record_count(nav.galileo.len()) == record.count("N08")[2],
+        "E1B the number of E records"
+    );
+    for (index, letter) in convbin::NAV_304_LETTERS.iter().enumerate() {
+        if *letter == 'E' {
+            continue;
+        }
+        let parsed = nav.letters.iter().filter(|found| *found == letter).count();
+        assert!(
+            as_record_count(parsed) == record.count("N08")[index],
+            "E1C the number of records of another letter"
+        );
+    }
+    assert!(
+        as_record_count(nav.letters.len()) == record.count("N16")[2],
+        "E1D the number of records of the file"
+    );
+    assert!(
+        nav.galileo.len() == events.len(),
+        "E1E the number of ephemeris events"
+    );
+
+    for (eph, rec) in events.iter().zip(&nav.galileo) {
+        // E2 the satellite and the time of clock (GPS time in the file).
+        assert!(eph.satellite.prn() == rec.prn, "E2 the PRN of the record");
+        let toc = Time::from_calendar(rec.toc);
+        assert!(toc.is_ok(), "E2 the toc of the record is not a time");
+        let toc_difference = eph.toc - toc.unwrap_or(eph.toc);
+        assert!(
+            toc_difference.abs() <= convbin::print_bound(convbin::NAV_304_SECOND_DECIMALS),
+            "E2 the toc"
+        );
+
+        // E2 the 29 values in the order of template (h).
+        let [
+            f0,
+            f1,
+            f2,
+            iode,
+            crs,
+            deln,
+            m0,
+            cuc,
+            e,
+            cus,
+            sqrt_a,
+            toes,
+            cic,
+            omg0,
+            cis,
+            i0,
+            crc,
+            omg,
+            omgd,
+            idot,
+            code,
+            week,
+            spare_1,
+            sisa,
+            svh,
+            bgd_e5a,
+            bgd_e5b,
+            ttr,
+            spare_2,
+        ] = rec.values.as_slice()
+        else {
+            panic!("E2 the record has 29 values");
+        };
+        let GroupDelay::Galileo { e1_e5a, e1_e5b } = eph.group_delay else {
+            panic!("E2 the group delay is a Galileo one");
+        };
+        same_galileo_value(eph.f0, f0);
+        same_galileo_value(eph.f1, f1);
+        same_galileo_value(eph.f2, f2);
+        same_galileo_value(f64::from(eph.iode), iode);
+        same_galileo_value(eph.crs, crs);
+        same_galileo_value(eph.deln, deln);
+        same_galileo_value(eph.m0, m0);
+        same_galileo_value(eph.cuc, cuc);
+        same_galileo_value(eph.e, e);
+        same_galileo_value(eph.cus, cus);
+        same_galileo_value(eph.a.sqrt(), sqrt_a);
+        same_galileo_value(eph.toes, toes);
+        same_galileo_value(eph.cic, cic);
+        same_galileo_value(eph.omg0, omg0);
+        same_galileo_value(eph.cis, cis);
+        same_galileo_value(eph.i0, i0);
+        same_galileo_value(eph.crc, crc);
+        same_galileo_value(eph.omg, omg);
+        same_galileo_value(eph.omgd, omgd);
+        same_galileo_value(eph.idot, idot);
+        same_galileo_value(f64::from(eph.code), code);
+        same_galileo_value(f64::from(eph.week), week);
+        same_galileo_value(0.0, spare_1);
+        same_galileo_value(convbin::sisa_value(eph.sva), sisa);
+        same_galileo_value(f64::from(eph.svh), svh);
+        same_galileo_value(e1_e5a, bgd_e5a);
+        same_galileo_value(e1_e5b, bgd_e5b);
+        same_galileo_value(convbin::ttr_value(eph.ttr, eph.week), ttr);
+        same_galileo_value(0.0, spare_2);
     }
 }
 

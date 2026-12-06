@@ -26,7 +26,9 @@
 //! The source of every bit position, scale factor and time rule is the C code at the
 //! reference commit. The GLONASS interface control document, edition 5.1 (2008), Table
 //! 4.5 (scale factors), Table 4.6 (the bits of the strings) and Table 4.13 (the Hamming
-//! code), agrees with it for every field: the planner and the reviewer of task RR-30 compared them with the C lines, and the implementer compared the layout of the test encoder with the pages of the PDF (see the test module). The
+//! code), agrees with it for every field: the planner and the reviewer of task RR-30
+//! compared them with the C lines, and the implementer compared the layout of the test
+//! encoder with the pages of the PDF (see the test module). The
 //! u-blox document UBX-22008968 R01 (3.17.9.1) does not describe the layout of the
 //! words or the frame id: C is the only source for them.
 //!
@@ -385,8 +387,8 @@ fn decode_ephemeris(strings: &[u8; STORED_STRINGS_BYTES], time: Time) -> Option<
     let acc_z = c.sign_magnitude(5)? * SCALE_ACC * KM_TO_M;
     let pos_z = c.sign_magnitude(27)? * SCALE_POS * KM_TO_M;
     c.skip(4);
-    // String 4, `src/rcvraw.c:939-947`. The day number NT (11 bits, `src/rcvraw.c:945`) is read by C and
-    // not used.
+    // String 4, `src/rcvraw.c:939-947`. The day number NT (11 bits, `src/rcvraw.c:945`) is read
+    // by C and not used.
     let frn4 = c.unsigned(4)?;
     let taun = c.sign_magnitude(22)? * SCALE_ACC;
     let dtaun = c.sign_magnitude(5)? * SCALE_ACC;

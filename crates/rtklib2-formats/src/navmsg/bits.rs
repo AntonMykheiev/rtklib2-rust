@@ -3,11 +3,12 @@
 //! Bit fields of a byte buffer, most significant bit first.
 //!
 //! The functions are the owner of the bit access of all navigation message decoders
-//! (GPS LNAV and GLONASS now, RTCM 3 later). They port `getbitu` (`src/rtkcmn.c:848`),
-//! `getbits` (`src/rtkcmn.c:855`), `setbitu` (`src/rtkcmn.c:869`) and the
-//! sign-magnitude reader `getbitg` (`src/rcvraw.c:110-114`) of the reference commit. It
-//! also owns the exact power of two `p2_neg` and the moving reader `Cursor` that the
-//! decoders use for the index `i` of the C code.
+//! (GPS LNAV, GLONASS and Galileo I/NAV now, RTCM 3 later). They port `getbitu`
+//! (`src/rtkcmn.c:848`), `getbits` (`src/rtkcmn.c:855`), `setbitu` (`src/rtkcmn.c:869`) and
+//! the sign-magnitude reader `getbitg` (`src/rcvraw.c:110-114`) of the reference commit. It
+//! also owns the exact power of two `p2_neg`, the moving reader `Cursor` that the decoders
+//! use for the index `i` of the C code, the CRC-24Q `crc24q` (`src/rtkcmn.c:912-921`), the
+//! constant `SC2RAD` and the week rule `week_of_toe`, which more than one decoder needs.
 //!
 //! Known difference from C: the C functions read and write outside the buffer when
 //! the position is too large and take `int` arguments; these functions give `None`
@@ -125,6 +126,97 @@ impl<'a> Cursor<'a> {
     pub(crate) fn skip(&mut self, len: usize) {
         self.pos += len;
     }
+}
+
+/// Number of semi-circles to radians: the value of pi of the GPS interface document
+/// (IS-GPS) and of the Galileo OS SIS ICD, issue 2.1, Table 66 (page 55). C: `SC2RAD`,
+/// `src/rtklib.h:90` (the same value, 3.1415926535898).
+#[allow(
+    clippy::approx_constant,
+    reason = "the value is the pi of the interface documents that C SC2RAD uses \
+              (src/rtklib.h:90), not core::f64::consts::PI"
+)]
+pub(crate) const SC2RAD: f64 = 3.1415926535898;
+
+/// Half a week (s). C: `302400.0`, `src/rcvraw.c:1086-1087` (GPS) and `src/rcvraw.c:331-332`
+/// (Galileo).
+const HALF_WEEK_S: f64 = 302400.0;
+
+/// The week of `toe` for a message that has the week `week` and the time of week `tow`
+/// (s): `week` plus 1 when `toes` is more than half a week before `tow`, `week` minus 1
+/// when it is more than half a week after, else `week`.
+///
+/// C: `src/rcvraw.c:1086-1087` for GPS (`toes<tow-302400.0` gives `week++`, `toes>tow+302400.0`
+/// gives `week--`). Galileo has the same rule in another form (`src/rcvraw.c:330-332`): C
+/// takes `tt=timediff(gst2time(week,toes),ttr)` of two times of one week, and `tt>302400.0`
+/// gives `week--`, `tt<-302400.0` gives `week++`. Both `toes` (the raw value times 60) and
+/// `tow` (20 bits) are whole seconds, so `tt` is exact and `tt>302400.0` is
+/// `toes>tow+302400.0`: one rule serves both. The limits are not part of the change (`>` and
+/// `<`, as C).
+///
+/// BeiDou has the opposite rule (`src/rcvraw.c:615-616`, `803-804`) and must not use this
+/// function.
+pub(crate) fn week_of_toe(week: i64, tow: f64, toes: f64) -> i64 {
+    if toes < tow - HALF_WEEK_S {
+        week + 1
+    } else if toes > tow + HALF_WEEK_S {
+        week - 1
+    } else {
+        week
+    }
+}
+
+/// The generator polynomial of the CRC-24Q with the bit of X^24: `0x1864CFB`. C:
+/// `POLYCRC24Q`, `src/rtkcmn.c:162`. It is G(X) = (1+X)P(X) of the Galileo OS SIS ICD,
+/// issue 2.1, section 5.1.9.4 (page 65), Eq. 24 and 25, with
+/// P(X) = X^23 + X^17 + X^13 + X^12 + X^11 + X^9 + X^8 + X^7 + X^5 + X^3 + 1.
+const POLY_CRC24Q: u32 = 0x186_4CFB;
+
+/// The 24 bits of a CRC-24Q.
+const CRC24Q_MASK: u32 = 0xFF_FFFF;
+
+/// Number of bits of a CRC-24Q.
+const CRC24Q_BITS: u32 = 24;
+
+/// Number of entries of the table of the CRC (one for each value of a byte).
+const CRC24Q_TABLE_SIZE: usize = 1 << BYTE_BITS;
+
+/// The table of the CRC-24Q made at compile time from [`POLY_CRC24Q`]. Entry `i` is the CRC
+/// of the one byte `i` (C: `tbl_CRC24Q`, `src/rtkcmn.c:316`, the same 256 values).
+const CRC24Q_TABLE: [u32; CRC24Q_TABLE_SIZE] = {
+    let mut table = [0_u32; CRC24Q_TABLE_SIZE];
+    let mut index = 0;
+    while index < CRC24Q_TABLE_SIZE {
+        let mut crc = (index as u32) << (CRC24Q_BITS - BYTE_BITS as u32);
+        let mut bit = 0;
+        while bit < BYTE_BITS {
+            crc <<= 1;
+            if crc >> CRC24Q_BITS & 1 == 1 {
+                crc ^= POLY_CRC24Q;
+            }
+            bit += 1;
+        }
+        table[index] = crc & CRC24Q_MASK;
+        index += 1;
+    }
+    table
+};
+
+/// The CRC-24Q of `data`: start value 0, the most significant bit first, no reflection, no
+/// final XOR.
+///
+/// C: `rtk_crc24q`, `src/rtkcmn.c:912-921`. This is the CRC-24/LTE-A of the CRC catalogue
+/// (https://reveng.sourceforge.io/crc-catalogue/17plus.htm#crc.cat.crc-24-lte-a): its check
+/// value for the text `123456789` is `0xCDE703`. Galileo I/NAV (ICD 5.1.9.4) and RTCM 3
+/// use it. Zero bytes before the data do not change the result, because the start value
+/// is 0.
+pub(crate) fn crc24q(data: &[u8]) -> u32 {
+    let mut crc = 0_u32;
+    for byte in data {
+        let index = (crc >> (CRC24Q_BITS - BYTE_BITS as u32)) ^ u32::from(*byte);
+        crc = (crc << BYTE_BITS) & CRC24Q_MASK ^ CRC24Q_TABLE[index as usize];
+    }
+    crc
 }
 
 /// Writes the low `len` bits of `data` at the bit position `pos`.
@@ -425,8 +517,9 @@ mod tests {
         // bits 13..16: 1, 1, 0 (end of byte 1) and 1 (first bit of byte 2): 1101, the sign
         // 1 and the size 0b101, so -5
         assert_eq!(c.sign_magnitude(4), Some(-5.0));
-        // the next field starts at bit 17
-        assert_eq!(c.unsigned(2), Some(0b11));
+        // the next field starts at bit 17: bits 17 to 19 are 1, 1, 1 (7); bits 13 to 15
+        // would give 1, 1, 0 (6)
+        assert_eq!(c.unsigned(3), Some(0b111));
         // a field that is not inside the buffer gives None
         let mut c = Cursor::at(&BUFF, 79);
         assert_eq!(c.unsigned(2), None);
@@ -472,5 +565,108 @@ mod tests {
             set_bitu(&mut buff, pos, len, data).unwrap();
             assert_eq!(get_bitu(&buff, pos, len), Some(data));
         }
+    }
+    /// The text and the check value of the CRC catalogue entry CRC-24/LTE-A
+    /// (https://reveng.sourceforge.io/crc-catalogue/17plus.htm#crc.cat.crc-24-lte-a:
+    /// width=24 poly=0x864cfb init=0 refin=false refout=false xorout=0 check=0xcde703
+    /// residue=0).
+    const CATALOGUE_TEXT: &[u8] = b"123456789";
+    const CATALOGUE_CHECK: u32 = 0xCD_E703;
+
+    #[test]
+    fn crc24q_has_the_check_value_of_the_catalogue() {
+        assert_eq!(crc24q(CATALOGUE_TEXT), CATALOGUE_CHECK);
+        assert_eq!(crc24q(&[]), 0);
+    }
+
+    /// The residue of the catalogue: the data followed by its CRC (3 bytes, most
+    /// significant byte first) gives 0.
+    #[test]
+    fn crc24q_of_data_and_its_crc_is_zero() {
+        let mut framed = CATALOGUE_TEXT.to_vec();
+        framed.extend_from_slice(&CATALOGUE_CHECK.to_be_bytes()[1..]);
+        assert_eq!(crc24q(&framed), 0);
+        // one flipped bit makes the CRC non-zero
+        framed[3] ^= 0x10;
+        assert_ne!(crc24q(&framed), 0);
+    }
+
+    /// Zero bytes before the data do not change the CRC (start value 0): the 4 pad bits of
+    /// C `decode_inav` (`src/rcv/ublox.c:954-956`) change nothing.
+    #[test]
+    fn crc24q_ignores_zero_bytes_before_the_data() {
+        let mut padded = vec![0_u8; 3];
+        padded.extend_from_slice(CATALOGUE_TEXT);
+        assert_eq!(crc24q(&padded), CATALOGUE_CHECK);
+    }
+
+    /// The exponents of P(X) of the Galileo OS SIS ICD, issue 2.1, Eq. 25 (page 65).
+    const ICD_P_EXPONENTS: [u32; 11] = [23, 17, 13, 12, 11, 9, 8, 7, 5, 3, 0];
+
+    /// G(X) = (1+X)P(X) (ICD Eq. 24) as a number: the product over GF(2) is `P ^ (P << 1)`.
+    fn icd_generator() -> u32 {
+        let p = ICD_P_EXPONENTS.iter().fold(0_u32, |sum, e| sum | 1 << e);
+        p ^ (p << 1)
+    }
+
+    #[test]
+    fn crc24q_polynomial_is_the_product_of_the_icd() {
+        assert_eq!(POLY_CRC24Q, icd_generator());
+    }
+
+    /// The remainder of m(X) X^24 divided by G(X) (ICD 5.1.9.4), by the long division bit
+    /// by bit, for the bytes of `data` (most significant bit first).
+    fn icd_remainder(data: &[u8]) -> u32 {
+        let generator = icd_generator();
+        let mut remainder = 0_u32;
+        for byte in data {
+            for shift in (0..8).rev() {
+                let feedback = (remainder >> 23 & 1) ^ u32::from(byte >> shift & 1);
+                remainder = remainder << 1 & 0xFF_FFFF;
+                if feedback == 1 {
+                    remainder ^= generator & 0xFF_FFFF;
+                }
+            }
+        }
+        remainder
+    }
+
+    /// The table version equals the long division for all byte values, in different
+    /// positions of a message.
+    #[test]
+    fn crc24q_equals_the_long_division_of_the_icd() {
+        let all: Vec<u8> = (0..=u8::MAX).collect();
+        assert_eq!(crc24q(&all), icd_remainder(&all));
+        let reversed: Vec<u8> = all.iter().rev().copied().collect();
+        assert_eq!(crc24q(&reversed), icd_remainder(&reversed));
+        for byte in all {
+            assert_eq!(crc24q(&[byte]), icd_remainder(&[byte]));
+            assert_eq!(crc24q(&[byte, 0x5a]), icd_remainder(&[byte, 0x5a]));
+        }
+    }
+
+    /// Half a week in s, by hand: 3.5 days of 24 hours of 3600 s.
+    const HALF_WEEK_BY_HAND: f64 = 84.0 * 3600.0;
+
+    /// The five cases of the record of RR-31 (T1 to T5), on plain numbers. C uses `<` and
+    /// `>` (`src/rcvraw.c:1086-1087`, `src/rcvraw.c:330-332`), so the limits themselves
+    /// do not change the week.
+    #[test]
+    fn week_of_toe_changes_the_week_beyond_half_a_week() {
+        let week = 7;
+        // T1: `toes` a little after `tow`, and a little before it
+        assert_eq!(week_of_toe(week, 5000.0, 6000.0), week);
+        assert_eq!(week_of_toe(week, 6000.0, 5000.0), week);
+        // T2: `toes - tow` below -302400: `toe` is in the next week
+        assert_eq!(week_of_toe(week, 393_216.0, 6000.0), week + 1);
+        // T3: `toes - tow` above 302400: `toe` is in the week before
+        assert_eq!(week_of_toe(week, 131_072.0, 540_000.0), week - 1);
+        // T4 and T5: exactly the limit gives no change
+        assert_eq!(week_of_toe(week, 0.0, HALF_WEEK_BY_HAND), week);
+        assert_eq!(week_of_toe(week, HALF_WEEK_BY_HAND, 0.0), week);
+        // one second beyond the limit changes the week
+        assert_eq!(week_of_toe(week, 0.0, HALF_WEEK_BY_HAND + 1.0), week - 1);
+        assert_eq!(week_of_toe(week, HALF_WEEK_BY_HAND + 1.0, 0.0), week + 1);
+        assert_eq!(HALF_WEEK_S, HALF_WEEK_BY_HAND);
     }
 }

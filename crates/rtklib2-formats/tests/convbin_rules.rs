@@ -1,6 +1,7 @@
 //! CI tests of the C rules of convbin and of the parsers of the 2.11 observation file, of
-//! the 2.11 GPS navigation file and of the 2.11 GLONASS navigation file
-//! (`tests/convbin/mod.rs`, task RR-29, stages 2 and 3, and task RR-30).
+//! the 2.11 GPS navigation file, of the 2.11 GLONASS navigation file and of the Galileo
+//! records of the 3.04 navigation file (`tests/convbin/mod.rs`, task RR-29, stages 2 and 3,
+//! task RR-30 and task RR-31).
 //! They use made-up data that each test builds and never read the local test data
 //! folder.
 //!
@@ -15,8 +16,9 @@ mod convbin;
 use common::PosLine;
 use convbin::{
     DTTOL, GNAV_RECORD_VALUES, SppCounts, SppRule, WrittenSat, compare_spp_run, epochs_apart,
-    gps_index0_is_l1c, round_ephemeris, round_epoch_time, round_klobuchar, round_obs_value,
-    run_spp, same_solution_time, spp_epoch, unique_gps_toe,
+    galileo_premises, gps_index0_is_l1c, parse_nav_304, round_ephemeris, round_epoch_time,
+    round_klobuchar, round_obs_value, run_spp, same_solution_time, sisa_value, spp_epoch,
+    unique_gps_toe,
 };
 use convbin::{
     ION_DIGITS, MAXOBS, NAV_DIGITS, NFREQ, NavValue, RINEX_VERSION, SECOND_DECIMALS, SLOTS, TTOL,
@@ -1987,6 +1989,366 @@ fn glonass_ephemerides_keeps_the_glonass_events_in_log_order() {
     assert_eq!(found, [&made_up_glonass(), &second]);
     // the GPS list holds only the GPS event
     assert_eq!(log.gps_ephemerides().len(), 1);
+}
+
+// ---------------------------------------------------------------------------------
+// parse_nav_304, sisa_value, galileo_ephemerides, galileo_premises (task RR-31)
+// ---------------------------------------------------------------------------------
+
+/// The 29 values of a made-up Galileo record in the order of template (h): `0.125 * (k + 1)`
+/// for k = 0 to 28, all exact in binary and in 12 digits. The value 4 is negative.
+fn e_values() -> Vec<f64> {
+    (0..29)
+        .map(|k| 0.125 * f64::from(k + 1) * if k == 4 { -1.0 } else { 1.0 })
+        .collect()
+}
+
+/// A record of the 3.04 file (template (h), `src/rinex.c:2799-2893`): line 1 is the code
+/// (`%-3s`), a blank, the time of clock (19 columns) and 3 values; the other lines are 4
+/// blanks and the values of `per_line`. Each value is the text of `c_nav_text`.
+fn nav304_record(code: &str, toc: &str, values: &[f64], per_line: &[usize]) -> Vec<String> {
+    assert_eq!(values.len(), per_line.iter().sum::<usize>());
+    let mut values = values.iter();
+    per_line
+        .iter()
+        .enumerate()
+        .map(|(line, count)| {
+            let mut text = if line == 0 {
+                format!("{code} {toc}")
+            } else {
+                "    ".to_string()
+            };
+            for value in values.by_ref().take(*count) {
+                text += &c_nav_text(*value, NAV_DIGITS);
+            }
+            text
+        })
+        .collect()
+}
+
+/// The values per line of a GPS or Galileo record, and of a GLONASS or SBAS record.
+const LINES_8: [usize; 8] = [3, 4, 4, 4, 4, 4, 4, 2];
+const LINES_4: [usize; 4] = [3, 4, 4, 4];
+
+/// The made-up 3.04 file: the header (the version line, a `GAL` ionosphere line that the
+/// parser skips, the end), then the records G (8 lines), R (4), E (8), S (4) and E (8). The
+/// second E record has a value of 13 digits as its value 7.
+fn made_up_nav304_lines() -> Vec<String> {
+    let mut lines = vec![
+        header_line(
+            "     3.04           N: GNSS NAV DATA    M: MIXED",
+            "RINEX VERSION / TYPE",
+        ),
+        header_line("GAL    .1234D+03 .5678D-01 .9000D+00", "IONOSPHERIC CORR"),
+        header_line("", "END OF HEADER"),
+    ];
+    let values = e_values();
+    lines.extend(nav304_record(
+        "G05",
+        "2021 03 04 05 06 00",
+        &values,
+        &LINES_8,
+    ));
+    lines.extend(nav304_record(
+        "R07",
+        "2021 03 04 05 15 00",
+        &values[..15],
+        &LINES_4,
+    ));
+    lines.extend(nav304_record(
+        "E05",
+        "2026 12 06 07 10 00",
+        &values,
+        &LINES_8,
+    ));
+    lines.extend(nav304_record(
+        "S20",
+        "2026 12 06 08 00 00",
+        &values[..15],
+        &LINES_4,
+    ));
+    let mut second = values;
+    second[7] = 0.999_999_999_999_9;
+    lines.extend(nav304_record(
+        "E36",
+        "1999 12 31 23 59 44",
+        &second,
+        &LINES_8,
+    ));
+    lines
+}
+
+/// Index of the first line of the first E record in `made_up_nav304_lines`: 3 header lines,
+/// then G (8 lines) and R (4 lines).
+const FIRST_E_LINE: usize = 15;
+
+/// The expected exponent of `0.125 * (k + 1)`: 0 below 1 and 1 from 1 to below 10.
+fn e_exponent(value: f64) -> i32 {
+    if value.abs() < 1.0 { 0 } else { 1 }
+}
+
+/// Source: template (h) and `src/rinex.c:2799-2893`. The letters of the records in file
+/// order, the 2 Galileo records with their PRN, 6 time fields and 29 values with their
+/// printed exponents (one negative value; one of 13 digits, which the parser reads as
+/// written).
+#[test]
+fn parse_nav_304_reads_the_letters_and_the_galileo_records() {
+    let parsed = parse_nav_304(&nav_text(&made_up_nav304_lines())).expect("a made-up file");
+    assert_eq!(parsed.letters, ['G', 'R', 'E', 'S', 'E']);
+    assert_eq!(parsed.galileo.len(), 2);
+    let first = &parsed.galileo[0];
+    assert_eq!(first.prn, 5);
+    assert_eq!(first.toc, [2026.0, 12.0, 6.0, 7.0, 10.0, 0.0]);
+    let second = &parsed.galileo[1];
+    assert_eq!(second.prn, 36);
+    assert_eq!(second.toc, [1999.0, 12.0, 31.0, 23.0, 59.0, 44.0]);
+    for (record, thirteen_digits) in [(first, false), (second, true)] {
+        assert_eq!(record.values.len(), 29);
+        for (k, (value, x)) in record.values.iter().zip(e_values()).enumerate() {
+            if thirteen_digits && k == 7 {
+                // the digits round up to 10^12: `.1000000000000D+00`, read as written
+                assert_eq!((value.value, value.exponent), (0.1, 0), "k {k}");
+            } else {
+                assert_eq!((value.value, value.exponent), (x, e_exponent(x)), "k {k}");
+            }
+        }
+    }
+}
+
+/// Checks that the 3.04 text fails with the rule and ends with the fixed reason (as
+/// `assert_nav_rule`; the reason proves that the case reaches the check that it names).
+#[track_caller]
+fn assert_304_rule(lines: &[String], rule: &str, reason: &str) {
+    let error = match parse_nav_304(&nav_text(lines)) {
+        Ok(_) => panic!("the made-up text must not parse"),
+        Err(error) => error,
+    };
+    assert!(
+        error.starts_with(&format!("{rule} line ")),
+        "expected {rule}, got {error}"
+    );
+    assert!(
+        error.ends_with(reason),
+        "expected the reason {reason:?}, got {error}"
+    );
+}
+
+/// The made-up 3.04 lines with the line `index` replaced.
+fn with_304_line(index: usize, text: &str) -> Vec<String> {
+    let mut lines = made_up_nav304_lines();
+    lines[index] = text.to_string();
+    lines
+}
+
+/// Rules V1 and F3 (the header parser is the one of the 2.11 files).
+#[test]
+fn parse_nav_304_header_errors() {
+    let mut tab = made_up_nav304_lines();
+    tab[0] = tab[0].replace("3.04", "3\t04");
+    assert_304_rule(&tab, "V1", "byte outside 0x20 to 0x7E, LF and CR LF");
+    assert_304_rule(
+        &with_304_line(2, &header_line("", "END OF HEADEX")),
+        "F3",
+        "no END OF HEADER",
+    );
+}
+
+/// Rule F6: the structure of the body.
+#[test]
+fn parse_nav_304_body_errors() {
+    // a body that starts with a blank line
+    let mut lines = made_up_nav304_lines();
+    lines.insert(3, "    ".to_string());
+    assert_304_rule(&lines, "F6", "a record starts with a blank line");
+    // a letter outside G R E S J C I (`sat2code`, `src/rinex.c:188-202`)
+    let first = made_up_nav304_lines()[3].replacen('G', "X", 1);
+    assert_304_rule(
+        &with_304_line(3, &first),
+        "F6",
+        "the first letter of a record is not G R E S J C I",
+    );
+    // an E record of 7 lines, and of 9 lines
+    let mut seven = made_up_nav304_lines();
+    seven.remove(FIRST_E_LINE + 7);
+    assert_304_rule(&seven, "F6", "an E record has not 8 lines");
+    let mut nine = made_up_nav304_lines();
+    nine.insert(FIRST_E_LINE + 8, "    ".to_string());
+    assert_304_rule(&nine, "F6", "an E record has not 8 lines");
+}
+
+/// Rule F7: line 1 of an E record. The changes keep the columns of the line where the check
+/// that they name reads them.
+#[test]
+fn parse_nav_304_record_line_1_errors() {
+    let line = made_up_nav304_lines()[FIRST_E_LINE].clone();
+    assert!(line.starts_with("E05 2026 12 06 07 10 00"));
+    let with = |old: &str, new: &str| {
+        assert_eq!(line.matches(old).count(), 1);
+        with_304_line(FIRST_E_LINE, &line.replacen(old, new, 1))
+    };
+    assert_304_rule(
+        &with_304_line(FIRST_E_LINE, "E05 2026 12 06"),
+        "F7",
+        "the first line is short",
+    );
+    let bad_prn = "the PRN is not 2 digits from 1 to 99";
+    assert_304_rule(&with("E05", "Ex5"), "F7", bad_prn);
+    assert_304_rule(&with("E05", "E 5"), "F7", bad_prn);
+    assert_304_rule(&with("E05", "E00"), "F7", bad_prn);
+    assert_304_rule(
+        &with("E05 2026", "E05x2026"),
+        "F7",
+        "the column after the code is not blank",
+    );
+    assert_304_rule(
+        &with("2026 12", "  26 12"),
+        "F7",
+        "the year is not 4 digits",
+    );
+    assert_304_rule(
+        &with("2026 12", "2026 1x"),
+        "F7",
+        "a time field is not 2 digits",
+    );
+    assert_304_rule(
+        &with("2026 12 06 07 10 00", "2026 12 06 07 10 0."),
+        "F7",
+        "the second is not 2 digits",
+    );
+    assert_304_rule(
+        &with("2026 12 06 07 10 00", "2026 12 06 07 10   "),
+        "F7",
+        "the time of clock has not 6 fields",
+    );
+    let mut two_values = made_up_nav304_lines();
+    let cut = two_values[FIRST_E_LINE].len() - 19;
+    two_values[FIRST_E_LINE].truncate(cut);
+    assert_304_rule(&two_values, "F7", "line 1 does not hold 3 values");
+    let mut bad_value = made_up_nav304_lines();
+    bad_value[FIRST_E_LINE] = bad_value[FIRST_E_LINE].replacen("D+00", "E+00", 1);
+    assert_304_rule(&bad_value, "F7", "a value of line 1 does not parse");
+}
+
+/// Rule F8: the value lines of an E record.
+#[test]
+fn parse_nav_304_record_value_line_errors() {
+    let mut indent = made_up_nav304_lines();
+    indent[FIRST_E_LINE + 1].replace_range(3..4, "x");
+    let no_indent = "a value line does not start with 4 blanks";
+    assert_304_rule(&indent, "F8", no_indent);
+    let mut empty = made_up_nav304_lines();
+    empty[FIRST_E_LINE + 2] = "  ".to_string();
+    assert_304_rule(&empty, "F8", no_indent);
+    let other = "a value line has another number of values";
+    // line 2 with 3 values, and line 8 (2 values) with 3
+    let mut three = made_up_nav304_lines();
+    let cut = three[FIRST_E_LINE + 1].len() - 19;
+    three[FIRST_E_LINE + 1].truncate(cut);
+    assert_304_rule(&three, "F8", other);
+    let mut long = made_up_nav304_lines();
+    long[FIRST_E_LINE + 7] += &c_nav_text(0.5, NAV_DIGITS);
+    assert_304_rule(&long, "F8", other);
+    let mut bad = made_up_nav304_lines();
+    bad[FIRST_E_LINE + 3] = bad[FIRST_E_LINE + 3].replacen("D+01", "D+1", 1);
+    assert_304_rule(&bad, "F8", "a value does not parse");
+}
+
+/// The error text names the rule and a line number and holds nothing of the line (the
+/// privacy rule D5 of the record of RR-29).
+#[test]
+fn parse_nav_304_error_text_holds_no_text_of_the_line() {
+    let mut lines = made_up_nav304_lines();
+    lines[FIRST_E_LINE + 1] = lines[FIRST_E_LINE + 1].replacen(".500000", ".5zz000", 1);
+    let error = parse_nav_304(&nav_text(&lines)).err().expect("an error");
+    assert!(!error.contains("5zz000"));
+    assert!(error.starts_with("F8 line 17: "));
+}
+
+/// Source: `src/rinex.c:216-224` worked by hand: index 0 to 49 is index * 0.01 m, 50 to 74 is
+/// 0.5 + (index - 50) * 0.02, 75 to 99 is 1 + (index - 75) * 0.04, 100 to 125 is
+/// 2 + (index - 100) * 0.16; the others are -1.0.
+#[test]
+fn sisa_value_follows_the_ranges_of_c() {
+    for (index, value) in [
+        (0, 0.0),
+        (49, 0.49),
+        (50, 0.5),
+        (74, 0.98),
+        (75, 1.0),
+        (99, 1.96),
+        (100, 2.0),
+        (107, 3.12),
+        (125, 6.0),
+    ] {
+        assert!((sisa_value(index) - value).abs() < 1e-12, "index {index}");
+    }
+    for index in [126, 254, 255] {
+        assert_eq!(sisa_value(index), -1.0);
+    }
+}
+
+/// A made-up Galileo ephemeris of the PRN 7 with the IODnav `iode`.
+fn made_up_galileo(iode: i32) -> Ephemeris {
+    let mut eph = made_up_ephemeris();
+    eph.satellite = satellite(System::Galileo, 7);
+    eph.iode = iode;
+    eph.group_delay = GroupDelay::Galileo {
+        e1_e5a: 0.5,
+        e1_e5b: 0.25,
+    };
+    eph
+}
+
+/// `galileo_ephemerides` keeps the Galileo events in log order and skips the others (a GPS
+/// and a GLONASS event between them); `gps_ephemerides` holds only the GPS event.
+#[test]
+fn galileo_ephemerides_keeps_the_galileo_events_in_log_order() {
+    let first = made_up_galileo(21);
+    let second = made_up_galileo(22);
+    let log = convbin::UbxLog {
+        epochs: Vec::new(),
+        nav: vec![
+            NavEvent::Ephemeris(first.clone()),
+            NavEvent::Ephemeris(made_up_ephemeris()),
+            NavEvent::GlonassEphemeris(made_up_glonass()),
+            NavEvent::Ephemeris(second.clone()),
+        ],
+        nav_before_first_epoch: 0,
+    };
+    assert_eq!(log.galileo_ephemerides(), [&first, &second]);
+    assert_eq!(log.gps_ephemerides(), [&made_up_ephemeris()]);
+}
+
+/// The bytes of a UBX frame of class 0x02, id 0x13 (RXM-SFRBX) with no words for `gnss_id`
+/// and `sig_id`.
+fn sfrbx_frame(gnss_id: u8, sig_id: u8) -> Vec<u8> {
+    let payload = vec![gnss_id, 1, sig_id, 0, 0, 0, 2, 0];
+    rtklib2_formats::ubx::Frame::new(0x02, 0x13, payload)
+        .expect("a frame")
+        .to_bytes()
+}
+
+/// `galileo_premises` counts the Galileo SFRBX frames with `sigId` 3 and the TRK-SFRBX frames
+/// (class 0x03, id 0x0F; `src/rcv/ublox.c:96`) and no other frame: a Galileo frame of
+/// `sigId` 1, a GPS frame of `sigId` 3 and a frame of another message do not count.
+#[test]
+fn galileo_premises_counts_fnav_pages_and_trk_sfrbx_frames() {
+    let mut bytes = Vec::new();
+    bytes.extend(sfrbx_frame(2, 3));
+    bytes.extend(sfrbx_frame(2, 1));
+    bytes.extend(sfrbx_frame(0, 3));
+    for id in [0x0F, 0x10] {
+        bytes.extend(
+            rtklib2_formats::ubx::Frame::new(0x03, id, vec![0; 13])
+                .expect("a frame")
+                .to_bytes(),
+        );
+    }
+    let premises = galileo_premises(&bytes);
+    assert_eq!(premises.fnav_pages, 1);
+    assert_eq!(premises.trk_sfrbx_frames, 1);
+    let none = galileo_premises(&sfrbx_frame(2, 1));
+    assert_eq!((none.fnav_pages, none.trk_sfrbx_frames), (0, 0));
 }
 
 // ---------------------------------------------------------------------------------
