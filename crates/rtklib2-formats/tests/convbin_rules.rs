@@ -27,8 +27,9 @@ use convbin::{
     parse_obs_211, print_bound, rinex2_slot, ttr_value, written_epochs,
 };
 use convbin::{
-    RINEX_VERSION_304, VERSION_3_FIRST, parse_obs_304, rinex3_slot, scanned_types_304,
-    version_3_digit, version_3_takes, written_epochs_304,
+    OBS_MODULUS, RINEX_VERSION_304, VERSION_3_FIRST, VERSION_4_FIRST, parse_obs_304, printed_lli,
+    printed_value_matches, rinex3_slot, scanned_types_304, signal_kind_value, version_3_digit,
+    version_3_takes, written_epochs_304,
 };
 use rtklib2_core::Error;
 use rtklib2_core::atmos::Klobuchar;
@@ -3353,6 +3354,17 @@ fn version_3_takes_compares_the_digit_with_the_version() {
     assert!(!version_3_takes(RINEX_VERSION_304, I, Code::L1C));
 }
 
+/// Source: `src/convrnx.c:415-421`: from `rnxver` 400 C reads `ver4code`, which is not
+/// ported, so the function refuses the version and does not give a wrong answer. The
+/// versions below the bound answer.
+#[test]
+fn version_3_takes_refuses_a_version_of_four_or_more() {
+    let below = catch_unwind(|| version_3_takes(VERSION_4_FIRST - 1, G, Code::L1C));
+    assert_eq!(below.ok(), Some(true));
+    let at = catch_unwind(|| version_3_takes(VERSION_4_FIRST, G, Code::L1C));
+    assert!(at.is_err());
+}
+
 // ---------------------------------------------------------------------------------
 // rinex3_slot
 // ---------------------------------------------------------------------------------
@@ -4086,4 +4098,73 @@ fn parse_obs_304_error_text_holds_no_text_of_the_line() {
     let error = error_304(&changed_304("\nG03", "\nGzz"));
     assert!(!error.contains("Gzz"));
     assert!(error.starts_with("W6 line "));
+}
+
+// ---------------------------------------------------------------------------------
+// signal_kind_value, printed_value_matches, printed_lli
+// ---------------------------------------------------------------------------------
+
+/// Source: the switch of `src/rinex.c:2553-2569`: `C` and `P` give the pseudorange (the
+/// cases at `src/rinex.c:2554-2555`), `L` the phase, `D` the Doppler, `S` the strength.
+/// A value of 0.0 is no value (`src/rinex.c:2359-2361`), and so is a missing value.
+#[test]
+fn signal_kind_value_follows_the_switch_of_outrnxobsb() {
+    let signal = all_four(Code::L1C);
+    assert_eq!(signal_kind_value(&signal, 'C'), Some(21_000_000.5));
+    assert_eq!(signal_kind_value(&signal, 'P'), Some(21_000_000.5));
+    assert_eq!(signal_kind_value(&signal, 'L'), Some(110_000_000.25));
+    assert_eq!(signal_kind_value(&signal, 'D'), Some(-1500.5));
+    assert_eq!(signal_kind_value(&signal, 'S'), Some(42.0));
+    // Another letter is no kind of the file.
+    assert_eq!(signal_kind_value(&signal, 'X'), None);
+    // 0.0 and a missing value are no value, for each kind.
+    let zero = full_signal(Code::L1C, 0.0, 0.0, 0.0, 0.0, 0);
+    let missing = SignalObs {
+        code: Code::L1C,
+        pseudorange: None,
+        phase: None,
+        doppler: None,
+        snr: None,
+        lli: 0,
+    };
+    for kind in ['C', 'P', 'L', 'D', 'S'] {
+        assert_eq!(signal_kind_value(&zero, kind), None);
+        assert_eq!(signal_kind_value(&missing, kind), None);
+    }
+}
+
+/// Source: `src/rinex.c:2363`: C prints `fmod(obs,1e9)` with 3 decimals, so the printed
+/// value is the remainder to within 0.51 of the last digit. `fmod` keeps the sign of the
+/// dividend. The value is a multiple of 1e9 plus 21.5.
+#[test]
+fn printed_value_matches_compares_the_remainder_to_the_last_digit() {
+    let value = OBS_MODULUS + 21.5;
+    assert!(printed_value_matches(value, 21.5));
+    assert!(printed_value_matches(value, 21.5 + 0.0005));
+    assert!(!printed_value_matches(value, 21.5 + 0.0006));
+    assert!(!printed_value_matches(value, 21.5 - 0.0006));
+    // The remainder of a negative value is negative.
+    assert!(printed_value_matches(-value, -21.5));
+    assert!(!printed_value_matches(-value, 21.5));
+    // A value below 1e9 is printed as it is.
+    assert!(printed_value_matches(21.5, 21.5));
+    assert!(!printed_value_matches(21.5, value));
+}
+
+/// Source: `src/rinex.c:2565`: only a phase field passes the LLI; `src/rinex.c:2559`,
+/// `src/rinex.c:2568-2569`: the other kinds pass -1, which gives a blank
+/// (`src/rinex.c:2365-2370`). The digit is `lli & 7` and a 0 is a blank. The LLI 13 has
+/// the bits 1, 4 and 8, and the bit 8 is not kept.
+#[test]
+fn printed_lli_is_the_masked_digit_of_a_phase_field_only() {
+    let with_lli = |lli: u8| signal(Code::L1C, Some(2e7), Some(3.0), lli);
+    let five = with_lli(5);
+    assert_eq!(printed_lli(Some(&five), 'L'), Some(5));
+    for kind in ['C', 'P', 'D', 'S'] {
+        assert_eq!(printed_lli(Some(&five), kind), None);
+    }
+    assert_eq!(printed_lli(Some(&with_lli(13)), 'L'), Some(5));
+    assert_eq!(printed_lli(Some(&with_lli(8)), 'L'), None);
+    assert_eq!(printed_lli(Some(&with_lli(0)), 'L'), None);
+    assert_eq!(printed_lli(None, 'L'), None);
 }

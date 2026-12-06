@@ -201,31 +201,21 @@ fn local_observations() {
                     rinex_type,
                 );
                 let signal = slot.and_then(|index| sat.slots[index].as_ref());
-                let value = signal
-                    .and_then(|signal| match kind {
-                        b'L' => signal.phase,
-                        b'D' => signal.doppler,
-                        b'S' => signal.snr,
-                        _ => signal.pseudorange,
-                    })
-                    .filter(|value| *value != 0.0);
+                let kind = char::from(kind);
+                let value = signal.and_then(|signal| convbin::signal_kind_value(signal, kind));
                 assert!(
                     value.is_some() == field.value.is_some(),
                     "O4 the field is blank exactly when there is no value"
                 );
                 if let (Some(value), Some(printed)) = (value, field.value) {
                     assert!(
-                        (value % convbin::OBS_MODULUS - printed).abs()
-                            <= convbin::print_bound(convbin::VALUE_DECIMALS),
+                        convbin::printed_value_matches(value, printed),
                         "O4 the value of the field"
                     );
                 }
 
                 // O5 the LLI digit of a phase field and the blank deviation.
-                let expected_lli = signal
-                    .filter(|_| kind == b'L')
-                    .map(|signal| signal.lli & convbin::LLI_MASK)
-                    .filter(|lli| *lli != 0);
+                let expected_lli = convbin::printed_lli(signal, kind);
                 assert!(field.lli == expected_lli, "O5 the LLI digit");
                 assert!(field.deviation_blank, "O5 the deviation column is blank");
             }
@@ -1295,17 +1285,13 @@ fn local_observations_304() {
                 );
                 if let (Some(value), Some(printed)) = (value, field.value) {
                     assert!(
-                        (value % convbin::OBS_MODULUS - printed).abs()
-                            <= convbin::print_bound(convbin::VALUE_DECIMALS),
+                        convbin::printed_value_matches(value, printed),
                         "H4B the value of the field"
                     );
                 }
 
                 // H5 the LLI digit of a phase field and the blank deviation.
-                let expected_lli = signal
-                    .filter(|_| kind == 'L')
-                    .map(|signal| signal.lli & convbin::LLI_MASK)
-                    .filter(|lli| *lli != 0);
+                let expected_lli = convbin::printed_lli(signal, kind);
                 assert!(field.lli == expected_lli, "H5A the LLI digit");
                 assert!(field.deviation_blank, "H5B the deviation column is blank");
             }

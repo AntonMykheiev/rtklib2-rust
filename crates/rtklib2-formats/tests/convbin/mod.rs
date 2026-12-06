@@ -2327,9 +2327,20 @@ pub fn version_3_digit(system: System, code: Code) -> Option<u32> {
     listed.0.then_some(listed.1)
 }
 
-/// Whether `setopt_obstype` takes the code for a RINEX version of 3.00 or more: the digit
-/// of `ver3code` is at most `rnxver-300` (`src/convrnx.c:422-428`).
+/// The first `rnxver` that `setopt_obstype` reads with `ver4code` and not with `ver3code`:
+/// `rnxver>=400` (`src/convrnx.c:415`).
+pub const VERSION_4_FIRST: u32 = 400;
+
+/// Whether `setopt_obstype` takes the code for a RINEX version of 3.00 to 3.99: the digit
+/// of `ver3code` is at most `rnxver-300` (`src/convrnx.c:422-428`). From 4.00 C reads
+/// `ver4code` (`src/convrnx.c:415-421`); that rule is not ported, so a version of
+/// `VERSION_4_FIRST` or more panics and does not give a wrong answer, as `rinex2_slot`
+/// does above 299.
 pub fn version_3_takes(version: u32, system: System, code: Code) -> bool {
+    assert!(
+        version < VERSION_4_FIRST,
+        "setopt_obstype: only the version 3 rule is ported"
+    );
     let last = version.checked_sub(VERSION_3_FIRST);
     match (version_3_digit(system, code), last) {
         (Some(digit), Some(last)) => digit <= last,
@@ -2350,15 +2361,38 @@ pub fn rinex3_slot(codes: &[Option<Code>; SLOTS], rinex_type: &str) -> Option<us
 
 /// The value of one kind of a signal, as C holds it: `None` when the value is not there
 /// or is 0.0, because C writes 0.0 for a missing value and treats it as none
-/// (`src/convrnx.c:799-802`, `src/rinex.c:2360`). The kind is one of `TYPE_KINDS`.
+/// (`src/convrnx.c:799-802`, `src/rinex.c:2359-2361`). The kind is the first letter of a
+/// header type: `C` and `P` give the pseudorange, `L` the phase, `D` the Doppler and `S`
+/// the signal strength (the switch of `src/rinex.c:2553-2569`); another letter gives
+/// `None`. The one owner of this rule for the 2.11 and the 3.04 local tests.
 pub fn signal_kind_value(signal: &SignalObs, kind: char) -> Option<f64> {
     let value = match kind {
-        'C' => signal.pseudorange,
+        'C' | 'P' => signal.pseudorange,
         'L' => signal.phase,
         'D' => signal.doppler,
-        _ => signal.snr,
+        'S' => signal.snr,
+        _ => None,
     };
     value.filter(|value| *value != 0.0)
+}
+
+/// Whether a printed value is the value that C prints: `|fmod(x, 1e9) - p|` is at most
+/// `print_bound(VALUE_DECIMALS)` (the print `%14.3f` of `fmod(obs,1e9)`,
+/// `src/rinex.c:2363`). The one owner of this compare, as `nav_value_matches` is for the
+/// navigation values.
+pub fn printed_value_matches(value: f64, printed: f64) -> bool {
+    (value % OBS_MODULUS - printed).abs() <= print_bound(VALUE_DECIMALS)
+}
+
+/// The LLI digit that C prints in a field: only a phase field (`L`) passes the LLI of
+/// its signal, `lli & LLI_MASK` (`src/rinex.c:2565`, `src/rinex.c:2365-2370`); `C`, `P`,
+/// `D` and `S` pass -1 (`src/rinex.c:2559`, `src/rinex.c:2568-2569`), so a blank; a
+/// value of 0 is a blank too. `None` is a blank. The one owner of this rule.
+pub fn printed_lli(signal: Option<&SignalObs>, kind: char) -> Option<u8> {
+    signal
+        .filter(|_| kind == 'L')
+        .map(|signal| signal.lli & LLI_MASK)
+        .filter(|lli| *lli != 0)
 }
 
 /// The observation types that the scan pass of convbin gives for each system, for the
