@@ -22,8 +22,8 @@ use common::{
     parse_stat, print_largest, read_rtk_run_file, satellite_of_c_number,
 };
 use rtk_harness::{
-    FieldLargest, RtkRun, assert_double_differences, assert_status_views, navsys_systems,
-    pair_base_epochs, pos_solution_lines, pos_solution_text_lines, read_rtk_run,
+    FieldLargest, RtkRun, assert_double_differences, assert_events, assert_status_views,
+    navsys_systems, pair_base_epochs, pos_solution_lines, pos_solution_text_lines, read_rtk_run,
     solution_from_pos_line,
 };
 use rtklib2_core::Error;
@@ -698,6 +698,26 @@ fn rtk_gps_kin_agrees_at_the_first_epoch() {
     print_largest(&largest);
     let oks: Vec<&Solution> = outcome.results.iter().flatten().collect();
     print_text_information("gps_kin", &oks);
+    // rule R6 (RR-69): the views, the double differences and the events of epoch 0
+    let stat = parse_stat(&read_rtk_run_file("gps_kin", ".pos.stat"));
+    let mut rtk = Rtk::new(gps_pair_options(&run)).expect("valid options");
+    let base = run.base_epoch(0).expect("a base epoch");
+    let solution = rtk
+        .solve(&run.rover[0], base, &run.base_position, &run.nav)
+        .expect("epoch 0");
+    let mut largest = FieldLargest::default();
+    assert_status_views("gps_kin: ", 0, &rtk, &solution, &stat[0], &mut largest);
+    let iterations = rtk.options().iterations;
+    assert_eq!(iterations, 1);
+    let rows = rtk.double_differences();
+    assert_eq!(rows.len(), FIRST_EPOCH_TRACE_LINES);
+    let in_pass = |pass| rows.iter().filter(|row| row.pass == pass).count();
+    assert_eq!(in_pass(DoubleDifferencePass::Iteration(0)), 24);
+    assert_eq!(in_pass(DoubleDifferencePass::PostFit), 24);
+    assert_double_differences("gps_kin: ", 0, rows, iterations, &trace[0], &mut largest);
+    assert!(rtk.events().is_empty(), "gps_kin: epoch 0 has no event");
+    assert_events("gps_kin: ", 0, rtk.events(), &trace[0], &mut largest);
+    largest.print("gps_kin epoch 0");
 }
 
 /// The options of the run `gps_kin` (kinematic, dynamics on), for the rule tests below.
@@ -841,6 +861,66 @@ fn rtk_double_differences_agree_with_the_c_trace() {
             }
         }
         assert_eq!(counts, sums, "{name}: rows per pass");
+        largest.print(name);
+    }
+}
+
+/// The number of events of the six kinds of [`assert_events`], added to `totals` in the order
+/// point position failed, outlier rejected, large residual, age of differential, geometry-free
+/// slip, outage reset. Another kind is not counted.
+fn add_event_totals(events: &[RtkEvent], totals: &mut [usize; 6]) {
+    for event in events {
+        let index = match event {
+            RtkEvent::PointPositionFailed { .. } => 0,
+            RtkEvent::OutlierRejected { .. } => 1,
+            RtkEvent::LargeResidual { .. } => 2,
+            RtkEvent::AgeOfDifferential { .. } => 3,
+            RtkEvent::SlipGeometryFree { .. } => 4,
+            RtkEvent::OutageReset { .. } => 5,
+            _ => continue,
+        };
+        totals[index] += 1;
+    }
+}
+
+/// The event totals of the nine sound runs of test T10 in the order of [`add_event_totals`].
+/// Source: the counts of the stored trace extracts in `commands.txt`, section 14 (point pos
+/// error, outlier rejected, large residual, age of differential error, GF jump and udbias lines
+/// of each run), counted again on the stored files with `grep -c '<message text>'
+/// testdata/reference/rtk_<run>_trace.txt` (the text of each kind, for example `outlier rejected`).
+const EVENT_TOTALS: [(&str, [usize; 6]); 9] = [
+    ("gps_static", [5, 0, 0, 0, 0, 2]),
+    ("gps_nodyn", [5, 0, 0, 0, 0, 2]),
+    ("gps_l1", [5, 0, 0, 0, 0, 1]),
+    ("gps_age", [5, 0, 0, 42, 0, 2]),
+    ("gps_outage", [5, 0, 0, 0, 0, 2]),
+    ("gps_reject", [5, 1751, 160, 0, 0, 2]),
+    ("gps_gf", [5, 0, 0, 0, 28, 2]),
+    ("gps_mask", [28, 0, 0, 0, 0, 2]),
+    ("gps_niter", [5, 0, 0, 0, 0, 2]),
+];
+
+/// Test T10, rule R5 (RR-69): the events of every call (`Ok` or `Err`) of the nine sound runs
+/// against the message, reset and udbias lines of the same epoch of the stored trace extract
+/// (helper `assert_events`: kind, order, satellites, frequency, numbers), and the totals of each
+/// run equal [`EVENT_TOTALS`]. Source: the stored `rtk_<run>_trace.txt` and `commands.txt`,
+/// section 14. Information: the largest difference of each field.
+#[test]
+fn rtk_events_agree_with_the_c_trace_messages() {
+    for (name, expected) in EVENT_TOTALS {
+        let run = read_rtk_run(name);
+        let trace = parse_rtk_trace_extract(&read_rtk_run_file(name, "_trace.txt"));
+        assert_eq!(trace.len(), EPOCHS);
+        let mut rtk = Rtk::new(gps_pair_options(&run)).expect("valid options");
+        let mut largest = FieldLargest::default();
+        let mut totals = [0; 6];
+        for (index, (rover, c)) in run.rover.iter().zip(&trace).enumerate() {
+            let base = run.base_epoch(index).expect("a base epoch");
+            let _ = rtk.solve(rover, base, &run.base_position, &run.nav);
+            assert_events(&format!("{name}: "), index, rtk.events(), c, &mut largest);
+            add_event_totals(rtk.events(), &mut totals);
+        }
+        assert_eq!(totals, expected, "{name}: event totals");
         largest.print(name);
     }
 }

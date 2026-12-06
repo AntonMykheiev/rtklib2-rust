@@ -14,16 +14,19 @@
 use std::collections::BTreeMap;
 
 use crate::common::{
-    NANO, PosLine, RTK_RUNS, RtkTraceEpoch, RtkTraceLine, STAT_ACCELERATION_BOUND,
-    STAT_ANGLE_BOUND, STAT_BIAS_BOUND, STAT_CLOCK_BOUND, STAT_POSITION_BOUND, STAT_RESIDUAL_BOUND,
-    STAT_VARIANCE_BOUND, STAT_VELOCITY_BOUND, StatEpoch, TRACE_RESIDUAL_BOUND, TRACE_STATE_BOUND,
-    TRACE_VARIANCE_BOUND, conf_entries, conf_value, read_rtk_run_file, satellite_of_c_number,
-    testdata,
+    NANO, PointErrorMessage, PosLine, RTK_RUNS, RtkMessage, RtkTraceEpoch, RtkTraceLine,
+    STAT_ACCELERATION_BOUND, STAT_ANGLE_BOUND, STAT_BIAS_BOUND, STAT_CLOCK_BOUND,
+    STAT_POSITION_BOUND, STAT_RESIDUAL_BOUND, STAT_VARIANCE_BOUND, STAT_VELOCITY_BOUND, StatEpoch,
+    TRACE_RESIDUAL_BOUND, TRACE_STATE_BOUND, TRACE_VARIANCE_BOUND, conf_entries, conf_value,
+    read_rtk_run_file, satellite_of_c_number, testdata,
 };
+use rtklib2_core::Error;
 use rtklib2_core::coord::{covariance_to_ecef, ecef_to_enu, ecef_to_geodetic, geodetic_to_ecef};
 use rtklib2_core::ephemeris::Navigation;
 use rtklib2_core::obs::ObsEpoch;
-use rtklib2_core::rtk::{DoubleDifference, DoubleDifferencePass, ResidualKind, Rtk, RtkMode};
+use rtklib2_core::rtk::{
+    DoubleDifference, DoubleDifferencePass, ResidualKind, Rtk, RtkEvent, RtkMode,
+};
 use rtklib2_core::sat::System;
 use rtklib2_core::spp::{Solution, SolutionStatus};
 use rtklib2_core::time::Time;
@@ -617,6 +620,260 @@ pub fn assert_double_differences(
             TRACE_STATE_BOUND,
             largest,
         );
+    }
+}
+
+/// The events of one call against the message, reset and outage lines of the trace epoch `c`
+/// (rule R5 of RR-69). C side: the lines of `c.lines` that are `Message`, `PositionReset` or
+/// `OutageReset`, in file order. Port side: all `events`, in order. The counts are equal and
+/// the pairs have the same kind. The kinds with a field rule (the six that the stored runs
+/// of RR-69 have), the printed frequency being the port frequency plus 1 in each:
+///
+/// * `PointPositionFailed` with `GdopError`: the gdop with one decimal is the same text
+///   (C `src/pntpos.c:395`, `src/rtkpos.c:2375`).
+/// * `AgeOfDifferential`: the age with one decimal is the same text (C 2032).
+/// * `SlipGeometryFree`: satellite, frequency, and the jump within `TRACE_RESIDUAL_BOUND`
+///   (C 747-748).
+/// * `OutlierRejected`: both satellites, the kind (`P` is `Code`), frequency, and the
+///   residual within `TRACE_RESIDUAL_BOUND` (C 1378-1379).
+/// * `LargeResidual`: both satellites (`None` pairs with 0), the kind (`L` is `Phase`, `P`
+///   is `Code`, `C` is `BaselineLength`), frequency, the residual and sigma within
+///   `TRACE_RESIDUAL_BOUND` (C 1964-1966).
+/// * `OutageReset`: satellite, frequency and count (C 851-852).
+///
+/// Any other kind on either side panics with both items and the text "no field rule in
+/// RR-69". `largest` gets each number difference, and the absolute differences of gdop and
+/// age as information. Panics on a difference.
+pub fn assert_events(
+    context: &str,
+    index: usize,
+    events: &[RtkEvent],
+    c: &RtkTraceEpoch,
+    largest: &mut FieldLargest,
+) {
+    let lines: Vec<&RtkTraceLine> = c
+        .lines
+        .iter()
+        .filter(|line| {
+            matches!(
+                line,
+                RtkTraceLine::Message { .. }
+                    | RtkTraceLine::PositionReset { .. }
+                    | RtkTraceLine::OutageReset { .. }
+            )
+        })
+        .collect();
+    assert_eq!(
+        events.len(),
+        lines.len(),
+        "{context}epoch {index}: the number of events {events:?} against {lines:?}"
+    );
+    let place = (context, index);
+    for (event, line) in events.iter().zip(lines) {
+        let what =
+            |name: &str| format!("{context}epoch {index}: {event:?} against {line:?}: {name}");
+        let satellite = |number: u8| satellite_of_c_number(number);
+        let message = match line {
+            RtkTraceLine::Message { message, .. } => Some(message),
+            _ => None,
+        };
+        match (event, message, line) {
+            (
+                RtkEvent::PointPositionFailed {
+                    error: Error::BadGeometry { gdop: Some(got) },
+                },
+                Some(RtkMessage::PointPositionError(PointErrorMessage::GdopError { gdop, .. })),
+                _,
+            ) => {
+                assert_eq!(
+                    format!("{got:.1}"),
+                    format!("{gdop:.1}"),
+                    "{}",
+                    what("gdop")
+                );
+                largest.add("event gdop", index, (got - gdop).abs());
+            }
+            (
+                RtkEvent::AgeOfDifferential { age },
+                Some(RtkMessage::AgeOfDifferentialError { age: wanted }),
+                _,
+            ) => {
+                assert_eq!(
+                    format!("{age:.1}"),
+                    format!("{wanted:.1}"),
+                    "{}",
+                    what("age")
+                );
+                largest.add("event age", index, (age - wanted).abs());
+            }
+            (
+                RtkEvent::SlipGeometryFree {
+                    satellite: port_satellite,
+                    frequency,
+                    jump,
+                },
+                Some(RtkMessage::SlipGeometryFree {
+                    satellite: number,
+                    frequency: printed,
+                    jump: wanted,
+                }),
+                _,
+            ) => {
+                assert_eq!(
+                    Some(*port_satellite),
+                    satellite(*number),
+                    "{}",
+                    what("satellite")
+                );
+                assert_eq!(
+                    frequency + 1,
+                    usize::from(*printed),
+                    "{}",
+                    what("frequency")
+                );
+                let difference = (jump - wanted).abs();
+                assert_within(
+                    place,
+                    "event jump",
+                    difference,
+                    TRACE_RESIDUAL_BOUND,
+                    largest,
+                );
+            }
+            (
+                RtkEvent::OutlierRejected {
+                    reference,
+                    satellite: port_satellite,
+                    kind,
+                    frequency,
+                    residual,
+                },
+                Some(RtkMessage::OutlierRejected {
+                    reference: c_reference,
+                    satellite: number,
+                    code,
+                    frequency: printed,
+                    residual: wanted,
+                }),
+                _,
+            ) => {
+                assert_eq!(
+                    Some(*reference),
+                    satellite(*c_reference),
+                    "{}",
+                    what("reference")
+                );
+                assert_eq!(
+                    Some(*port_satellite),
+                    satellite(*number),
+                    "{}",
+                    what("satellite")
+                );
+                let wanted_kind = if *code {
+                    ResidualKind::Code
+                } else {
+                    ResidualKind::Phase
+                };
+                assert_eq!(*kind, wanted_kind, "{}", what("kind"));
+                assert_eq!(
+                    frequency + 1,
+                    usize::from(*printed),
+                    "{}",
+                    what("frequency")
+                );
+                let difference = (residual - wanted).abs();
+                assert_within(
+                    place,
+                    "event residual",
+                    difference,
+                    TRACE_RESIDUAL_BOUND,
+                    largest,
+                );
+            }
+            (
+                RtkEvent::LargeResidual {
+                    reference,
+                    satellite: port_satellite,
+                    kind,
+                    frequency,
+                    residual,
+                    sigma,
+                },
+                Some(RtkMessage::LargeResidual {
+                    reference: c_reference,
+                    satellite: number,
+                    kind: letter,
+                    frequency: printed,
+                    residual: wanted,
+                    sigma: wanted_sigma,
+                }),
+                _,
+            ) => {
+                let pairs = |port: &Option<_>, number: u8| match port {
+                    Some(port) => satellite(number) == Some(*port),
+                    None => number == 0,
+                };
+                assert!(pairs(reference, *c_reference), "{}", what("reference"));
+                assert!(pairs(port_satellite, *number), "{}", what("satellite"));
+                let wanted_kind = match letter {
+                    'L' => ResidualKind::Phase,
+                    'P' => ResidualKind::Code,
+                    'C' => ResidualKind::BaselineLength,
+                    other => panic!("{}", what(&format!("kind letter {other:?}"))),
+                };
+                assert_eq!(*kind, wanted_kind, "{}", what("kind"));
+                assert_eq!(
+                    frequency + 1,
+                    usize::from(*printed),
+                    "{}",
+                    what("frequency")
+                );
+                let difference = (residual - wanted).abs();
+                assert_within(
+                    place,
+                    "event residual",
+                    difference,
+                    TRACE_RESIDUAL_BOUND,
+                    largest,
+                );
+                let difference = (sigma - wanted_sigma).abs();
+                assert_within(
+                    place,
+                    "event sigma",
+                    difference,
+                    TRACE_RESIDUAL_BOUND,
+                    largest,
+                );
+            }
+            (
+                RtkEvent::OutageReset {
+                    satellite: port_satellite,
+                    frequency,
+                    count,
+                },
+                _,
+                RtkTraceLine::OutageReset {
+                    satellite: number,
+                    frequency: printed,
+                    count: wanted,
+                },
+            ) => {
+                assert_eq!(
+                    Some(*port_satellite),
+                    satellite(*number),
+                    "{}",
+                    what("satellite")
+                );
+                assert_eq!(
+                    frequency + 1,
+                    usize::from(*printed),
+                    "{}",
+                    what("frequency")
+                );
+                assert_eq!(count, wanted, "{}", what("count"));
+            }
+            _ => panic!("{}", what("no field rule in RR-69 (or the kinds differ)")),
+        }
     }
 }
 
