@@ -711,6 +711,316 @@ fn local_galileo_records() {
     }
 }
 
+/// The half of a week in seconds: the BeiDou week of the receiver time is checked against the
+/// toe within this distance (premise B0D; C `rcvraw.c:615-616`, `803-804`, KB1).
+const HALF_WEEK_S: f64 = 302_400.0;
+
+/// Checks one value of a BeiDou record, as `same_galileo_value` does, with its own text.
+#[track_caller]
+fn same_beidou_value(x: f64, p: &NavValue) {
+    assert!(
+        convbin::nav_value_matches(x, p, convbin::NAV_DIGITS),
+        "B2 a value of the record"
+    );
+}
+
+/// Rules B0 to B2 (RR-32): the BeiDou ephemerides that the SFRBX decoder gives, against the `C`
+/// records of the 3.04 navigation file of run 2 and against the record. The k-th BeiDou event
+/// of the log pairs with the k-th `C` record (`src/convrnx.c:1100-1171`).
+///
+/// B0A the log has an epoch. B0B the log has no TRK-SFRBX frame (C decodes BeiDou from it, the
+/// library does not). B0C the log has no GEO UTC page (subframe 5, page 102: C writes it past
+/// its row, KB3). B0D every event has its transmission time of week within half a week of
+/// the toe: then the week rule of the library (KB1) and the one of C give the same week.
+/// B1A the file has a `C` record. B1B the parsed `C` records equal the record. B1C the events
+/// equal the parsed `C` records. B2 the PRN, the time of clock and the 29 values of
+/// template (h) (`src/rinex.c:2815-2893`).
+#[test]
+#[ignore = "local data (Q3)"]
+fn local_beidou_records() {
+    quiet_panics();
+    let folder = common::local_testdata_dir();
+    let record_file = local_file(&folder, LOCAL_RECORD);
+    let record = read_local_record(&record_file, ZEDF9P_20261205, &ZEDF9P_20261205_COUNTS);
+    let log_file = local_file(&folder, &ubx_log_relative(ZEDF9P_20261205));
+    let nav_file = local_file(&folder, &rinex3_nav_relative(ZEDF9P_20261205));
+    let log_bytes = std::fs::read(log_file);
+    assert!(log_bytes.is_ok(), "B0 the log can be read");
+    let log_bytes = log_bytes.unwrap_or_default();
+    let log = convbin::decode_ubx_log(&log_bytes);
+    let premises = convbin::sfrbx_premises(&log_bytes);
+    let nav = convbin::read_nav_304(&nav_file);
+    let events = log.ephemerides_of(System::BeiDou);
+
+    // B0 premises.
+    assert!(!log.epochs.is_empty(), "B0A the log has no epoch");
+    assert!(
+        premises.trk_sfrbx_frames == 0,
+        "B0B the log has a TRK-SFRBX frame"
+    );
+    assert!(
+        premises.beidou_geo_utc_pages == 0,
+        "B0C the log has a BeiDou GEO UTC page"
+    );
+    for eph in &events {
+        let (_, tow) = eph.ttr.gps_to_bdt().to_gps_week();
+        assert!(
+            (tow - eph.toes).abs() <= HALF_WEEK_S,
+            "B0D the transmission time is not within half a week of the toe"
+        );
+    }
+
+    // B1: the file against the record, and the events against the file.
+    let c_index = convbin::NAV_304_LETTERS
+        .iter()
+        .position(|letter| *letter == 'C');
+    assert!(c_index.is_some(), "B1 the letter C is in the list");
+    let c_index = c_index.unwrap_or_default();
+    assert!(
+        record.count("N08")[c_index] > 0,
+        "B1A the file has no C record"
+    );
+    assert!(
+        as_record_count(nav.beidou.len()) == record.count("N08")[c_index],
+        "B1B the number of C records"
+    );
+    assert!(
+        nav.beidou.len() == events.len(),
+        "B1C the number of ephemeris events"
+    );
+
+    for (eph, rec) in events.iter().zip(&nav.beidou) {
+        // B2 the satellite and the time of clock (BDT in the file, `src/rinex.c:2797`).
+        assert!(eph.satellite.prn() == rec.prn, "B2 the PRN of the record");
+        let toc = Time::from_calendar(rec.toc);
+        assert!(toc.is_ok(), "B2 the toc of the record is not a time");
+        let toc_difference = eph.toc.gps_to_bdt() - toc.unwrap_or(eph.toc);
+        assert!(
+            toc_difference.abs() <= convbin::print_bound(convbin::NAV_304_SECOND_DECIMALS),
+            "B2 the toc"
+        );
+
+        // B2 the 29 values in the order of template (h) for BeiDou.
+        let [
+            f0,
+            f1,
+            f2,
+            iode,
+            crs,
+            deln,
+            m0,
+            cuc,
+            e,
+            cus,
+            sqrt_a,
+            toes,
+            cic,
+            omg0,
+            cis,
+            i0,
+            crc,
+            omg,
+            omgd,
+            idot,
+            code,
+            week,
+            spare,
+            ura,
+            svh,
+            tgd1,
+            tgd2,
+            ttr,
+            iodc,
+        ] = rec.values.as_slice()
+        else {
+            panic!("B2 the record has 29 values");
+        };
+        let GroupDelay::BeiDou {
+            tgd1: eph_tgd1,
+            tgd2: eph_tgd2,
+        } = eph.group_delay
+        else {
+            panic!("B2 the group delay is a BeiDou one");
+        };
+        same_beidou_value(eph.f0, f0);
+        same_beidou_value(eph.f1, f1);
+        same_beidou_value(eph.f2, f2);
+        same_beidou_value(f64::from(eph.iode), iode);
+        same_beidou_value(eph.crs, crs);
+        same_beidou_value(eph.deln, deln);
+        same_beidou_value(eph.m0, m0);
+        same_beidou_value(eph.cuc, cuc);
+        same_beidou_value(eph.e, e);
+        same_beidou_value(eph.cus, cus);
+        same_beidou_value(eph.a.sqrt(), sqrt_a);
+        same_beidou_value(eph.toes, toes);
+        same_beidou_value(eph.cic, cic);
+        same_beidou_value(eph.omg0, omg0);
+        same_beidou_value(eph.cis, cis);
+        same_beidou_value(eph.i0, i0);
+        same_beidou_value(eph.crc, crc);
+        same_beidou_value(eph.omg, omg);
+        same_beidou_value(eph.omgd, omgd);
+        same_beidou_value(eph.idot, idot);
+        same_beidou_value(f64::from(eph.code), code);
+        same_beidou_value(f64::from(eph.week), week);
+        same_beidou_value(0.0, spare);
+        assert!(ura_index(ura.value) == eph.sva, "B2 the URA index");
+        same_beidou_value(f64::from(eph.svh), svh);
+        same_beidou_value(eph_tgd1, tgd1);
+        same_beidou_value(eph_tgd2, tgd2);
+        same_beidou_value(convbin::bdt_ttr_value(eph.ttr, eph.week), ttr);
+        same_beidou_value(f64::from(eph.iodc), iodc);
+    }
+}
+
+/// Checks one value of a QZSS record, with its own text.
+#[track_caller]
+fn same_qzss_value(x: f64, p: &NavValue) {
+    assert!(
+        convbin::nav_value_matches(x, p, convbin::NAV_DIGITS),
+        "J2 a value of the record"
+    );
+}
+
+/// Rules J0 to J2 (RR-32): the QZSS ephemerides that the SFRBX decoder gives, against the `J`
+/// records of the 3.04 navigation file of run 2 and against the record. The k-th QZSS event
+/// pairs with the k-th `J` record.
+///
+/// J0A the log has an epoch. J0B the log has no TRK-SFRBX frame. J0C the first epoch is in the
+/// clock window (the week of QZSS comes from the receiver time here, C uses the computer clock,
+/// KQ3). J1B the parsed `J` records equal the record. J1C the events equal the parsed `J`
+/// records; the record may hold none. J2 the PRN, the time of clock and the 29 values of
+/// template (h).
+#[test]
+#[ignore = "local data (Q3)"]
+fn local_qzss_records() {
+    quiet_panics();
+    let folder = common::local_testdata_dir();
+    let record_file = local_file(&folder, LOCAL_RECORD);
+    let record = read_local_record(&record_file, ZEDF9P_20261205, &ZEDF9P_20261205_COUNTS);
+    let log_file = local_file(&folder, &ubx_log_relative(ZEDF9P_20261205));
+    let nav_file = local_file(&folder, &rinex3_nav_relative(ZEDF9P_20261205));
+    let log_bytes = std::fs::read(log_file);
+    assert!(log_bytes.is_ok(), "J0 the log can be read");
+    let log_bytes = log_bytes.unwrap_or_default();
+    let log = convbin::decode_ubx_log(&log_bytes);
+    let premises = convbin::sfrbx_premises(&log_bytes);
+    let nav = convbin::read_nav_304(&nav_file);
+    let events = log.ephemerides_of(System::Qzss);
+
+    // J0 premises.
+    let first_week = log.epochs.first().map(|epoch| epoch.time.to_gps_week().0);
+    assert!(first_week.is_some(), "J0A the log has no epoch");
+    assert!(
+        premises.trk_sfrbx_frames == 0,
+        "J0B the log has a TRK-SFRBX frame"
+    );
+    assert!(
+        (CLOCK_WEEK_FIRST..=CLOCK_WEEK_LAST).contains(&first_week.unwrap_or_default()),
+        "J0C the first epoch is outside the window of the clock"
+    );
+
+    // J1: the file against the record, and the events against the file.
+    let j_index = convbin::NAV_304_LETTERS
+        .iter()
+        .position(|letter| *letter == 'J');
+    assert!(j_index.is_some(), "J1 the letter J is in the list");
+    let j_index = j_index.unwrap_or_default();
+    assert!(
+        as_record_count(nav.qzss.len()) == record.count("N08")[j_index],
+        "J1B the number of J records"
+    );
+    assert!(
+        nav.qzss.len() == events.len(),
+        "J1C the number of ephemeris events"
+    );
+
+    for (eph, rec) in events.iter().zip(&nav.qzss) {
+        // J2 the satellite and the time of clock (GPS time in the file).
+        assert!(
+            u16::from(rec.prn) + u16::from(convbin::QZSS_RINEX_PRN_OFFSET)
+                == u16::from(eph.satellite.prn()),
+            "J2 the PRN of the record"
+        );
+        let toc = Time::from_calendar(rec.toc);
+        assert!(toc.is_ok(), "J2 the toc of the record is not a time");
+        let toc_difference = eph.toc - toc.unwrap_or(eph.toc);
+        assert!(
+            toc_difference.abs() <= convbin::print_bound(convbin::NAV_304_SECOND_DECIMALS),
+            "J2 the toc"
+        );
+
+        // J2 the 29 values in the order of template (h) for QZSS.
+        let [
+            f0,
+            f1,
+            f2,
+            iode,
+            crs,
+            deln,
+            m0,
+            cuc,
+            e,
+            cus,
+            sqrt_a,
+            toes,
+            cic,
+            omg0,
+            cis,
+            i0,
+            crc,
+            omg,
+            omgd,
+            idot,
+            code,
+            week,
+            flag,
+            ura,
+            svh,
+            tgd,
+            iodc,
+            ttr,
+            fit,
+        ] = rec.values.as_slice()
+        else {
+            panic!("J2 the record has 29 values");
+        };
+        let GroupDelay::Tgd(eph_tgd) = eph.group_delay else {
+            panic!("J2 the group delay is a TGD one");
+        };
+        same_qzss_value(eph.f0, f0);
+        same_qzss_value(eph.f1, f1);
+        same_qzss_value(eph.f2, f2);
+        same_qzss_value(f64::from(eph.iode), iode);
+        same_qzss_value(eph.crs, crs);
+        same_qzss_value(eph.deln, deln);
+        same_qzss_value(eph.m0, m0);
+        same_qzss_value(eph.cuc, cuc);
+        same_qzss_value(eph.e, e);
+        same_qzss_value(eph.cus, cus);
+        same_qzss_value(eph.a.sqrt(), sqrt_a);
+        same_qzss_value(eph.toes, toes);
+        same_qzss_value(eph.cic, cic);
+        same_qzss_value(eph.omg0, omg0);
+        same_qzss_value(eph.cis, cis);
+        same_qzss_value(eph.i0, i0);
+        same_qzss_value(eph.crc, crc);
+        same_qzss_value(eph.omg, omg);
+        same_qzss_value(eph.omgd, omgd);
+        same_qzss_value(eph.idot, idot);
+        same_qzss_value(f64::from(eph.code), code);
+        same_qzss_value(f64::from(eph.week), week);
+        same_qzss_value(f64::from(eph.flag), flag);
+        assert!(ura_index(ura.value) == eph.sva, "J2 the URA index");
+        same_qzss_value(f64::from(eph.svh), svh);
+        same_qzss_value(eph_tgd, tgd);
+        same_qzss_value(f64::from(eph.iodc), iodc);
+        same_qzss_value(convbin::ttr_value(eph.ttr, eph.week), ttr);
+        same_qzss_value(convbin::qzss_fit_value(eph.fit), fit);
+    }
+}
+
 /// The counts of run 3 from the record: N01 (epochs of the file), N11 (solutions), N12
 /// (epochs without a solution) and N13 (the solutions of each Q); each id has the
 /// length of its entry in `ZEDF9P_20261205_COUNTS`.
