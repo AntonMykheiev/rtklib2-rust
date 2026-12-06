@@ -528,6 +528,14 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+}
+
+impl App {
+    /// Draws the window and does the actions of the user. `App::ui` calls it; tests call
+    /// it without an `eframe::Frame`.
+    fn draw(&mut self, ui: &mut egui::Ui) {
         let mut action = None;
         let mut config_button = None;
         egui::Panel::bottom("status_bar").show(ui, |ui| {
@@ -618,6 +626,9 @@ impl eframe::App for App {
 }
 
 #[cfg(test)]
+mod draw_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::session::StreamStats;
@@ -625,7 +636,7 @@ mod tests {
     use rtklib2_formats::ubx::cfg::ValGetResult;
     use rtklib2_formats::ubx::{Frame, Message, ReaderStats};
 
-    fn ver_decoded() -> Decoded {
+    pub(super) fn ver_decoded() -> Decoded {
         // 40 fixed bytes and two extensions of 30 bytes (UBX-22008968 R01, 3.14.15).
         let mut payload = vec![0u8; 100];
         payload[40..54].copy_from_slice(b"FWVER=HPG 1.32");

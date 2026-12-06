@@ -1588,7 +1588,7 @@ fn check_limits(info: &KeyInfo, raw: RawValue) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::session::request_frame;
     use rtklib2_formats::ubx::cfg::ValGet;
@@ -1734,7 +1734,7 @@ mod tests {
 
     /// A model that has read all four layers: RAM holds the fixture, the others hold
     /// nothing (an empty answer).
-    fn loaded() -> (ConfigModel, TagIssuer) {
+    pub(crate) fn loaded() -> (ConfigModel, TagIssuer) {
         let mut model = ConfigModel::new();
         let mut tags = TagIssuer::default();
         let requests = model.press_read(&mut tags);
