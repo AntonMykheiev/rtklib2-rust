@@ -225,13 +225,14 @@ impl Rtk {
     /// satellites have a valid phase. With [`RtkOptions::output_single`] it can also be
     /// [`SolutionStatus::Single`]: C then keeps the status of the single point position when
     /// the relative step ends early or its iteration fails (`src/rtkpos.c:2096-2099`, 2231,
-    /// 2402-2404); when the single point position was skipped, the status is the one that an
-    /// earlier call left. The values of the solution depend on how far the call came:
+    /// 2402-2404); on these paths, when the single point position was skipped, the status is
+    /// the one that an earlier call left. The values of the solution depend on how far the call came:
     ///
     /// * The relative step reached the float solution (`src/rtkpos.c:2192-2209`, also after
     ///   a failed iteration, 2079-2109): `position` and `covariance` are those of the states
-    ///   of the filter (after the time update, and after the measurement update when the
-    ///   iteration did not fail); with dynamics `velocity` is the filter velocity (without a
+    ///   of the filter (after the time update, and after the measurement update only when
+    ///   every iteration and the post-fit residuals of the rover succeeded, 2115 and
+    ///   2124-2125); with dynamics `velocity` is the filter velocity (without a
     ///   clock drift).
     /// * The relative step ended before it (no base record, 2413; base position error, 2016;
     ///   age error, 2032; no common satellite, 2039): they are the values of the single point
@@ -242,10 +243,10 @@ impl Rtk {
     /// `age` is the time difference of rover and base in s as a 32-bit value (the C `float`)
     /// from the age test on (2030, also after an age error); before it, it is 0.0 after a
     /// converged single point position (`src/pntpos.c:456`), else the value of an earlier
-    /// call. `satellites` is the C `ns`: the count of the post-fit step (2128-2133); after an
-    /// early end or a failed iteration (no post-fit step) the count that the single point
-    /// position of this call left, or that of an earlier call when that step failed or was
-    /// skipped. `ratio` is `None` (there is no
+    /// call. `satellites` is the C `ns`: the count of the post-fit step (2128-2133); when there was
+    /// no post-fit step (an early end, a failed iteration, or post-fit residuals of the rover
+    /// that failed, 2115) the count that the single point position of this call left, or
+    /// that of an earlier call when that step failed or was skipped. `ratio` is `None` (there is no
     /// ambiguity resolution). `velocity` is the last one written: by the filter (2203), by
     /// the single point position (`src/pntpos.c:693-695`), or `None` after the zero velocity
     /// of a position without a velocity. `time` is the C `sol.time`: the observation time
