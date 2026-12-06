@@ -185,9 +185,9 @@ impl SfrbxDecoder {
     /// not decoded: KE2 of [`navmsg::galileo_inav`](crate::navmsg::galileo_inav)). Gives
     /// [`Error::Ubx`] for a GPS satellite with fewer than 10 words (C: `raw->len<48+off`,
     /// `src/rcv/ublox.c:897-900`), for a GLONASS satellite with fewer than 4 words (C:
-    /// `raw->len<24+off`, `src/rcv/ublox.c:1119-1122`) and for a Galileo satellite with fewer than 8 words (C:
-    /// `raw->len<40+off`, `src/rcv/ublox.c:934-937`; for E5a `src/rcv/ublox.c:1000-1003`);
-    /// more words are ignored.
+    /// `raw->len<24+off`, `src/rcv/ublox.c:1119-1122`) and for a Galileo satellite with fewer
+    /// than 8 words (C: `raw->len<40+off`, `src/rcv/ublox.c:934-937`; for E5a
+    /// `src/rcv/ublox.c:1000-1003`); more words are ignored.
     pub fn decode(&mut self, sfrbx: &Sfrbx, time: Time) -> Result<Option<NavEvent>, Error> {
         let Some(system) = ids::system(sfrbx.gnss_id) else {
             return Ok(None);
