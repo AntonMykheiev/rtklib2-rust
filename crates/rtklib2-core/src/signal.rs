@@ -276,6 +276,20 @@ impl Code {
         }
     }
 
+    /// The carrier frequency (Hz) of the code of a satellite of `system`, as the C
+    /// function `sat2freq` finds it (`src/rtkcmn.c:766-785`). GLONASS takes
+    /// [`Code::glonass_frequency`] with the channel number of the satellite (the caller
+    /// gives the channel of the first record of the satellite); the other systems take
+    /// [`Code::frequency`]. `None` replaces the C result 0.0, also for a GLONASS code
+    /// when the channel is not known.
+    pub(crate) fn carrier_frequency(self, system: System, channel: Option<i32>) -> Option<f64> {
+        if system == System::Glonass {
+            self.glonass_frequency(channel?)
+        } else {
+            self.frequency(system)
+        }
+    }
+
     /// The priority of the code among the codes of the same frequency: a larger
     /// number is better. C: `getcodepri` without options, `src/rtkcmn.c:814-839`.
     /// The best listed code has 14 and each next one has one less.
@@ -661,5 +675,35 @@ mod tests {
         // GLONASS G1 "CPABX": A is better than X (rtkcmn.c:272).
         assert_eq!(Code::L1A.priority(System::Glonass), Some(12));
         assert_eq!(Code::L1X.priority(System::Glonass), Some(10));
+    }
+
+    /// `sat2freq` (`src/rtkcmn.c:766-785`) gives `code2freq` of the system and code: one
+    /// code per system gives the value of `frequency`, and a GLONASS code gives the
+    /// channel value or `None` without a channel. Expected values are the ICD values.
+    #[test]
+    fn carrier_frequency_follows_sat2freq() {
+        let fixed = [
+            (System::Gps, Code::L1C, 1.57542E9),
+            (System::Galileo, Code::L7Q, 1.20714E9),
+            (System::Qzss, Code::L5X, 1.17645E9),
+            (System::BeiDou, Code::L2I, 1.561098E9),
+            (System::Navic, Code::L5A, 1.17645E9),
+        ];
+        for (system, code, hertz) in fixed {
+            assert_eq!(code.carrier_frequency(system, None), Some(hertz));
+            // the channel is ignored outside GLONASS
+            assert_eq!(code.carrier_frequency(system, Some(3)), Some(hertz));
+            assert_eq!(code.carrier_frequency(system, None), code.frequency(system));
+        }
+        let channel = Some(-4);
+        assert_eq!(
+            Code::L1C.carrier_frequency(System::Glonass, channel),
+            Some(1_602_000_000.0 - 4.0 * 562_500.0)
+        );
+        assert_eq!(
+            Code::L2C.carrier_frequency(System::Glonass, channel),
+            Code::L2C.glonass_frequency(-4)
+        );
+        assert_eq!(Code::L1C.carrier_frequency(System::Glonass, None), None);
     }
 }

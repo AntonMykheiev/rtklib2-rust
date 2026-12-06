@@ -674,14 +674,10 @@ fn corrected_pseudorange(system: System, code: Code, group_delay: GroupDelay, p1
 
 /// The carrier frequency (Hz) of the code of a record. C: `sat2freq`,
 /// `src/rtkcmn.c:766-785`: a GLONASS satellite takes the channel of its first record
-/// (see [`SatData::channel`]); `None` replaces the C result 0.0.
+/// (see [`SatData::channel`]); `None` replaces the C result 0.0. The rule is
+/// [`Code::carrier_frequency`].
 fn carrier_frequency(sat: &SatData, code: Code) -> Option<f64> {
-    let system = sat.satellite.system();
-    if system == System::Glonass {
-        code.glonass_frequency(sat.channel?)
-    } else {
-        code.frequency(system)
-    }
+    code.carrier_frequency(sat.satellite.system(), sat.channel)
 }
 
 /// The rows of one iteration and the look angles of the used satellites.
