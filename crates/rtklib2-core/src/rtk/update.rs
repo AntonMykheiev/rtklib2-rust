@@ -10,9 +10,9 @@
 //! and starts the biases of new satellites. [`update_states`] calls both in the C order.
 //!
 //! Not ported here, with its owner: the fixed mode (`src/rtkpos.c:491-494`) and the moving
-//! base, out of milestone 1; the estimated ionosphere and troposphere (`udion`, `udtrop`,
-//! `src/rtkpos.c:941-950`) and the ionosphere-free combination in `udbias`
-//! (`src/rtkpos.c:865-868` and `891-905`), task S4-8; the receiver bias of GLONASS
+//! base, out of milestone 1; the estimated ionosphere (`udion`, `src/rtkpos.c:943-945`),
+//! task S4-8b (RR-80), and the ionosphere-free combination in `udbias`
+//! (`src/rtkpos.c:865-868` and `891-905`), task S4-8c (RR-81); the receiver bias of GLONASS
 //! (`udrcvbias`, `src/rtkpos.c:952-954`), the instantaneous ambiguity resolution and
 //! `icbias` (`src/rtkpos.c:846-848`, `873-875`), slice S5.
 //!
@@ -33,12 +33,13 @@
 //!   The other entries are sums of one term `1*P` and terms `0*P` in C, equal to the input
 //!   for a finite `P`.
 
+use super::atmosphere::update_troposphere;
 use super::slip::{
     LLI_HALFC, LLI_SLIP, detect_code_change, detect_doppler, detect_geometry_free,
     detect_loss_of_lock, single_difference, slot_frequency, track_for, used_frequencies,
 };
 use super::state::{ObsRecord, StateKey, States, Tracks};
-use super::{RtkEvent, RtkMode, RtkOptions};
+use super::{RtkEvent, RtkMode, RtkOptions, RtkTroposphere};
 use crate::consts::{CLIGHT, RE_WGS84};
 use crate::coord::{covariance_to_ecef, ecef_to_geodetic, norm, sum_products};
 use crate::ephemeris::Navigation;
@@ -282,8 +283,8 @@ pub(super) fn update_biases(
 ) {
     let options = input.options;
     // C uses `opt.nf` at 815 and in the detectors, and `NF(opt)` at 835 and 840. They are
-    // equal without the ionosphere-free combination (`NF` is 1 with it). Seam for S4-8
-    // (task RR-70): there the loops of 835 and 840 take 1 and the others stay.
+    // equal without the ionosphere-free combination (`NF` is 1 with it). Seam for S4-8c
+    // (task RR-81): there the loops of 835 and 840 take 1 and the others stay.
     let nf = used_frequencies(options);
     let tt = input.tt;
     let pairs: Vec<(&ObsRecord, &ObsRecord)> = input
@@ -345,7 +346,7 @@ pub(super) fn update_biases(
             states.add_variance(key, options.bias_noise * options.bias_noise * tt.abs());
             let track = track_for(tracks, *satellite, options);
             // the ionosphere-free combination adds the slip of the second frequency (865-868,
-            // S4-8)
+            // S4-8c)
             if track.slip[k] & LLI_SLIP == 0 && track.reject_count[k] < MAX_REJECTS {
                 continue; // 869
             }
@@ -356,7 +357,7 @@ pub(super) fn update_biases(
             // C clears `icbias` here for a satellite that is not GLONASS (873-875, S5)
         }
         // estimate the approximate phase bias by the phase difference minus the code
-        // difference, 879-905 (the ionosphere-free combination is S4-8)
+        // difference, 879-905 (the ionosphere-free combination is S4-8c)
         let mut bias = alloc::vec![0.0_f64; pairs.len()];
         let mut offset = 0.0;
         let mut j = 0_u32;
@@ -416,8 +417,13 @@ pub(super) fn update_states(
 ) {
     // temporal update of the position, velocity and acceleration, 936-939
     update_position(states, input.tt, input.solution, input.options, events);
-    // the update of the ionosphere (`udion`) and the troposphere (`udtrop`), 941-950, is
-    // task S4-8; the update of the receiver bias of GLONASS (`udrcvbias`), 952-954, is S5
+    // the update of the ionosphere (`udion`, 943-945) is task S4-8b (RR-80); the update of the
+    // troposphere (`udtrop`, 947-949). C computes `bl` at 942 for `udion` only: `udtrop` does
+    // not read it (603). The update of the receiver bias of GLONASS (`udrcvbias`, 952-954) is
+    // S5.
+    if input.options.troposphere != RtkTroposphere::Model {
+        update_troposphere(states, input.tt, input.options);
+    }
     update_biases(states, tracks, input, events);
 }
 
@@ -1158,8 +1164,8 @@ mod tests {
         assert_eq!(s.states.variance(s.key(0, 1)), 4.0 + (1e-4 * 1e-4) * 30.0);
     }
 
-    /// 930-959: `update_states` runs `udpos`, then `udbias`; no other state is made (the
-    /// ionosphere and the troposphere are not estimated).
+    /// 930-959: `update_states` runs `udpos`, then `udbias`; with the model troposphere and
+    /// without an ionosphere option no other state is made.
     #[test]
     fn update_states_sets_the_position_and_the_biases_only() {
         let mut s = Setup::new();
@@ -1183,5 +1189,56 @@ mod tests {
         assert_eq!(s.states.value(s.key(1, 1)), bias_of(&r1, &b1, 1, GPS_L2));
         assert_eq!(s.tracks.calls(), 1);
         assert!(s.events.is_empty());
+    }
+
+    /// RR-70, rule R5, 941-950: with an estimated troposphere `update_states` runs `udpos`,
+    /// then `udtrop` (both zenith wet delays start with `INIT_ZWD` 0.15, with `SQR(std[2])`;
+    /// the gradients with `EstimateGradient`), then `udbias`; with `Model` no troposphere key
+    /// is held.
+    #[test]
+    fn update_states_starts_the_troposphere_only_with_an_estimate() {
+        let (r1, b1) = pair(1);
+        let obs = [r1.clone(), b1.clone()];
+        let nav = nav();
+        let run = |troposphere: RtkTroposphere| {
+            let mut s = Setup::new();
+            s.options.troposphere = troposphere;
+            let input = TimeUpdate {
+                tt: 0.0,
+                solution: &START,
+                obs: &obs,
+                rover: &[0],
+                base: &[1],
+                nav: &nav,
+                options: &s.options,
+            };
+            update_states(&mut s.states, &mut s.tracks, &input, &mut s.events);
+            s.states
+        };
+        let held = |states: &States| -> Vec<StateKey> {
+            states
+                .keys()
+                .iter()
+                .copied()
+                .filter(|key| matches!(key, StateKey::Troposphere(..)))
+                .collect()
+        };
+        let states = run(RtkTroposphere::Model);
+        assert!(held(&states).is_empty());
+        let states = run(RtkTroposphere::Estimate);
+        let zenith = |receiver| StateKey::Troposphere(receiver, 0);
+        assert_eq!(
+            held(&states),
+            [zenith(Receiver::Rover), zenith(Receiver::Base)]
+        );
+        for receiver in [Receiver::Rover, Receiver::Base] {
+            assert_eq!(states.value(zenith(receiver)), 0.15);
+            assert_eq!(states.variance(zenith(receiver)), 0.3 * 0.3);
+        }
+        let states = run(RtkTroposphere::EstimateGradient);
+        assert_eq!(held(&states).len(), 6);
+        // the position block and the bias are made as without the troposphere
+        assert!((0..9).all(|k| states.contains(pos(k))));
+        assert!(states.contains(StateKey::Bias(1, r1.satellite)));
     }
 }

@@ -4,10 +4,10 @@
 //! satellites that rover and base have in common, the double differences with their
 //! variances, and the covariance of the double differences. C: `zdres`, `zdres_sat`,
 //! `selsat`, `validobs`, `ddres`, `varerr` and `ddcov` of `src/rtkpos.c`, for the float
-//! solution with the model troposphere.
+//! solution with the model or the estimated troposphere.
 //!
 //! The parts that later tasks add are named in a comment at their C place: the ionosphere
-//! and troposphere states and the ionosphere-free combination (S4-8, RR-70), the baseline
+//! states (S4-8b, RR-80), the ionosphere-free combination (S4-8c, RR-81), the baseline
 //! constraint (S4-9, RR-71). Not ported here: the antenna correction (`antmodel` gives 0
 //! without antenna data, S6), the SNR mask (`testsnr`, S6), the excluded satellites of the
 //! options (`exsats`, S6), the receiver standard deviation term of `varerr` (`err[7]`,
@@ -27,6 +27,7 @@
 //! * A satellite without look angles has the elevation 0.0 in [`common_satellites`]: this is
 //!   the C behaviour, the array `azel` starts with zeros (`src/rtkpos.c:1996`).
 
+use super::atmosphere::{TroposphereFactors, add_troposphere_terms, troposphere_factors};
 use super::filter::Measurement;
 use super::slip::{LLI_HALFC, LLI_SLIP, slot_frequency, track_for, used_frequencies};
 use super::state::{MAX_FREQUENCIES, ObsRecord, StateKey, States, Tracks};
@@ -41,6 +42,7 @@ use crate::geometry::{azimuth_elevation, geometric_distance};
 use crate::math;
 use crate::sat::{Satellite, System};
 use crate::spp::{error_factor, is_excluded};
+use crate::time::Time;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::f64::consts::PI;
@@ -116,7 +118,7 @@ pub(super) fn nonzero(value: f64) -> Option<f64> {
 
 /// The zero-difference residuals of the records of one receiver. C: `zdres`
 /// (`src/rtkpos.c:1022-1086`) with `zdres_sat` (`961-1005`, the branch without the
-/// ionosphere-free combination; that one is S4-8, lines 968-989).
+/// ionosphere-free combination; that one is S4-8c (RR-81), lines 968-989).
 ///
 /// `states[i]` is the satellite state of `records[i]` (`None` when the satellite has none);
 /// `position` is the receiver position (ECEF, m); `receiver` names the receiver in the
@@ -206,10 +208,10 @@ fn record_difference(
     let (mapfh, _) = niell_mapping(record.time, site.geodetic, elevation); // 1064
     r += mapfh * site.zhd; // 1065
     let dant = NO_ANTENNA_CORRECTION; // 1067-1069, S6
-    // C `NF(opt)` (`src/rtkpos.c:79`, line 1029). Seam S4-8 (RR-70): with the
+    // C `NF(opt)` (`src/rtkpos.c:79`, line 1029). Seam S4-8c (RR-81): with the
     // ionosphere-free combination it is 1.
     let slots = used_frequencies(options);
-    // Seam S4-8 (RR-70): the ionosphere-free branch of `zdres_sat` (968-989) makes one
+    // Seam S4-8c (RR-81): the ionosphere-free branch of `zdres_sat` (968-989) makes one
     // combined phase and code residual from slot 0 and a second slot, here.
     // zdres_sat, 991-1003; the SNR mask of 995-997 is S6
     let values = record.phase.iter().zip(&record.pseudorange);
@@ -301,7 +303,7 @@ pub(crate) struct VarianceTerms {
 /// The variance of the single difference (rover minus base) of one satellite and one
 /// measurement (m^2). C: `varerr`, `src/rtkpos.c:401-447`: the factor 2.0 of line 434 and the
 /// two SNR terms of lines 437-438 (rover and base) count both receivers. It is without the
-/// ionosphere-free factor (445, S4-8) and without the receiver standard deviation term
+/// ionosphere-free factor (445, S4-8c) and without the receiver standard deviation term
 /// (440-443, `err[7]`, open question Q4).
 ///
 /// The factor `fact` is the code error ratio of the frequency for code, and for phase the
@@ -349,7 +351,7 @@ pub(crate) fn measurement_variance(options: &RtkOptions, terms: &VarianceTerms) 
         };
         var += e * e * (term(terms.snr_rover) + term(terms.snr_base));
     }
-    // Seam S4-8 (RR-70): with the ionosphere-free combination C multiplies `var` by
+    // Seam S4-8c (RR-81): with the ionosphere-free combination C multiplies `var` by
     // `SQR(3.0)` here (line 445).
     var
 }
@@ -403,6 +405,10 @@ pub(crate) struct DoubleDifferenceInput<'a> {
     pub(crate) states: &'a States,
     /// The base position (C `rtk->rb`).
     pub(crate) base_position: &'a [f64; 3],
+    /// The solution time (C `rtk->sol.time`), the time of the troposphere mapping (C
+    /// `prectrop(rtk->sol.time,...)`, `src/rtkpos.c:1246-1247`). It is not the time of the
+    /// records.
+    pub(crate) time: Time,
     /// The time difference of base and rover (s) (C `dt`).
     pub(crate) dt: f64,
     /// The options.
@@ -429,7 +435,8 @@ pub(crate) struct DoubleDifferences {
 }
 
 /// The double differences of the residuals. C: `ddres`, `src/rtkpos.c:1213-1444`, without
-/// the parts of S4-8 and S4-9 (see the seam comments in the code).
+/// the parts of S4-8b, S4-8c and S4-9 (see the seam comments in the code); the troposphere
+/// terms of the estimated troposphere (1241-1248 and 1304-1312) are in.
 ///
 /// It writes the tracks of the satellites: first all `code_residual` and `phase_residual`
 /// become `None` (1235-1237); then the residual of each satellite that is the second one of
@@ -458,6 +465,10 @@ pub(crate) struct DoubleDifferences {
 /// variance 0.0 (also a state that is not held and has no kept variance), the variance is
 /// equal to the square, as in C.
 ///
+/// With an estimated troposphere each row, code or phase, has the troposphere terms after the
+/// position coefficients (1304-1312): see [`add_troposphere_terms`]. The factors are made once
+/// for all common satellites (1245-1248) with the time of the input, the solution time.
+///
 /// `Ri` and `Rj` come from [`measurement_variance`] with the rover elevation (1384-1391);
 /// a phase row has 0.01 added to `Ri` when the rover record of the first satellite has the
 /// half-cycle flag in the slot, and the same for `Rj` and the second satellite (1393-1394).
@@ -471,7 +482,7 @@ pub(crate) fn double_differences(
     pass: DoubleDifferencePass,
 ) -> DoubleDifferences {
     let options = input.options;
-    // C `NF(opt)` (`src/rtkpos.c:79`, line 1221). Seam S4-8 (RR-70): with the
+    // C `NF(opt)` (`src/rtkpos.c:79`, line 1221). Seam S4-8c (RR-81): with the
     // ionosphere-free combination it is 1.
     let slots = used_frequencies(options);
     let rover_position = position(input.states);
@@ -487,8 +498,10 @@ pub(crate) fn double_differences(
         track.code_residual = [None; MAX_FREQUENCIES]; // 1235-1237
         track.phase_residual = [None; MAX_FREQUENCIES];
     }
-    // Seam S4-8 (RR-70): the ionosphere factor `im` (1241-1244) and the troposphere factors
-    // `tropu`, `tropr`, `dtdxu`, `dtdxr` (1245-1248) are made here.
+    // Seam S4-8b (RR-80): the ionosphere factor `im` (1241-1244) is made here.
+    // The troposphere factors `tropu`, `tropr`, `dtdxu`, `dtdxr` (1245-1248); the list is
+    // empty with the model troposphere.
+    let troposphere = troposphere_factors(input);
     let mut out = DoubleDifferences::default();
     for group in 0..SYSTEM_GROUPS {
         for f in 0..slots * 2 {
@@ -505,7 +518,9 @@ pub(crate) fn double_differences(
             };
             let mut count = 0;
             for j in 0..input.pairs.len() {
-                if let Some(row) = pair_row(input, tracks, events, &group_pass, (i, j)) {
+                if let Some(row) =
+                    pair_row(input, tracks, events, (&group_pass, &troposphere), (i, j))
+                {
                     out.reference_variances.push(row.variances.0);
                     out.satellite_variances.push(row.variances.1);
                     out.trace.push(row.trace);
@@ -589,7 +604,7 @@ fn pair_row(
     input: &DoubleDifferenceInput,
     tracks: &mut Tracks,
     events: &mut Vec<RtkEvent>,
-    pass: &Pass,
+    (pass, troposphere): (&Pass, &[TroposphereFactors]),
     (i, j): (usize, usize),
 ) -> Option<PairRow> {
     let Pass {
@@ -635,11 +650,15 @@ fn pair_row(
         .enumerate()
         .map(|(k, (ei, ej))| (StateKey::Position(k), -ei + ej))
         .collect();
-    // Seam S4-8 (RR-70): the ionosphere terms (1294-1303) and the troposphere terms
-    // (1304-1312) change `v` and `h` here.
+    // Seam S4-8b (RR-80): the ionosphere terms (1294-1303) change `v` and `h` here.
+    // The troposphere terms (1304-1312), for code and phase rows: `troposphere` has one entry
+    // for each pair, and none with the model troposphere.
+    if let (Some(factor_i), Some(factor_j)) = (troposphere.get(i), troposphere.get(j)) {
+        add_troposphere_terms((&mut v, &mut h), options, (factor_i, factor_j));
+    }
     let (key_i, key_j) = (StateKey::Bias(frq, sat_i), StateKey::Bias(frq, sat_j));
     if !code {
-        // 1313-1325; the ionosphere-free branch 1326-1331 is S4-8 (RR-70)
+        // 1313-1325; the ionosphere-free branch 1326-1331 is S4-8c (RR-81)
         v -= CLIGHT / freq_i * input.states.value(key_i)
             - CLIGHT / freq_j * input.states.value(key_j);
         h.push((key_i, CLIGHT / freq_i));
@@ -742,8 +761,8 @@ mod tests {
     use crate::consts::{FREQL1, FREQL2, RE_WGS84};
     use crate::coord::{enu_rotation, geodetic_to_ecef};
     use crate::ephemeris::GroupDelay;
+    use crate::rtk::RtkTroposphere;
     use crate::signal::Code;
-    use crate::time::Time;
 
     fn sat(system: System, prn: u8) -> Satellite {
         Satellite::new(system, prn).unwrap()
@@ -1294,6 +1313,7 @@ mod tests {
                 pairs: &pairs,
                 states: &self.states,
                 base_position: &self.base_position,
+                time: epoch(),
                 dt: self.dt,
                 options: &self.options,
             };
@@ -1874,5 +1894,165 @@ mod tests {
         assert_eq!(out[0].frequency, [Some(f1), Some(f2), None, None]);
         assert_eq!(out[0].phase[0], Some(1.0e8 * CLIGHT / f1 - r - 0.0));
         assert_eq!(out[0].phase[1], Some(7.0e7 * CLIGHT / f2 - r - 0.0));
+    }
+
+    // ---- the troposphere terms (RR-70) ----
+
+    /// The C lines 1166-1180 (`prectrop`) worked out in the test, in C order, from the wet
+    /// mapping of `niell_mapping`: the delay and `dtdx` with or without the gradient terms.
+    fn c_prectrop(
+        geodetic: &[f64; 3],
+        (az, el): (f64, f64),
+        x: [f64; 3],
+        gradients: bool,
+    ) -> (f64, [f64; 3]) {
+        let (_, mut m_w) = niell_mapping(epoch(), geodetic, el); // 1166
+        let mut dtdx = [0.0; 3];
+        if gradients && el > 0.0 {
+            let cotz = 1.0 / math::tan(el); // 1171
+            let grad_n = m_w * cotz * math::cos(az); // 1172
+            let grad_e = m_w * cotz * math::sin(az); // 1173
+            m_w += grad_n * x[1] + grad_e * x[2]; // 1174
+            dtdx[1] = grad_n * x[0]; // 1175
+            dtdx[2] = grad_e * x[0]; // 1176
+        }
+        dtdx[0] = m_w; // 1179
+        (m_w * x[0], dtdx) // 1180
+    }
+
+    /// Two GPS satellites, G01 first with the rover elevation 60 degrees, a rover and a base
+    /// on the earth and other look angles for each receiver, no phase bias state with a value.
+    fn troposphere_case(troposphere: RtkTroposphere) -> Case {
+        let mut case = Case::new(&[(g(1), 60.0), (g(2), 30.0)]);
+        case.options.troposphere = troposphere;
+        let rover_position = geodetic_to_ecef(&geodetic());
+        for (k, value) in rover_position.into_iter().enumerate() {
+            case.states.init(StateKey::Position(k), value, 1.0);
+        }
+        case.base_position = geodetic_to_ecef(&[35.001 * D2R, 135.0 * D2R, 60.0]);
+        for (zero_difference, azimuth) in case.rover.iter_mut().zip([1.25, 2.5]) {
+            if let Some(look) = zero_difference.look.as_mut() {
+                look.azimuth = azimuth;
+            }
+        }
+        for (zero_difference, (azimuth, elevation)) in
+            case.base.iter_mut().zip([(0.5, 1.0), (3.0, 0.5)])
+        {
+            zero_difference.look = Some(Look {
+                unit: [0.0; 3],
+                azimuth,
+                elevation,
+            });
+        }
+        if troposphere != RtkTroposphere::Model {
+            let values = [
+                (Receiver::Rover, [0.125, 0.0625, -0.03125]),
+                (Receiver::Base, [0.25, 0.03125, -0.0625]),
+            ];
+            let held = if troposphere == RtkTroposphere::Estimate {
+                1
+            } else {
+                3
+            };
+            for (receiver, x) in values {
+                for (k, value) in x.into_iter().enumerate().take(held) {
+                    case.states
+                        .init(StateKey::Troposphere(receiver, k), value, 1.0);
+                }
+            }
+        }
+        case
+    }
+
+    fn troposphere_entries(row: &Measurement) -> Vec<(StateKey, f64)> {
+        row.h
+            .iter()
+            .copied()
+            .filter(|(key, _)| matches!(key, StateKey::Troposphere(..)))
+            .collect()
+    }
+
+    /// RR-70, rule R4, C 1229, 1241-1248 and 1304-1312: with an estimated troposphere the
+    /// phase row and the code row of the second satellite have `v` of the model case minus
+    /// `(tropu[i]-tropu[j])-(tropr[i]-tropr[j])` and the coefficients `dtdxu[k+i*3]-dtdxu[k+j*3]`
+    /// of the rover and the negative of the base ones, 1 per receiver with `Estimate` and 3
+    /// with `EstimateGradient`. The rover delays use the geodetic position of the states and
+    /// the rover look angles, the base ones the base position and the base look angles. With
+    /// `Model` no row has a troposphere key and the other coefficients do not change.
+    #[test]
+    fn the_troposphere_terms_change_the_residual_and_the_coefficients() {
+        let mut model = troposphere_case(RtkTroposphere::Model);
+        let model_out = model.run(true);
+        assert_eq!(model_out.rows.len(), 2);
+        assert!(
+            model_out
+                .rows
+                .iter()
+                .all(|r| troposphere_entries(r).is_empty())
+        );
+        let rover = ecef_to_geodetic(&geodetic_to_ecef(&geodetic()));
+        let base = ecef_to_geodetic(&geodetic_to_ecef(&[35.001 * D2R, 135.0 * D2R, 60.0]));
+        // rover look (azimuth, elevation) of G01 and G02, base look of G01 and G02
+        let rover_look = [(1.25, 60.0 * D2R), (2.5, 30.0 * D2R)];
+        let base_look = [(0.5, 1.0), (3.0, 0.5)];
+        let rover_x = [0.125, 0.0625, -0.03125];
+        let base_x = [0.25, 0.03125, -0.0625];
+        for (troposphere, count) in [
+            (RtkTroposphere::Estimate, 1),
+            (RtkTroposphere::EstimateGradient, 3),
+        ] {
+            let gradients = troposphere == RtkTroposphere::EstimateGradient;
+            let mut case = troposphere_case(troposphere);
+            let out = case.run(true);
+            assert_eq!(out.rows.len(), 2, "{troposphere:?}");
+            let delay =
+                |geodetic, look: [(f64, f64); 2], x, k| c_prectrop(geodetic, look[k], x, gradients);
+            let (tu_i, du_i) = delay(&rover, rover_look, rover_x, 0);
+            let (tu_j, du_j) = delay(&rover, rover_look, rover_x, 1);
+            let (tr_i, dr_i) = delay(&base, base_look, base_x, 0);
+            let (tr_j, dr_j) = delay(&base, base_look, base_x, 1);
+            // the terms are not 0.0 and the two receivers differ
+            assert!((tu_i - tu_j) - (tr_i - tr_j) != 0.0);
+            let mut expected_h = Vec::new();
+            for k in 0..count {
+                expected_h.push((StateKey::Troposphere(Receiver::Rover, k), du_i[k] - du_j[k]));
+            }
+            for k in 0..count {
+                expected_h.push((
+                    StateKey::Troposphere(Receiver::Base, k),
+                    -(dr_i[k] - dr_j[k]),
+                ));
+            }
+            for (row, model_row) in out.rows.iter().zip(&model_out.rows) {
+                assert_eq!(row.v, model_row.v - ((tu_i - tu_j) - (tr_i - tr_j)));
+                assert_eq!(troposphere_entries(row), expected_h, "{troposphere:?}");
+                // the other coefficients are those of the model case
+                let others = |r: &Measurement| -> Vec<(StateKey, f64)> {
+                    r.h.iter()
+                        .copied()
+                        .filter(|(key, _)| !matches!(key, StateKey::Troposphere(..)))
+                        .collect()
+                };
+                assert_eq!(others(row), others(model_row));
+            }
+        }
+    }
+
+    /// RR-70, rule R4, C 1306 and `H` NULL (2118): the pass after the update has no rows and
+    /// its residuals carry the troposphere term, equal to the `v` of the first pass.
+    #[test]
+    fn the_post_fit_pass_has_the_troposphere_term_in_the_residual() {
+        let mut case = troposphere_case(RtkTroposphere::EstimateGradient);
+        let first = case.run(true);
+        let mut case = troposphere_case(RtkTroposphere::EstimateGradient);
+        let post = case.run(false);
+        assert!(post.rows.is_empty());
+        assert_eq!(post.trace.len(), 2);
+        let first_v: Vec<f64> = first.rows.iter().map(|r| r.v).collect();
+        let post_v: Vec<f64> = post.trace.iter().map(|t| t.residual).collect();
+        assert_eq!(post_v, first_v);
+        let mut model = troposphere_case(RtkTroposphere::Model);
+        let model_v: Vec<f64> = model.run(false).trace.iter().map(|t| t.residual).collect();
+        assert_ne!(post_v, model_v);
     }
 }

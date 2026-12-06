@@ -24,6 +24,8 @@
 //!
 //! * `state`: the store of the states (C `rtk->x`, `rtk->P`), the satellite tracks (C
 //!   `rtk->ssat`) and the observation records;
+//! * `atmosphere`: the estimated troposphere: the time update of its states, the delay of a
+//!   satellite and the terms of the double differences (C `udtrop`, `prectrop`, `ddres`);
 //! * `filter`: the measurement update of the states (C `filter`);
 //! * `residuals`: the zero-difference residuals, the common satellites and the double
 //!   differences (C `zdres`, `selsat`, `ddres`);
@@ -92,6 +94,8 @@ use residuals::nonzero;
 use slip::{LLI_HALFC, LLI_SLIP, used_frequencies};
 use state::StateKey;
 
+mod atmosphere;
+
 mod state;
 
 mod filter;
@@ -136,9 +140,10 @@ const DEFAULT_ACCELERATION_VARIANCE_LIMIT: f64 = 0.25; // C: `thresar[1]`, `src/
 /// between the calls, as the C `rtk_t` does. The crate `rtklib2-formats` reads the
 /// observation and navigation files; this crate does no input or output.
 ///
-/// In this version the engine takes the Saastamoinen model for the troposphere, no
-/// ionosphere state, no baseline constraint and no base interpolation: [`Rtk::new`] rejects
-/// the options that ask for more (see there).
+/// In this version the engine takes the Saastamoinen model or the estimated troposphere
+/// (zenith wet delay, with or without gradients), no ionosphere state or ionosphere-free
+/// combination, no baseline constraint and no base interpolation: [`Rtk::new`] rejects the
+/// options that ask for more (see there).
 ///
 /// ```
 /// use rtklib2_core::Error;
@@ -193,14 +198,14 @@ impl Rtk {
     /// Gives [`Error::InvalidOptions`] when an option is not valid (the number of frequencies is
     /// not 1 to 4, the number of iterations is 0, a number is not finite or is negative where
     /// it must not be), and for the options that this version does not handle yet:
-    /// `ionosphere` is not [`RtkIonosphere::Off`] (an estimated ionosphere or the
-    /// ionosphere-free combination, task RR-70), `troposphere` is not
-    /// [`RtkTroposphere::Model`] (an estimated troposphere, task RR-70), `baseline` is set (the
-    /// baseline length constraint, task RR-71) or `interpolate_base` is true (task RR-71).
+    /// `ionosphere` is not [`RtkIonosphere::Off`] (an estimated ionosphere, task RR-80, or the
+    /// ionosphere-free combination, task RR-81), `baseline` is set (the baseline length
+    /// constraint, task RR-71) or `interpolate_base` is true (task RR-71). The troposphere
+    /// options [`RtkTroposphere::Estimate`] and [`RtkTroposphere::EstimateGradient`] are
+    /// accepted.
     pub fn new(options: RtkOptions) -> Result<Rtk, Error> {
         options.validate()?;
         if options.ionosphere != RtkIonosphere::Off
-            || options.troposphere != RtkTroposphere::Model
             || options.baseline.is_some()
             || options.interpolate_base
         {
@@ -319,7 +324,7 @@ impl Rtk {
     /// [`SatelliteStatus::spp_valid`] (`src/rtkpos.c:308`); this list has all of them. Each
     /// entry has one status for each frequency in use: [`RtkOptions::frequencies`], or 1 with
     /// the ionosphere-free combination (C `NF`, `src/rtkpos.c:79`, used at 225 and 229).
-    /// The ionosphere is `None` in this version (task RR-70).
+    /// The ionosphere is `None` in this version (task RR-80).
     pub fn satellites(&self) -> Vec<SatelliteStatus> {
         let count = used_frequencies(&self.options);
         self.tracks
@@ -361,7 +366,9 @@ impl Rtk {
     ///
     /// Each block is `Some` when its first state is held: the position after the first time
     /// update (C 498), the velocity and the acceleration with dynamics (C 500-501). The
-    /// troposphere is `None` in this version (task RR-70).
+    /// troposphere of a receiver is `Some` when its zenith wet delay state is held (C `udtrop`
+    /// starts it at 611-612, `$TROP` of `rtkoutstat` prints it at 286-293): the zenith wet
+    /// delay and the two gradients (0.0 for a gradient that is not held).
     pub fn states(&self) -> RtkStates {
         let block = |first: usize| {
             self.states
@@ -372,7 +379,12 @@ impl Rtk {
             position: block(0),
             velocity: block(3),
             acceleration: block(6),
-            troposphere: [None, None],
+            troposphere: [Receiver::Rover, Receiver::Base].map(|receiver| {
+                let value = |k: usize| self.states.value(StateKey::Troposphere(receiver, k));
+                self.states
+                    .contains(StateKey::Troposphere(receiver, 0))
+                    .then(|| [value(0), value(1), value(2)])
+            }),
         }
     }
 
@@ -945,7 +957,9 @@ pub struct RtkStates {
     /// `src/rtkpos.c:1170`, stored in `x[i+1]` and `x[i+2]`, line 1174; they have no unit, and
     /// `grad_n` and `grad_e` of lines 1172-1173 are their coefficients). C: `x[IT]` to `x[IT+2]`;
     /// `$TROP` prints only the zenith wet delay (`src/rtkpos.c:291`), so the gradients have no
-    /// `rtkoutstat` source. `None` without the state.
+    /// `rtkoutstat` source. With `Estimate` the gradients are not states and the view gives 0.0
+    /// for them, as C has `NT` 2 then (`src/rtkpos.c:82`) and `prectrop` takes no gradient term
+    /// (`src/rtkpos.c:1178`). `None` without the state.
     pub troposphere: [Option<[f64; 3]>; 2],
 }
 
@@ -1230,8 +1244,9 @@ mod tests {
     }
 
     /// `Rtk::new` takes the default options, rejects invalid options, and rejects each option
-    /// that a later task of the slice lifts (RR-70: the ionosphere and the troposphere;
-    /// RR-71: the baseline constraint and the base interpolation).
+    /// that a later task of the slice lifts (RR-80 and RR-81: the estimated ionosphere and
+    /// the ionosphere-free combination; RR-71: the baseline constraint and the base
+    /// interpolation).
     #[test]
     fn new_accepts_the_default_and_rejects_the_options_of_later_tasks() {
         assert!(Rtk::new(RtkOptions::default()).is_ok());
@@ -1242,11 +1257,22 @@ mod tests {
         };
         rejected(&|o| o.ionosphere = RtkIonosphere::IonoFree);
         rejected(&|o| o.ionosphere = RtkIonosphere::Estimate);
-        rejected(&|o| o.troposphere = RtkTroposphere::Estimate);
-        rejected(&|o| o.troposphere = RtkTroposphere::EstimateGradient);
         rejected(&|o| o.baseline = Some(BaselineConstraint::new(10.0, 0.1)));
         rejected(&|o| o.interpolate_base = true);
         rejected(&|o| o.frequencies = 0); // `validate` runs first
+    }
+
+    /// RR-70, rule R1: `Rtk::new` takes both estimated troposphere options. C `rtkinit`
+    /// (`src/rtkpos.c:2241-2273`) takes every `tropopt`.
+    #[test]
+    fn new_accepts_the_estimated_troposphere() {
+        for troposphere in [RtkTroposphere::Estimate, RtkTroposphere::EstimateGradient] {
+            let options = RtkOptions {
+                troposphere,
+                ..RtkOptions::default()
+            };
+            assert!(Rtk::new(options).is_ok(), "{troposphere:?}");
+        }
     }
 
     /// `Rtk::options` gives the options of `new`.
@@ -1349,6 +1375,33 @@ mod tests {
         assert_eq!(
             (states.velocity, states.acceleration, states.troposphere),
             (None, None, [None, None])
+        );
+    }
+
+    /// RR-70, rule R6: the troposphere of a receiver is `Some([x0, x1, x2])` when its zenith
+    /// wet delay state is held (C `$TROP`, `src/rtkpos.c:286-293`, the keys of `udtrop`
+    /// 611-616), and `None` otherwise; a gradient that is not held is 0.0.
+    #[test]
+    fn states_view_gives_the_troposphere_states() {
+        let mut rtk = Rtk::new(RtkOptions::default()).unwrap();
+        assert_eq!(rtk.states().troposphere, [None, None]);
+        // a gradient without the zenith wet delay does not make the view
+        rtk.states
+            .init(StateKey::Troposphere(Receiver::Base, 1), 0.5, 1.0);
+        assert_eq!(rtk.states().troposphere, [None, None]);
+        rtk.states
+            .init(StateKey::Troposphere(Receiver::Rover, 0), 0.125, 1.0);
+        assert_eq!(rtk.states().troposphere, [Some([0.125, 0.0, 0.0]), None]);
+        // all six keys, with different values: the order is zenith, north, east
+        for (receiver, base) in [(Receiver::Rover, 0.25), (Receiver::Base, 0.75)] {
+            for (k, value) in [base, base + 0.0625, base + 0.125].into_iter().enumerate() {
+                rtk.states
+                    .init(StateKey::Troposphere(receiver, k), value, 1.0);
+            }
+        }
+        assert_eq!(
+            rtk.states().troposphere,
+            [Some([0.25, 0.3125, 0.375]), Some([0.75, 0.8125, 0.875])]
         );
     }
 }
