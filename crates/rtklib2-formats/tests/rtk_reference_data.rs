@@ -10,8 +10,9 @@
 mod common;
 
 use common::{
-    RTK_MESSAGE_KINDS, RTK_RUNS, RtkMessage, RtkMessageKind, RtkTraceLine, parse_pos_lines,
-    parse_rtk_message, parse_rtk_trace_extract, parse_stat, read_rtk_run_file, testdata,
+    RTK_MESSAGE_KINDS, RTK_RUNS, RtkMessage, RtkMessageKind, RtkTraceLine, conf_entries,
+    conf_value, parse_pos_lines, parse_rtk_message, parse_rtk_trace_extract, parse_stat,
+    read_rtk_run_file, testdata,
 };
 use rtklib2_core::sat::System;
 use rtklib2_formats::rinex::read_obs_file;
@@ -39,9 +40,6 @@ const MESSAGE_ORDER: [RtkMessageKind; RTK_MESSAGE_KINDS] = [
 
 /// Number of keys of an option file (section 13, part (c)).
 const CONF_KEYS: usize = 82;
-
-/// Width of the key column of an option file: `"%-18s =%s"` of `saveopts`.
-const CONF_KEY_WIDTH: usize = 18;
 
 /// Number of epochs of every observation file of these runs.
 const EPOCHS: usize = 120;
@@ -348,25 +346,6 @@ const RUNS: [RunFacts; 20] = [
         sizes: [16739, 1218779, 8467],
     },
 ];
-
-fn conf_entries(text: &str) -> Vec<(String, String)> {
-    text.lines()
-        .map(|line| {
-            let (key, value) = line.split_once('=').expect("key=value");
-            assert_eq!(key.len(), CONF_KEY_WIDTH + 1, "key column of {line:?}");
-            assert!(key.ends_with(' '), "key column of {line:?}");
-            (key.trim().to_string(), value.to_string())
-        })
-        .collect()
-}
-
-fn conf_value<'a>(entries: &'a [(String, String)], key: &str) -> &'a str {
-    &entries
-        .iter()
-        .find(|(k, _)| k == key)
-        .unwrap_or_else(|| panic!("no key {key}"))
-        .1
-}
 
 #[test]
 fn runs_are_the_20_of_section_14() {
