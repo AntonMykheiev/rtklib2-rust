@@ -679,7 +679,7 @@ fn pseudorange_variance(elevation: f64, system: System) -> f64 {
 /// systems are chosen by [`SppOptions::systems`]). QZSS ignores the bit 0 of the health
 /// (542). GLONASS is unhealthy when `(svh & 9) != 0 || (svh & 6) == 4` (543-547); every
 /// other system when the health is not 0 (548-551). A variance above 300^2 excludes (552).
-fn is_excluded(system: System, state: &SatState) -> bool {
+pub(crate) fn is_excluded(system: System, state: &SatState) -> bool {
     let mut svh = state.health;
     if system == System::Qzss {
         svh &= QZSS_HEALTH_MASK;
