@@ -244,6 +244,115 @@ pub fn klobuchar_delay(
         }
 }
 
+/// Lowest height for the NMF mapping (m). C: `-1000.0`, `src/rtkcmn.c:3881`.
+const NMF_MIN_HEIGHT: f64 = -1000.0;
+
+/// Highest height for the NMF mapping (m). C: `20000.0`, `src/rtkcmn.c:3881`.
+const NMF_MAX_HEIGHT: f64 = 20000.0;
+
+/// Day of the year at which the seasonal term of the NMF is zero. C: `28.0`,
+/// `src/rtkcmn.c:3841`.
+const NMF_DOY_OFFSET: f64 = 28.0;
+
+/// Days per year of the NMF seasonal term. C: `365.25`, `src/rtkcmn.c:3841`.
+const NMF_DAYS_PER_YEAR: f64 = 365.25;
+
+/// Half a year, added for southern latitudes. C: `0.5`, `src/rtkcmn.c:3841`.
+const NMF_SOUTH_SHIFT: f64 = 0.5;
+
+/// Latitude step of the NMF coefficient table (deg). C: `15.0`, `src/rtkcmn.c:3804`.
+const NMF_LAT_STEP: f64 = 15.0;
+
+/// Index of the last latitude column of the NMF table. C: `4`, `src/rtkcmn.c:3805`.
+const NMF_LAST_COLUMN: i32 = 4;
+
+/// Number of coefficients a, b, c of one mapping function. C: `for (i=0;i<3;i++)`,
+/// `src/rtkcmn.c:3846`.
+const NMF_TERMS: usize = 3;
+
+/// Offset of the wet rows (a, b, c) in the NMF table. C: `coef[i+6]`,
+/// `src/rtkcmn.c:3848`.
+const NMF_WET_ROW: usize = 6;
+
+/// Offset of the hydrostatic amplitude rows in the NMF table. C: `coef[i+3]`,
+/// `src/rtkcmn.c:3847`.
+const NMF_AMP_ROW: usize = 3;
+
+/// C: `R2D`, `src/rtklib.h:88`.
+const R2D: f64 = 180.0 / PI;
+
+/// Height correction coefficients of the NMF (a, b, c). C: `aht`, `src/rtkcmn.c:3831`.
+const NMF_HEIGHT_COEF: [f64; 3] = [2.53E-5, 5.49E-3, 1.14E-3];
+
+/// Coefficients of the NMF at the latitudes 15, 30, 45, 60 and 75 deg: hydrostatic
+/// average a, b, c, hydrostatic amplitude a, b, c and wet a, b, c. Reference: Niell
+/// (1996), table 3. C: `coef`, `src/rtkcmn.c:3818-3830`.
+const NMF_COEF: [[f64; 5]; 9] = [
+    [
+        1.2769934E-3,
+        1.2683230E-3,
+        1.2465397E-3,
+        1.2196049E-3,
+        1.2045996E-3,
+    ],
+    [
+        2.9153695E-3,
+        2.9152299E-3,
+        2.9288445E-3,
+        2.9022565E-3,
+        2.9024912E-3,
+    ],
+    [
+        62.610505E-3,
+        62.837393E-3,
+        63.721774E-3,
+        63.824265E-3,
+        64.258455E-3,
+    ],
+    [
+        0.0000000E-0,
+        1.2709626E-5,
+        2.6523662E-5,
+        3.4000452E-5,
+        4.1202191E-5,
+    ],
+    [
+        0.0000000E-0,
+        2.1414979E-5,
+        3.0160779E-5,
+        7.2562722E-5,
+        11.723375E-5,
+    ],
+    [
+        0.0000000E-0,
+        9.0128400E-5,
+        4.3497037E-5,
+        84.795348E-5,
+        170.37206E-5,
+    ],
+    [
+        5.8021897E-4,
+        5.6794847E-4,
+        5.8118019E-4,
+        5.9727542E-4,
+        6.1641693E-4,
+    ],
+    [
+        1.4275268E-3,
+        1.5138625E-3,
+        1.4572752E-3,
+        1.5007428E-3,
+        1.7599082E-3,
+    ],
+    [
+        4.3472961E-2,
+        4.6729510E-2,
+        4.3908931E-2,
+        4.4626982E-2,
+        5.4736038E-2,
+    ],
+];
+
 /// Returns the total troposphere delay (m) by the Saastamoinen model with a standard
 /// atmosphere (temperature 15 C and pressure 1013.25 hPa at sea level).
 ///
@@ -280,6 +389,79 @@ pub fn saastamoinen_delay(pos: &[f64; 3], elevation: f64, humidity: f64) -> f64 
         / math::cos(z);
     let trpw = TROP_WET_FACTOR * (TROP_WET_TEMP_COEF / temp + TROP_WET_OFFSET) * e / math::cos(z);
     trph + trpw
+}
+
+/// Interpolates a row of the NMF table in latitude (deg, not negative). C: `interpc`,
+/// `src/rtkcmn.c:3802-3807`.
+fn interpc(coef: &[f64; 5], lat: f64) -> f64 {
+    // C: `(int)(lat/15.0)`; the cast truncates toward zero
+    let i = (lat / NMF_LAT_STEP) as i32;
+    if i < 1 {
+        return coef[0];
+    }
+    if i > NMF_LAST_COLUMN {
+        return coef[NMF_LAST_COLUMN as usize];
+    }
+    let k = i as usize;
+    let fi = f64::from(i);
+    coef[k - 1] * (1.0 - lat / NMF_LAT_STEP + fi) + coef[k] * (lat / NMF_LAT_STEP - fi)
+}
+
+/// Continued fraction form of the Niell mapping function. C: `mapf`,
+/// `src/rtkcmn.c:3808-3812`.
+fn mapf(el: f64, a: f64, b: f64, c: f64) -> f64 {
+    let sinel = math::sin(el);
+    (1.0 + a / (1.0 + b / (1.0 + c))) / (sinel + (a / (sinel + b / (sinel + c))))
+}
+
+/// Returns the dry (hydrostatic) and the wet mapping function of the troposphere delay
+/// by the Niell mapping function (NMF), as `(dry, wet)`.
+///
+/// `pos` is the receiver position `[lat (rad), lon (rad), h (m)]` (h is the ellipsoidal
+/// height) and `elevation` the elevation (rad).
+///
+/// C: `tropmapf`, `src/rtkcmn.c:3871-3900`, built without `IERS_MODEL`, so it calls
+/// `nmf` (`src/rtkcmn.c:3813-3856`). Both values are 0.0 when the height is below
+/// -1000 m or above 20000 m (`src/rtkcmn.c:3881-3884`) and when the elevation is not
+/// above 0 (`src/rtkcmn.c:3836-3839`). The time gives the season through
+/// [`Time::day_of_year`]. The dry value has the height correction with the ellipsoidal
+/// height, as C does (`src/rtkcmn.c:3850-3855`).
+///
+/// Input that is not finite: a height of NaN or an elevation of NaN gives NaN (the
+/// comparisons are false as in C); the function does not panic.
+pub fn niell_mapping(time: Time, pos: &[f64; 3], elevation: f64) -> (f64, f64) {
+    if pos[2] < NMF_MIN_HEIGHT || NMF_MAX_HEIGHT < pos[2] {
+        return (0.0, 0.0);
+    }
+    if elevation <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let lat = pos[0] * R2D;
+    // year from doy 28, added half a year for southern latitudes
+    let y = (time.day_of_year() - NMF_DOY_OFFSET) / NMF_DAYS_PER_YEAR
+        + if lat < 0.0 { NMF_SOUTH_SHIFT } else { 0.0 };
+    let cosy = math::cos(2.0 * PI * y);
+    let lat = lat.abs();
+
+    let mut ah = [0.0; NMF_TERMS];
+    let mut aw = [0.0; NMF_TERMS];
+    for (i, (h, w)) in ah.iter_mut().zip(aw.iter_mut()).enumerate() {
+        *h = interpc(&NMF_COEF[i], lat) - interpc(&NMF_COEF[i + NMF_AMP_ROW], lat) * cosy;
+        *w = interpc(&NMF_COEF[i + NMF_WET_ROW], lat);
+    }
+    // ellipsoidal height is used instead of height above sea level
+    let dm = (1.0 / math::sin(elevation)
+        - mapf(
+            elevation,
+            NMF_HEIGHT_COEF[0],
+            NMF_HEIGHT_COEF[1],
+            NMF_HEIGHT_COEF[2],
+        ))
+        * pos[2]
+        / METERS_PER_KM;
+    let wet = mapf(elevation, aw[0], aw[1], aw[2]);
+    let dry = mapf(elevation, ah[0], ah[1], ah[2]) + dm;
+    (dry, wet)
 }
 
 #[cfg(test)]
@@ -549,5 +731,52 @@ mod tests {
         let at = |h: f64| saastamoinen_delay(&[0.5, 1.0, h], el, 0.7);
         assert_eq!(at(-50.0), at(0.0));
         assert_ne!(at(50.0), at(0.0));
+    }
+
+    /// t_atmos.c:97-141 utest4, `tropmapf`: seven cases with both values, tolerance
+    /// 1e-8 (lines 110-136; the NULL case of lines 138-139 gives the same dry value).
+    #[test]
+    fn utest4_niell_mapping() {
+        let t1 = cal([2007.0, 1.0, 16.0, 6.0, 0.0, 0.0]); // lines 100, 108
+        let t2 = cal([2030.0, 12.0, 31.0, 23.0, 59.0, 59.0]); // lines 100, 108
+        let pos1 = [35.0 * D2R, 140.0 * D2R, 100.0]; // line 101
+        let pos2 = [-80.0 * D2R, -170.0 * D2R, 1000.0]; // line 102
+        let pos3 = [10.0 * D2R, 30.0 * D2R, 0.0]; // line 103
+        let el1 = 75.0 * D2R; // line 104
+        let el2 = 3.0 * D2R; // line 105
+        let el3 = 60.0 * D2R; // line 106
+        let el4 = 90.0 * D2R; // line 107
+        let cases = [
+            (t1, pos1, el1, 1.035184526466435, 1.035233787448654), // lines 110-112
+            (t1, pos1, el2, 14.6432717117482, 16.455045694559484), // lines 114-116
+            (t1, pos1, el3, 1.154226397147367, 1.15448112613961),  // lines 118-120
+            (t1, pos1, el4, 1.000000000000000, 1.000000000000000), // lines 122-124
+            (t2, pos1, el1, 1.035184415128022, 1.035233787448654), // lines 126-128
+            (t1, pos2, el1, 1.035186155749051, 1.035230548304367), // lines 130-132
+            (t1, pos3, el1, 1.035181919429758, 1.03523320031821),  // lines 134-136
+        ];
+        for (i, (t, pos, el, dry, wet)) in cases.into_iter().enumerate() {
+            let (d, w) = niell_mapping(t, &pos, el);
+            assert!((d - dry).abs() < 1e-8, "case {i}: dry {d}");
+            assert!((w - wet).abs() < 1e-8, "case {i}: wet {w}");
+        }
+    }
+
+    /// `tropmapf`: height above 20000 m (`src/rtkcmn.c:3881-3884`) and elevation 0
+    /// (`src/rtkcmn.c:3836-3839`) give 0 for both. The height 20000 m and a small
+    /// positive elevation still give values.
+    #[test]
+    fn niell_mapping_zero_cases() {
+        let t = cal([2007.0, 1.0, 16.0, 6.0, 0.0, 0.0]);
+        let high = [35.0 * D2R, 140.0 * D2R, 20001.0];
+        assert_eq!(niell_mapping(t, &high, 75.0 * D2R), (0.0, 0.0));
+        let low = [35.0 * D2R, 140.0 * D2R, -1000.5];
+        assert_eq!(niell_mapping(t, &low, 75.0 * D2R), (0.0, 0.0));
+        let pos = [35.0 * D2R, 140.0 * D2R, 100.0];
+        assert_eq!(niell_mapping(t, &pos, 0.0), (0.0, 0.0));
+        assert_eq!(niell_mapping(t, &pos, -0.1), (0.0, 0.0));
+        let edge = [35.0 * D2R, 140.0 * D2R, 20000.0];
+        let (dry, wet) = niell_mapping(t, &edge, 75.0 * D2R);
+        assert!(dry > 1.0 && wet > 1.0);
     }
 }
