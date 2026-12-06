@@ -5,7 +5,7 @@
 //! Source of every expected value: the stored C output of tasks RR-63 and RR-76 under
 //! `testdata/reference/` (`.pos` files, status files and trace extracts), described in
 //! `testdata/reference/commands.txt`, sections 13 to 15, and the counts of those files named in the
-//! records of tasks RR-74, RR-75 and RR-69. A test here is a rule (an assert) or information (a
+//! records of tasks RR-74, RR-75, RR-69 and RR-70. A test here is a rule (an assert) or information (a
 //! print); the comment of each test says which. The end-to-end tests of the engine (RR-68) compare
 //! the `.pos` files of the runs `rtk_gps_nodyn` and `rtk_gps_static` (all epochs) and `rtk_gps_kin`
 //! (epoch 0).
@@ -670,7 +670,11 @@ fn rtk_gps_niter_agrees_with_the_c_program() {
 /// of C; 2 outage resets, no `3 sat=` line (filter A). The rules and the information are those of
 /// [`check_pair_run`]. Source: the stored `rtk_gps_ztd.pos` (115 lines), its trace extract
 /// (5 "point pos error") and its option file (`commands.txt`, section 14, lines 1900-1920).
-/// Gate (rule G of RR-70): to be set.
+/// The six deviations are a rule, within `RTK_KINEMATIC_DEVIATION_BOUND`: outcome G1 of the
+/// one-unit gate (rule G of RR-70). D, the largest of the six deviation differences, is 1.346e-4
+/// in the debug build, 4.997e-5 in the release build, 8.762e-5 in the debug build with the probe
+/// (each diagonal value of `R` times `1 + 2^-52`) and 1.079e-4 in the release build with the
+/// probe (macOS ARM64); D is not above half the bound (5.0e-4) in any of the four builds.
 #[test]
 fn rtk_gps_ztd_agrees_with_the_c_program() {
     check_pair_run("gps_ztd", RTK_KINEMATIC_DEVIATION_BOUND);
@@ -681,7 +685,12 @@ fn rtk_gps_ztd_agrees_with_the_c_program() {
 /// `Err` epochs of C; 2 outage resets, no `3 sat=` line (filter A). The rules and the information
 /// are those of [`check_pair_run`]. Source: the stored `rtk_gps_ztdgrad.pos` (115 lines), its
 /// trace extract (5 "point pos error") and its option file (`commands.txt`, section 14, lines
-/// 1922-1942). Gate (rule G of RR-70): to be set.
+/// 1922-1942). The six deviations are a rule, within `RTK_KINEMATIC_DEVIATION_BOUND`: outcome G1
+/// of the one-unit gate (rule G of RR-70). D, the largest of the six deviation differences, is
+/// 1.682e-4 in the debug build, 5.000e-5 in the release build, 1.838e-4 in the debug build with
+/// the probe (each diagonal value of `R` times `1 + 2^-52`) and 1.430e-4 in the release build
+/// with the probe (macOS ARM64); D is not above half the bound (5.0e-4) in any of the four
+/// builds.
 #[test]
 fn rtk_gps_ztdgrad_agrees_with_the_c_program() {
     check_pair_run("gps_ztdgrad", RTK_KINEMATIC_DEVIATION_BOUND);
