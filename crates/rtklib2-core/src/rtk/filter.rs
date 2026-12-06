@@ -151,6 +151,7 @@ pub(crate) fn update(states: &mut States, rows: &[Measurement], r: &[f64]) -> Re
     for (key, value) in keys.iter().zip(&x_new.data) {
         states.set_value(*key, *value);
     }
+    drop(x_new);
     for (j, b) in keys.iter().enumerate() {
         for (i, a) in keys.iter().enumerate() {
             states.set_covariance(*a, *b, p_new.get(i, j));
@@ -288,8 +289,9 @@ mod tests {
         );
     }
 
-    /// K11: an inverse that is not finite is an error, and nothing changes. No state is
-    /// used and `R = 2.8e-309` (a subnormal), whose inverse overflows to infinity.
+    /// K11: an inverse that is not finite is an error, and nothing changes. Two cases: no
+    /// state is used and `R = 2.8e-309` (a subnormal), whose inverse overflows to infinity;
+    /// and a used state with `Q = 1e-320` (a subnormal), whose inverse overflows too.
     #[test]
     fn an_inverse_that_is_not_finite_leaves_the_states_unchanged() {
         let mut s = States::new();
