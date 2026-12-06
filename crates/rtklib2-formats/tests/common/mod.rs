@@ -1022,3 +1022,727 @@ pub fn rounding_steps(solution: &Solution, line: &VelocityLine) -> Option<[usize
     }
     Some(steps)
 }
+
+// Helpers and bounds of the checks of the RTK float engine (slice S4, task RR-63). The files,
+// the runs and the formats of the lines are in `testdata/reference/commands.txt`, sections 13
+// to 15. The start values of the bounds are from the record of RR-62 (section 8); the tasks
+// that compare the engine with the C output record the final values.
+
+/// Largest difference of the age of differential (s): one print step of `%6.2f`, 0.01 s, plus
+/// a margin. C stores the age as `float` (K10 extended).
+pub const RTK_AGE_BOUND: f64 = 0.01 + 1e-9;
+
+/// `$POS`: one print step of `%.4f` (m), plus a margin.
+pub const STAT_POSITION_BOUND: f64 = 1e-4 + 1e-9;
+
+/// `$VELACC` velocity: one print step of `%.4f` (m/s), plus a margin.
+pub const STAT_VELOCITY_BOUND: f64 = 1e-4 + 1e-9;
+
+/// `$VELACC` acceleration: one print step of `%.5f`, plus a margin.
+pub const STAT_ACCELERATION_BOUND: f64 = 1e-5 + 1e-9;
+
+/// Azimuth and elevation of `$SAT` and `$ION` (deg): one print step of `%.1f`, plus a margin.
+pub const STAT_ANGLE_BOUND: f64 = 0.1 + 1e-9;
+
+/// `resp` and `resc` of `$SAT` (m): one print step of `%.4f`, plus a margin.
+pub const STAT_RESIDUAL_BOUND: f64 = 1e-4 + 1e-9;
+
+/// Phase bias of `$SAT`: one print step of `%.2f`, plus a margin.
+pub const STAT_BIAS_BOUND: f64 = 0.01 + 1e-9;
+
+/// Variance of the phase bias of `$SAT`: one print step of `%.6f`, plus a margin.
+pub const STAT_VARIANCE_BOUND: f64 = 1e-6 + 1e-12;
+
+/// Receiver clock of `$CLK` (ns): one print step of `%.3f`, plus a margin.
+pub const STAT_CLOCK_BOUND: f64 = 0.001 + 1e-9;
+
+/// Ionosphere and troposphere states of `$ION` and `$TROP` (m): one print step of `%.4f`,
+/// plus a margin.
+pub const STAT_ATMOSPHERE_BOUND: f64 = 1e-4 + 1e-9;
+
+/// Residuals `v` of the trace lines (m): one print step of `%.3f`, plus a margin.
+pub const TRACE_RESIDUAL_BOUND: f64 = 1e-3 + 1e-9;
+
+/// Measurement variances `R` of the trace lines: one print step of `%9.6f`, plus a margin.
+pub const TRACE_VARIANCE_BOUND: f64 = 1e-6 + 1e-12;
+
+/// The values `x=` and `P=` of the trace lines: one print step of `%9.3f` and `%.3f`, plus a
+/// margin.
+pub const TRACE_STATE_BOUND: f64 = 1e-3 + 1e-9;
+
+/// The names of the 20 runs of `testdata/reference/commands.txt`, section 14. The files of a
+/// run are `rtk_<run>.conf`, `.pos`, `.pos.stat` and `rtk_<run>_trace.txt`.
+pub const RTK_RUNS: [&str; 20] = [
+    "gps_kin",
+    "gps_static",
+    "gps_nodyn",
+    "gps_l1",
+    "gps_age",
+    "gps_outage",
+    "gps_reject",
+    "gps_gf",
+    "gps_mask",
+    "gps_niter",
+    "gps_iono",
+    "gps_ztd",
+    "gps_ztdgrad",
+    "gps_iflc",
+    "gps_baselen",
+    "gps_intp",
+    "multi_kin",
+    "multi_static",
+    "multi_dop",
+    "multi_l3",
+];
+
+/// Reads a stored file of a run: `suffix` is `.conf`, `.pos`, `.pos.stat` or `_trace.txt`.
+pub fn read_rtk_run_file(run: &str, suffix: &str) -> String {
+    let path = testdata("reference").join(format!("rtk_{run}{suffix}"));
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()))
+}
+
+/// The three kinds of the `$ION` and `$SAT` ids are C satellite ids (`Gnn`, `Jnn`, ...).
+fn parse_satellite_id(text: &str) -> rtklib2_core::sat::Satellite {
+    text.parse()
+        .unwrap_or_else(|_| panic!("not a satellite id: {text:?}"))
+}
+
+/// `$ION`: the ionosphere state of one satellite (`src/rtkpos.c:273-284`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatIonosphere {
+    pub satellite: rtklib2_core::sat::Satellite,
+    /// Azimuth (deg).
+    pub azimuth: f64,
+    /// Elevation (deg).
+    pub elevation: f64,
+    /// The state `x[II]` (m).
+    pub delay: f64,
+    /// The state of the fixed solution (m).
+    pub fixed_delay: f64,
+}
+
+/// `$TROP`: the troposphere state of one receiver (`src/rtkpos.c:286-293`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatTroposphere {
+    /// 1 for the rover, 2 for the base.
+    pub receiver: u8,
+    /// The zenith delay state (m).
+    pub delay: f64,
+    /// The state of the fixed solution (m).
+    pub fixed_delay: f64,
+}
+
+/// `$SAT`: the status of one satellite and frequency (`src/rtkpos.c:306-319`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatSatellite {
+    pub satellite: rtklib2_core::sat::Satellite,
+    /// Frequency, 1 based.
+    pub frequency: u8,
+    /// Azimuth (deg).
+    pub azimuth: f64,
+    /// Elevation (deg).
+    pub elevation: f64,
+    /// Double-difference residual of the pseudorange (m); C `resp`.
+    pub code_residual: f64,
+    /// Double-difference residual of the carrier phase (m); C `resc`.
+    pub phase_residual: f64,
+    /// The satellite and frequency was used.
+    pub valid: bool,
+    /// Signal strength of the rover (dB-Hz), 0 decimals.
+    pub snr: f64,
+    /// Ambiguity flag.
+    pub fix: u8,
+    /// Slip flags (`slip & 3`).
+    pub slip: u8,
+    /// Lock count.
+    pub lock: i32,
+    /// Outage counter.
+    pub outage: u32,
+    /// Count of cycle slips.
+    pub slip_count: u32,
+    /// Count of rejected double differences.
+    pub reject_count: u32,
+    /// The phase bias state (cycles, m for the ionosphere-free combination).
+    pub bias: f64,
+    /// The variance of the phase bias state.
+    pub bias_variance: f64,
+    /// Inter-channel bias.
+    pub icbias: f64,
+}
+
+/// The lines of one epoch of a status file (`rtk_<run>.pos.stat`), from one `$POS` to the
+/// next.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatEpoch {
+    pub week: i32,
+    /// Time of week (s), 3 decimals.
+    pub tow: f64,
+    /// Solution status, the Q of the `.pos` file.
+    pub stat: u8,
+    /// `$POS`: the position state (ECEF, m).
+    pub position: [f64; 3],
+    /// `$POS`: the position of the fixed solution.
+    pub fixed_position: [f64; 3],
+    /// `$VELACC`: velocity east, north, up (m/s).
+    pub velocity: [f64; 3],
+    /// `$VELACC`: acceleration east, north, up.
+    pub acceleration: [f64; 3],
+    /// `$VELACC`: the velocity of the fixed solution.
+    pub fixed_velocity: [f64; 3],
+    /// `$VELACC`: the acceleration of the fixed solution.
+    pub fixed_acceleration: [f64; 3],
+    /// `$CLK`: the six clock values `dtr[0..5]` in ns.
+    pub clock: [f64; 6],
+    pub ionosphere: Vec<StatIonosphere>,
+    pub troposphere: Vec<StatTroposphere>,
+    pub satellites: Vec<StatSatellite>,
+}
+
+fn csv_numbers<T: std::str::FromStr, const N: usize>(fields: &[&str], first: usize) -> [T; N] {
+    let values: Vec<T> = fields[first..first + N].iter().map(|f| number(f)).collect();
+    values
+        .try_into()
+        .unwrap_or_else(|_| panic!("{N} values expected in {fields:?}"))
+}
+
+/// Parses a status file. A line `$POS` starts an epoch, and `$VELACC` and `$CLK` follow it; the
+/// lines `$ION`, `$TROP` and `$SAT` follow. Every line of an epoch has the week, the time of
+/// week and the status of its `$POS`. Panics on any other line, a missing line or a wrong
+/// number of fields.
+pub fn parse_stat(text: &str) -> Vec<StatEpoch> {
+    struct Partial {
+        epoch: StatEpoch,
+        velocity_seen: bool,
+        clock_seen: bool,
+    }
+    fn finish(partial: Partial, epochs: &mut Vec<StatEpoch>) {
+        assert!(
+            partial.velocity_seen && partial.clock_seen,
+            "epoch without $VELACC or $CLK"
+        );
+        epochs.push(partial.epoch);
+    }
+    let mut epochs = Vec::new();
+    let mut current: Option<Partial> = None;
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split(',').collect();
+        let tag = fields[0];
+        let expected = match tag {
+            "$POS" => 10,
+            "$VELACC" => 16,
+            "$CLK" => 11,
+            "$ION" => 9,
+            "$TROP" => 7,
+            "$SAT" => 20,
+            _ => panic!("unknown line in the status file: {line:?}"),
+        };
+        assert_eq!(fields.len(), expected, "wrong number of fields: {line:?}");
+        let week: i32 = number(fields[1]);
+        let tow: f64 = number(fields[2]);
+        if tag == "$POS" {
+            if let Some(partial) = current.take() {
+                finish(partial, &mut epochs);
+            }
+            current = Some(Partial {
+                epoch: StatEpoch {
+                    week,
+                    tow,
+                    stat: number(fields[3]),
+                    position: csv_numbers(&fields, 4),
+                    fixed_position: csv_numbers(&fields, 7),
+                    velocity: [0.0; 3],
+                    acceleration: [0.0; 3],
+                    fixed_velocity: [0.0; 3],
+                    fixed_acceleration: [0.0; 3],
+                    clock: [0.0; 6],
+                    ionosphere: Vec::new(),
+                    troposphere: Vec::new(),
+                    satellites: Vec::new(),
+                },
+                velocity_seen: false,
+                clock_seen: false,
+            });
+            continue;
+        }
+        let partial = current.as_mut().expect("a line $POS first");
+        let epoch = &mut partial.epoch;
+        assert_eq!((week, tow), (epoch.week, epoch.tow), "time of {line:?}");
+        if tag != "$SAT" {
+            assert_eq!(number::<u8>(fields[3]), epoch.stat, "status of {line:?}");
+        }
+        match tag {
+            "$VELACC" => {
+                epoch.velocity = csv_numbers(&fields, 4);
+                epoch.acceleration = csv_numbers(&fields, 7);
+                epoch.fixed_velocity = csv_numbers(&fields, 10);
+                epoch.fixed_acceleration = csv_numbers(&fields, 13);
+                partial.velocity_seen = true;
+            }
+            "$CLK" => {
+                assert_eq!(fields[4], "1", "receiver of {line:?}");
+                epoch.clock = csv_numbers(&fields, 5);
+                partial.clock_seen = true;
+            }
+            "$ION" => epoch.ionosphere.push(StatIonosphere {
+                satellite: parse_satellite_id(fields[4]),
+                azimuth: number(fields[5]),
+                elevation: number(fields[6]),
+                delay: number(fields[7]),
+                fixed_delay: number(fields[8]),
+            }),
+            "$TROP" => epoch.troposphere.push(StatTroposphere {
+                receiver: number(fields[4]),
+                delay: number(fields[5]),
+                fixed_delay: number(fields[6]),
+            }),
+            // `$SAT` has no status field: the 4th field is the satellite id.
+            _ => epoch.satellites.push(StatSatellite {
+                satellite: parse_satellite_id(fields[3]),
+                frequency: number(fields[4]),
+                azimuth: number(fields[5]),
+                elevation: number(fields[6]),
+                code_residual: number(fields[7]),
+                phase_residual: number(fields[8]),
+                valid: number::<u8>(fields[9]) != 0,
+                snr: number(fields[10]),
+                fix: number(fields[11]),
+                slip: number(fields[12]),
+                lock: number(fields[13]),
+                outage: number(fields[14]),
+                slip_count: number(fields[15]),
+                reject_count: number(fields[16]),
+                bias: number(fields[17]),
+                bias_variance: number(fields[18]),
+                icbias: number(fields[19]),
+            }),
+        }
+    }
+    if let Some(partial) = current.take() {
+        finish(partial, &mut epochs);
+    }
+    epochs
+}
+
+/// The kind of a message of a trace extract: one for each template of
+/// `testdata/reference/commands.txt`, section 15, line kind (b), in the order of the C lines
+/// 668 to 2413 of `src/rtkpos.c`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RtkMessageKind {
+    CodeChange,
+    SlipForward,
+    SlipBackward,
+    SlipHalfCycle,
+    SlipGeometryFree,
+    SlipDoppler,
+    OutlierRejected,
+    LargeResidual,
+    BaseStationPositionError,
+    AgeOfDifferentialError,
+    NoCommonSatellite,
+    RoverPositionError,
+    NotEnoughDoubleDifferences,
+    FilterError,
+    PointPositionError,
+    NoBaseObservations,
+}
+
+/// The number of message kinds.
+pub const RTK_MESSAGE_KINDS: usize = 16;
+
+/// A message of a trace extract (line kind (b)) with its numbers.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RtkMessage {
+    /// `slip detected, code change (sat=%3d rcv=%d F=%d code=%2d %2s to %2d %2s)`, line 668.
+    CodeChange {
+        satellite: u8,
+        receiver: u8,
+        frequency: u8,
+        old_code: u8,
+        new_code: u8,
+    },
+    /// `slip detected forward (sat=%2d rcv=%d F=%d LLI=%x)`, line 695.
+    SlipForward {
+        satellite: u8,
+        receiver: u8,
+        frequency: u8,
+        lli: u8,
+    },
+    /// `slip detected backward (...)`, line 702.
+    SlipBackward {
+        satellite: u8,
+        receiver: u8,
+        frequency: u8,
+        lli: u8,
+    },
+    /// `slip detected half-cyc (sat=%2d rcv=%d F=%d LLI=%x->%x)`, line 710.
+    SlipHalfCycle {
+        satellite: u8,
+        receiver: u8,
+        frequency: u8,
+        old_lli: u8,
+        new_lli: u8,
+    },
+    /// `slip detected GF jump (sat=%2d L1-L%d dGF=%.3f)`, line 747.
+    SlipGeometryFree {
+        satellite: u8,
+        frequency: u8,
+        jump: f64,
+    },
+    /// `slip detected doppler (sat=%2d rcv=%d dL%d=%.3f off=%.3f tt=%.2f)`, line 798.
+    SlipDoppler {
+        satellite: u8,
+        receiver: u8,
+        frequency: u8,
+        difference: f64,
+        offset: f64,
+        interval: f64,
+    },
+    /// `outlier rejected (sat=%3d-%3d %s%d v=%.3f)`, line 1378.
+    OutlierRejected {
+        reference: u8,
+        satellite: u8,
+        code: bool,
+        frequency: u8,
+        residual: f64,
+    },
+    /// `large residual (sat=%2d-%2d %s%d v=%6.3f sig=%.3f)`, line 1965. `kind` is `L`, `P` or
+    /// `C`.
+    LargeResidual {
+        reference: u8,
+        satellite: u8,
+        kind: char,
+        frequency: u8,
+        residual: f64,
+        sigma: f64,
+    },
+    /// `initial base station position error`, line 2016.
+    BaseStationPositionError,
+    /// `age of differential error (age=%.1f)`, line 2032.
+    AgeOfDifferentialError { age: f64 },
+    /// `no common satellite`, line 2039.
+    NoCommonSatellite,
+    /// `rover initial position error`, line 2080.
+    RoverPositionError,
+    /// `not enough double-differenced residual, n=%d`, line 2097.
+    NotEnoughDoubleDifferences { count: usize },
+    /// `filter error (info=%d)`, line 2107.
+    FilterError { info: i32 },
+    /// `point pos error (%s)`, line 2375.
+    PointPositionError(PointErrorMessage),
+    /// `no base station observation data for rtk`, line 2413.
+    NoBaseObservations,
+}
+
+impl RtkMessage {
+    /// The kind of the message.
+    pub fn kind(&self) -> RtkMessageKind {
+        match self {
+            RtkMessage::CodeChange { .. } => RtkMessageKind::CodeChange,
+            RtkMessage::SlipForward { .. } => RtkMessageKind::SlipForward,
+            RtkMessage::SlipBackward { .. } => RtkMessageKind::SlipBackward,
+            RtkMessage::SlipHalfCycle { .. } => RtkMessageKind::SlipHalfCycle,
+            RtkMessage::SlipGeometryFree { .. } => RtkMessageKind::SlipGeometryFree,
+            RtkMessage::SlipDoppler { .. } => RtkMessageKind::SlipDoppler,
+            RtkMessage::OutlierRejected { .. } => RtkMessageKind::OutlierRejected,
+            RtkMessage::LargeResidual { .. } => RtkMessageKind::LargeResidual,
+            RtkMessage::BaseStationPositionError => RtkMessageKind::BaseStationPositionError,
+            RtkMessage::AgeOfDifferentialError { .. } => RtkMessageKind::AgeOfDifferentialError,
+            RtkMessage::NoCommonSatellite => RtkMessageKind::NoCommonSatellite,
+            RtkMessage::RoverPositionError => RtkMessageKind::RoverPositionError,
+            RtkMessage::NotEnoughDoubleDifferences { .. } => {
+                RtkMessageKind::NotEnoughDoubleDifferences
+            }
+            RtkMessage::FilterError { .. } => RtkMessageKind::FilterError,
+            RtkMessage::PointPositionError(_) => RtkMessageKind::PointPositionError,
+            RtkMessage::NoBaseObservations => RtkMessageKind::NoBaseObservations,
+        }
+    }
+}
+
+/// The text of a number or a word after `key`, up to a blank, a bracket or a comma.
+fn token_after<'a>(text: &'a str, key: &str) -> &'a str {
+    let rest = text
+        .split_once(key)
+        .unwrap_or_else(|| panic!("no {key:?} in {text:?}"))
+        .1
+        .trim_start();
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == ')' || c == ',')
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
+fn hex_after(text: &str, key: &str) -> u8 {
+    u8::from_str_radix(token_after(text, key).split("->").next().unwrap_or(""), 16)
+        .unwrap_or_else(|_| panic!("not a hex number after {key:?} in {text:?}"))
+}
+
+/// The two satellite numbers and the type and frequency of `sat=%3d-%3d %s%d` or
+/// `sat=%2d-%2d %s%d`: `(reference, satellite, kind, frequency)`.
+fn parse_double_difference_head(text: &str) -> (u8, u8, char, u8) {
+    let rest = text
+        .split_once("sat=")
+        .unwrap_or_else(|| panic!("no sat= in {text:?}"))
+        .1;
+    let (reference, rest) = rest
+        .split_once('-')
+        .unwrap_or_else(|| panic!("no '-' in {text:?}"));
+    let mut words = rest.split_whitespace();
+    let satellite = words.next().unwrap_or("");
+    let kind_text = words.next().unwrap_or("");
+    let mut chars = kind_text.chars();
+    let kind = chars
+        .next()
+        .unwrap_or_else(|| panic!("no type in {text:?}"));
+    (
+        number(reference),
+        number(satellite),
+        kind,
+        number(chars.as_str()),
+    )
+}
+
+/// Parses the text of a line `2 <hh:mm:ss.ss>: <message>` after the colon and the blank.
+pub fn parse_rtk_message(text: &str) -> RtkMessage {
+    if text.starts_with("slip detected, code change") {
+        let code_text = text.split_once(" code=").expect("code=").1;
+        RtkMessage::CodeChange {
+            satellite: number(token_after(text, "sat=")),
+            receiver: number(token_after(text, "rcv=")),
+            frequency: number(token_after(text, "F=")),
+            old_code: number(code_text.split_whitespace().next().unwrap_or("")),
+            new_code: number(
+                code_text
+                    .split_once(" to ")
+                    .expect("to")
+                    .1
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(""),
+            ),
+        }
+    } else if text.starts_with("slip detected forward") {
+        RtkMessage::SlipForward {
+            satellite: number(token_after(text, "sat=")),
+            receiver: number(token_after(text, "rcv=")),
+            frequency: number(token_after(text, "F=")),
+            lli: hex_after(text, "LLI="),
+        }
+    } else if text.starts_with("slip detected backward") {
+        RtkMessage::SlipBackward {
+            satellite: number(token_after(text, "sat=")),
+            receiver: number(token_after(text, "rcv=")),
+            frequency: number(token_after(text, "F=")),
+            lli: hex_after(text, "LLI="),
+        }
+    } else if text.starts_with("slip detected half-cyc") {
+        let new_text = text.split_once("->").expect("->").1;
+        RtkMessage::SlipHalfCycle {
+            satellite: number(token_after(text, "sat=")),
+            receiver: number(token_after(text, "rcv=")),
+            frequency: number(token_after(text, "F=")),
+            old_lli: hex_after(text, "LLI="),
+            new_lli: u8::from_str_radix(new_text.trim_end_matches(')'), 16)
+                .unwrap_or_else(|_| panic!("not a hex number in {text:?}")),
+        }
+    } else if text.starts_with("slip detected GF jump") {
+        RtkMessage::SlipGeometryFree {
+            satellite: number(token_after(text, "sat=")),
+            frequency: number(token_after(text, " L1-L")),
+            jump: number(token_after(text, "dGF=")),
+        }
+    } else if text.starts_with("slip detected doppler") {
+        let (frequency, rest) = text
+            .split_once(" dL")
+            .and_then(|(_, tail)| tail.split_once('='))
+            .expect("dL<f>=");
+        RtkMessage::SlipDoppler {
+            satellite: number(token_after(text, "sat=")),
+            receiver: number(token_after(text, "rcv=")),
+            frequency: number(frequency),
+            difference: number(rest.split_whitespace().next().unwrap_or("")),
+            offset: number(token_after(text, "off=")),
+            interval: number(token_after(text, "tt=")),
+        }
+    } else if text.starts_with("outlier rejected") {
+        let (reference, satellite, kind, frequency) = parse_double_difference_head(text);
+        RtkMessage::OutlierRejected {
+            reference,
+            satellite,
+            code: kind == 'P',
+            frequency,
+            residual: number(token_after(text, "v=")),
+        }
+    } else if text.starts_with("large residual") {
+        let (reference, satellite, kind, frequency) = parse_double_difference_head(text);
+        RtkMessage::LargeResidual {
+            reference,
+            satellite,
+            kind,
+            frequency,
+            residual: number(token_after(text, "v=")),
+            sigma: number(token_after(text, "sig=")),
+        }
+    } else if text.starts_with("initial base station position error") {
+        RtkMessage::BaseStationPositionError
+    } else if text.starts_with("age of differential error") {
+        RtkMessage::AgeOfDifferentialError {
+            age: number(token_after(text, "age=")),
+        }
+    } else if text.starts_with("no common satellite") {
+        RtkMessage::NoCommonSatellite
+    } else if text.starts_with("rover initial position error") {
+        RtkMessage::RoverPositionError
+    } else if text.starts_with("not enough double-differenced residual") {
+        RtkMessage::NotEnoughDoubleDifferences {
+            count: number(token_after(text, "n=")),
+        }
+    } else if text.starts_with("filter error") {
+        RtkMessage::FilterError {
+            info: number(token_after(text, "info=")),
+        }
+    } else if let Some(rest) = text.strip_prefix("point pos error (") {
+        RtkMessage::PointPositionError(parse_point_error_message(
+            rest.trim_end().trim_end_matches(')'),
+        ))
+    } else if text.starts_with("no base station observation data for rtk") {
+        RtkMessage::NoBaseObservations
+    } else {
+        panic!("unknown message in the trace extract: {text:?}")
+    }
+}
+
+/// One line `3 sat=...` of a trace extract (line kind (e), `src/rtkpos.c:1418-1420`): one
+/// double difference that passed the outlier test, in one pass of `ddres`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RtkDoubleDifference {
+    /// The reference satellite (the C satellite number).
+    pub reference: u8,
+    /// The other satellite (the C satellite number).
+    pub satellite: u8,
+    /// A pseudorange (`P`) and not a carrier phase (`L`).
+    pub code: bool,
+    /// Frequency, 1 based.
+    pub frequency: u8,
+    /// The double-difference residual `v` (m).
+    pub residual: f64,
+    /// Variance `R` of the reference satellite (m2).
+    pub reference_variance: f64,
+    /// Variance `R` of the other satellite (m2).
+    pub satellite_variance: f64,
+    /// Inter-channel bias term `icb` (m).
+    pub icbias: f64,
+    /// Lock count of the other satellite.
+    pub lock: i32,
+    /// The phase bias state `x` of the other satellite and frequency.
+    pub bias: f64,
+    /// Its variance `P`.
+    pub bias_variance: f64,
+}
+
+/// One line of an epoch of a trace extract, after the line `3 rtkpos`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RtkTraceLine {
+    /// (b) `2 <hh:mm:ss.ss>: <message>`: the time text and the message.
+    Message { time: String, message: RtkMessage },
+    /// (c) `2 reset rtk position due to large variance: var=<f>`.
+    PositionReset { variance: f64 },
+    /// (d) `3 udbias : obs outage counter overflow (sat=<n> L<k> n=<count>)`.
+    OutageReset {
+        satellite: u8,
+        frequency: u8,
+        count: u32,
+    },
+    /// (e) a double difference.
+    DoubleDifference(RtkDoubleDifference),
+    /// (f) `3 constbl : baseline len   v=<f> R=<f>`.
+    BaselineConstraint { residual: f64, variance: f64 },
+}
+
+/// One epoch of a trace extract: the line `3 rtkpos` and the lines up to the next one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RtkTraceEpoch {
+    /// The time text `yyyy/mm/dd hh:mm:ss.sss` of the first rover record.
+    pub time: String,
+    /// The number of records (rover and base) that `rtkpos` got.
+    pub records: usize,
+    /// The lines of the epoch in the order of the file.
+    pub lines: Vec<RtkTraceLine>,
+}
+
+fn parse_double_difference_line(line: &str) -> RtkDoubleDifference {
+    let (reference, satellite, kind, frequency) = parse_double_difference_head(line);
+    let variances = line
+        .split_once("R=")
+        .expect("R=")
+        .1
+        .split("icb=")
+        .next()
+        .unwrap_or("");
+    let mut variances = variances.split_whitespace();
+    RtkDoubleDifference {
+        reference,
+        satellite,
+        code: kind == 'P',
+        frequency,
+        residual: number(value_after(line, " v=")),
+        reference_variance: number(variances.next().unwrap_or("")),
+        satellite_variance: number(variances.next().unwrap_or("")),
+        icbias: number(value_after(line, "icb=")),
+        lock: number(value_after(line, "lock=")),
+        bias: number(value_after(line, " x=")),
+        bias_variance: number(value_after(line, " P=")),
+    }
+}
+
+/// Parses a trace extract of a run of section 14 (filter A, B or C). The first line is a line
+/// `3 rtkpos`. Panics on a line of another kind.
+pub fn parse_rtk_trace_extract(text: &str) -> Vec<RtkTraceEpoch> {
+    let mut epochs: Vec<RtkTraceEpoch> = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("3 rtkpos  : time=") {
+            let (time, _) = rest.split_once(" n=").expect("n=");
+            epochs.push(RtkTraceEpoch {
+                time: time.to_string(),
+                records: number(value_after(rest, " n=")),
+                lines: Vec::new(),
+            });
+            continue;
+        }
+        let epoch = epochs.last_mut().expect("a line 3 rtkpos first");
+        let parsed = if let Some(rest) =
+            line.strip_prefix("2 reset rtk position due to large variance: var=")
+        {
+            RtkTraceLine::PositionReset {
+                variance: number(rest),
+            }
+        } else if let Some(rest) = line.strip_prefix("3 udbias : obs outage counter overflow (") {
+            RtkTraceLine::OutageReset {
+                satellite: number(token_after(rest, "sat=")),
+                frequency: number(token_after(rest, " L")),
+                count: number(token_after(rest, " n=")),
+            }
+        } else if line.starts_with("3 sat=") {
+            RtkTraceLine::DoubleDifference(parse_double_difference_line(line))
+        } else if line.starts_with("3 constbl : baseline len") {
+            RtkTraceLine::BaselineConstraint {
+                residual: number(value_after(line, " v=")),
+                variance: number(value_after(line, " R=")),
+            }
+        } else if let Some(rest) = line.strip_prefix("2 ") {
+            let (time, message) = rest
+                .split_once(": ")
+                .unwrap_or_else(|| panic!("bad message line: {line:?}"));
+            assert_eq!(time.len(), 11, "time text of {line:?}");
+            RtkTraceLine::Message {
+                time: time.to_string(),
+                message: parse_rtk_message(message),
+            }
+        } else {
+            panic!("unknown line in the trace extract: {line:?}")
+        };
+        epoch.lines.push(parsed);
+    }
+    epochs
+}
