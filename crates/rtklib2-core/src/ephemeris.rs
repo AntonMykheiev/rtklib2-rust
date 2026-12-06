@@ -990,7 +990,8 @@ impl Navigation {
     ///
     /// C: `satposs`, `src/ephemeris.c:781`, for one satellite and broadcast
     /// ephemeris, with `ephpos` (`src/ephemeris.c:548`). `time` is the observation time;
-    /// it is also the time `teph` that selects the record. `pseudorange` is a
+    /// it is also the time `teph` that selects the record. [`Navigation::satellite_state_at`]
+    /// takes the time that selects the record apart. `pseudorange` is a
     /// pseudorange (m). The steps are
     /// those of C: the transmission time `t = time - pseudorange / CLIGHT`; the clock
     /// bias `dt` of [`Ephemeris::clock_bias`] at `t`; `t = t - dt`; then
@@ -1035,9 +1036,29 @@ impl Navigation {
         time: Time,
         pseudorange: f64,
     ) -> Option<SatState> {
+        self.satellite_state_at(satellite, time, time, pseudorange)
+    }
+
+    /// Satellite state as [`Navigation::satellite_state`], with a separate time that
+    /// selects the record.
+    ///
+    /// C: `satposs` (`src/ephemeris.c:781-843`) selects the record with `teph`
+    /// (`ephclk(time[i],teph,..)` at 818 and `satpos(time[i],teph,..)` at 825) and takes the
+    /// transmission time from each observation. `selection_time` is `teph`; `time` and
+    /// `pseudorange` give the transmission time as in [`Navigation::satellite_state`].
+    /// For the rover and the base of `relpos`, `selection_time` is the time of the first
+    /// rover observation (`src/rtkpos.c:1981`, `2009`). The rules, the known differences
+    /// and the `None` cases are those of [`Navigation::satellite_state`].
+    pub fn satellite_state_at(
+        &self,
+        satellite: Satellite,
+        selection_time: Time,
+        time: Time,
+        pseudorange: f64,
+    ) -> Option<SatState> {
         let t = time + (-pseudorange / CLIGHT);
         if satellite.system() == System::Glonass {
-            let eph = self.select_glonass(satellite, time)?;
+            let eph = self.select_glonass(satellite, selection_time)?;
             if eph.taun.abs() > MAX_GLONASS_TAUN {
                 return None;
             }
@@ -1058,7 +1079,7 @@ impl Navigation {
                 group_delay,
             ));
         }
-        let eph = self.select(satellite, time)?;
+        let eph = self.select(satellite, selection_time)?;
         let dt = eph.clock_bias(t);
         let transmit_time = t + (-dt);
         let state = eph.position(transmit_time)?;
@@ -2795,6 +2816,80 @@ mod tests {
             "{}",
             state.clock_drift
         );
+    }
+
+    /// `satposs` selects the record with `teph` (`src/ephemeris.c:818`, `825`) and takes the
+    /// transmission time from the observation time. Two GPS records of one satellite with
+    /// `toe` 2 h apart and different mean anomalies: the selection time at the first and
+    /// the time at the second gives the state of the first record, which is the state that
+    /// a store with the first record only gives for that time; the second record would
+    /// give another state.
+    #[test]
+    fn satellite_state_at_selects_with_the_selection_time() {
+        let toe_a = week_time(100_000.0);
+        let toe_b = week_time(107_200.0);
+        let first = plain(5, 1, toe_a, toe_a);
+        let mut second = plain(5, 2, toe_b, toe_b);
+        second.m0 = 2.0;
+        let both = Navigation::new(vec![first.clone(), second], None);
+        let only_first = Navigation::new(vec![first], None);
+        let pr = 2.0e7;
+        let state = both.satellite_state_at(gps(5), toe_a + 10.0, toe_b, pr);
+        // |toe_a - toe_b| is 7200 s, inside the limit of 7201 s (`src/ephemeris.c:442`)
+        let want = only_first.satellite_state(gps(5), toe_b, pr).unwrap();
+        assert_eq!(state, Some(want));
+        let selected_by_time = both.satellite_state(gps(5), toe_b, pr).unwrap();
+        assert!(axis_difference(&want.position, &selected_by_time.position) > 1.0);
+        // outside the window of the selection time: no record, even if `time` is inside
+        assert_eq!(
+            both.satellite_state_at(gps(5), toe_a + 20_000.0, toe_b, pr),
+            None
+        );
+    }
+
+    /// The same for GLONASS (`selgeph` limit 1800 s, `src/ephemeris.c:484`): the time that
+    /// selects is at the record, the time of the transmission is 2000 s later.
+    #[test]
+    fn satellite_state_at_selects_a_glonass_record_with_the_selection_time() {
+        let toe = week_time(300_000.0);
+        let mut nav = Navigation::new(Vec::new(), None);
+        nav.insert_glonass(glonass_plain(5, 1, toe, toe));
+        let later = toe + 2000.0;
+        assert_eq!(nav.satellite_state(glo(5), later, 2.0e7), None);
+        let state = nav.satellite_state_at(glo(5), toe, later, 2.0e7).unwrap();
+        let same = nav.satellite_state(glo(5), toe, 2.0e7).unwrap();
+        // 2000 s later, the transmission time moves by 2000 s
+        assert!((state.transmit_time - same.transmit_time - 2000.0).abs() < 1e-6);
+    }
+
+    /// With equal times `satellite_state_at` is `satellite_state`, for every input of the
+    /// trace tests of GPS, of the other Kepler systems and of GLONASS.
+    #[test]
+    fn satellite_state_at_with_equal_times_is_satellite_state() {
+        let nav = trace_navigation();
+        for c in &CASES {
+            let epoch = Time::from_calendar(c.epoch).unwrap();
+            let sat = gps(c.prn);
+            let state = nav.satellite_state(sat, epoch, c.pr);
+            assert!(state.is_some());
+            assert_eq!(nav.satellite_state_at(sat, epoch, epoch, c.pr), state);
+        }
+        for case in &STR1_CASES {
+            let nav = navigation_of(case.records);
+            let epoch = Time::from_calendar(case.epoch).unwrap();
+            let sat = sat_of(case.satellite);
+            let state = nav.satellite_state(sat, epoch, case.pr);
+            assert!(state.is_some());
+            assert_eq!(nav.satellite_state_at(sat, epoch, epoch, case.pr), state);
+        }
+        for case in &GLONASS_CASES {
+            let nav = glonass_navigation_of(case.records);
+            let epoch = Time::from_calendar(case.epoch).unwrap();
+            let sat = sat_of(case.satellite);
+            let state = nav.satellite_state(sat, epoch, case.pr);
+            assert!(state.is_some());
+            assert_eq!(nav.satellite_state_at(sat, epoch, epoch, case.pr), state);
+        }
     }
 
     // ---- Tests for GLONASS (task RR-51) ----

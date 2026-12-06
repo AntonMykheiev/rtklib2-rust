@@ -507,6 +507,28 @@ impl Time {
         self
     }
 
+    /// Day of the year as a number: 1.0 at the start of 1 January, with the fraction of
+    /// the day.
+    ///
+    /// C: `time2doy`, `src/rtkcmn.c:2016-2023`. The result is the time since the start
+    /// of the calendar year divided by one day, plus 1.0. For a time outside the valid
+    /// calendar range (1970 to 2099), C `epoch2time` gives time 0 for the start of the
+    /// year (`src/rtkcmn.c:1620`); this function does the same.
+    ///
+    /// ```
+    /// use rtklib2_core::time::Time;
+    ///
+    /// let time = Time::from_calendar([2005.0, 12.0, 31.0, 12.0, 0.0, 0.0])?;
+    /// assert_eq!(time.day_of_year(), 365.5);
+    /// # Ok::<(), rtklib2_core::Error>(())
+    /// ```
+    pub fn day_of_year(self) -> f64 {
+        let ep = self.to_calendar();
+        let start = Time::from_calendar([ep[0], 1.0, 1.0, 0.0, 0.0, 0.0])
+            .unwrap_or(Time { secs: 0, frac: 0.0 });
+        (self - start) / SECS_PER_DAY as f64 + 1.0
+    }
+
     /// Formats the time as `yyyy/mm/dd hh:mm:ss.sss` with `decimals` decimals (at most 12).
     ///
     /// C: `time2str`, `src/rtkcmn.c:2000`. When the fraction rounds up to the next
@@ -1190,5 +1212,18 @@ mod tests {
             BDT_EPOCH_SECS,
             cal([2006.0, 1.0, 1.0, 0.0, 0.0, 0.0]).secs()
         );
+    }
+
+    /// t_time.c:281-293 utest11: `time2doy`, tolerance 1E-6.
+    #[test]
+    fn day_of_year_matches_utest11() {
+        let cases = [
+            ([2004.0, 1.0, 1.0, 0.0, 0.0, 0.0], 1.0),
+            ([2004.0, 12.0, 31.0, 0.0, 0.0, 0.0], 366.0),
+            ([2005.0, 12.0, 31.0, 12.0, 0.0, 0.0], 365.5),
+        ];
+        for (ep, expected) in cases {
+            assert!((cal(ep).day_of_year() - expected).abs() < 1e-6, "{ep:?}");
+        }
     }
 }
