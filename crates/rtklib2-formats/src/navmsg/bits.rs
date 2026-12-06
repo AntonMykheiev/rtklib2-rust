@@ -302,6 +302,9 @@ pub(crate) fn set_bitu(buff: &mut [u8], pos: usize, len: usize, data: u32) -> Op
 /// of two, with the value of pi of the interface documents.
 #[cfg(test)]
 pub(crate) mod test_support {
+    use crate::navmsg::NavEvent;
+    use rtklib2_core::ephemeris::Ephemeris;
+
     /// The value of pi of the interface documents, `SC2RAD` of C (`src/rtklib.h:90`). It is
     /// written again here so that a test does not use the constant of the decoder.
     #[allow(
@@ -320,6 +323,20 @@ pub(crate) mod test_support {
     /// product is exact).
     pub(crate) fn scaled(raw: i64, n: i32) -> f64 {
         raw as f64 * two(n)
+    }
+
+    /// A semi-circle field: the scaled integer times pi (one rounding, as in C
+    /// `getbits(...)*P2_n*SC2RAD`, `src/rcvraw.c:1044-1067`).
+    pub(crate) fn semicircles(raw: i64, n: i32) -> f64 {
+        scaled(raw, n) * PI_IS
+    }
+
+    /// The ephemeris of an event that must be one; any other event is a test failure.
+    pub(crate) fn ephemeris(event: Option<NavEvent>) -> Ephemeris {
+        match event {
+            Some(NavEvent::Ephemeris(eph)) => eph,
+            other => panic!("expected an ephemeris, got {other:?}"),
+        }
     }
 }
 

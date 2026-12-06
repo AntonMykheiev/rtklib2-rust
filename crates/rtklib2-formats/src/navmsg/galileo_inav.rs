@@ -500,6 +500,7 @@ impl GalileoInav {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::navmsg::bits::test_support::{PI_IS, two};
 
     // The test pages are made by an encoder with the layout of the Galileo OS SIS ICD, issue
     // 2.1 (November 2023). The implementer read these places of the PDF (the text of the
@@ -531,18 +532,6 @@ pub(crate) mod tests {
     // not describe the Galileo words. The expected values of a record are the chosen integers
     // times the exact power of two of the tables and, for a semi-circle, times the pi of
     // Table 66, in the order of C; no constant of the decoder is used.
-
-    /// The pi of Table 66 (page 55) of the ICD, as `PI_GPS` of the tests of `gps_lnav`.
-    #[allow(
-        clippy::approx_constant,
-        reason = "the value is the pi of the ICD (Table 66), not core::f64::consts::PI"
-    )]
-    const PI_ICD: f64 = 3.1415926535898;
-
-    /// The exact power of two `2^n`.
-    fn two(n: i32) -> f64 {
-        2.0_f64.powi(n)
-    }
 
     // ----- The layout of the encoder (ICD Tables 35, 36 and 40 to 45) -----
 
@@ -929,13 +918,13 @@ pub(crate) mod tests {
             ttr: time(week, raw.tow as f64),
             a: sqrt_a * sqrt_a,
             e: raw.e as f64 * two(-33),
-            i0: raw.i0 as f64 * two(-31) * PI_ICD,
-            omg0: raw.omg0 as f64 * two(-31) * PI_ICD,
-            omg: raw.omg as f64 * two(-31) * PI_ICD,
-            m0: raw.m0 as f64 * two(-31) * PI_ICD,
-            deln: raw.deln as f64 * two(-43) * PI_ICD,
-            omgd: raw.omgd as f64 * two(-43) * PI_ICD,
-            idot: raw.idot as f64 * two(-43) * PI_ICD,
+            i0: raw.i0 as f64 * two(-31) * PI_IS,
+            omg0: raw.omg0 as f64 * two(-31) * PI_IS,
+            omg: raw.omg as f64 * two(-31) * PI_IS,
+            m0: raw.m0 as f64 * two(-31) * PI_IS,
+            deln: raw.deln as f64 * two(-43) * PI_IS,
+            omgd: raw.omgd as f64 * two(-43) * PI_IS,
+            idot: raw.idot as f64 * two(-43) * PI_IS,
             crc: raw.crc as f64 * two(-5),
             crs: raw.crs as f64 * two(-5),
             cuc: raw.cuc as f64 * two(-29),

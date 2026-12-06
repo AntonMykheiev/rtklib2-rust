@@ -529,6 +529,7 @@ impl GpsLnav {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::navmsg::bits::test_support::{ephemeris, scaled, semicircles, two};
 
     // The test vectors are made by an encoder that is written here from the bit
     // positions of C `decode_frame_eph` and `decode_frame_ion` (`src/rcvraw.c:1015-1093`,
@@ -538,13 +539,6 @@ pub(crate) mod tests {
     // the exact power of two 2^-n (the `2^-n` comments of `src/rtklib.h:534-557`);
     // semi-circle fields are also times pi = 3.1415926535898 (`SC2RAD`,
     // `src/rtklib.h:90`).
-
-    /// The value of `SC2RAD` (`src/rtklib.h:90`), the pi of the GPS interface document.
-    #[allow(
-        clippy::approx_constant,
-        reason = "the value is the pi of the GPS interface document that C SC2RAD uses (src/rtklib.h:90), not core::f64::consts::PI"
-    )]
-    const PI_GPS: f64 = 3.1415926535898;
 
     /// Junk that is put in the six parity bits of every word. The decoder must drop it.
     const PARITY_JUNK: u32 = 0b10_1101;
@@ -761,22 +755,6 @@ pub(crate) mod tests {
         time
     }
 
-    fn two(n: i32) -> f64 {
-        2.0_f64.powi(n)
-    }
-
-    /// The integer `raw` times the exact power of two `2^n` (the integer and the power
-    /// are exact in `f64`, so the product is exact).
-    fn scaled(raw: i64, n: i32) -> f64 {
-        raw as f64 * two(n)
-    }
-
-    /// A semi-circle field: the scaled integer times pi (one rounding, as in C
-    /// `getbits(...)*P2_n*SC2RAD`, `src/rcvraw.c:1044-1067`).
-    fn semicircles(raw: i64, n: i32) -> f64 {
-        scaled(raw, n) * PI_GPS
-    }
-
     /// Checks every field of `eph` against the integers of `p` with `assert_eq!`: the
     /// expected values are written here from the C lines `src/rcvraw.c:1023-1071`
     /// (bit widths, `2^-n` scales, `*6.0`, `*16.0`, `fit`, `TGD`). `week` is the week
@@ -828,13 +806,6 @@ pub(crate) mod tests {
         assert!(decoder.push(gps(prn), &p.sf1(), now()).is_none());
         assert!(decoder.push(gps(prn), &p.sf2(), now()).is_none());
         decoder.push(gps(prn), &p.sf3(), now())
-    }
-
-    fn ephemeris(event: Option<NavEvent>) -> Ephemeris {
-        match event {
-            Some(NavEvent::Ephemeris(eph)) => eph,
-            other => panic!("expected an ephemeris, got {other:?}"),
-        }
     }
 
     /// Outcome rule 1: every field equals the chosen integer times the exact power of

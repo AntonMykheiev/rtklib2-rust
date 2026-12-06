@@ -238,6 +238,10 @@ const fn sow_parts(row: usize) -> [Part; 2] {
     [(row, 18, 8), (row, 30, 12)]
 }
 
+/// The numbers of the D1 subframes 1, 2 and 3 in the order of the rows (C: `frn1!=1||frn2!=2||
+/// frn3!=3`, `src/rcvraw.c:600`).
+const D1_FRN: (u32, u32, u32) = (1, 2, 3);
+
 /// The D1 subframe number `frn` (3 bits) in the row `row` (`src/rcvraw.c:559`, `573`, `587`).
 const fn frn_part(row: usize) -> [Part; 1] {
     [(row, 15, 3)]
@@ -542,7 +546,7 @@ fn decode_d1(buff: &Buffer, satellite: Satellite) -> Option<Ephemeris> {
     let omg = f64::from(signed(buff, D1_OMG)?) * P2_31 * SC2RAD;
 
     // The subframe numbers and the times of week (`src/rcvraw.c:600-607`).
-    if (frn1, frn2, frn3) != (1, 2, 3) {
+    if (frn1, frn2, frn3) != D1_FRN {
         return None;
     }
     if sow2 != sow1 + D1_SOW_STEP || sow3 != sow2 + D1_SOW_STEP {
@@ -793,7 +797,7 @@ impl BeidouNav {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::navmsg::bits::test_support::{PI_IS, scaled};
+    use crate::navmsg::bits::test_support::{ephemeris, scaled, semicircles};
 
     // The test frames are made by an encoder that is written from the layout of the C code
     // (`src/rcvraw.c:551-623` for D1 and `694-811` for D2), as a row, a bit position and a width
@@ -1185,13 +1189,6 @@ pub(crate) mod tests {
         decoder.push(sat(prn), words)
     }
 
-    fn ephemeris(event: Option<NavEvent>) -> Ephemeris {
-        match event {
-            Some(NavEvent::Ephemeris(eph)) => eph,
-            other => panic!("expected an ephemeris, got {other:?}"),
-        }
-    }
-
     /// Pushes the three D1 subframes of the rows in order; the first two give nothing.
     fn push_d1(decoder: &mut BeidouNav, prn: u8, rows: &Rows) -> Option<NavEvent> {
         assert!(push(decoder, prn, &rows.words(0)).is_none());
@@ -1214,11 +1211,6 @@ pub(crate) mod tests {
     /// The group delay as C prints it: the integer times 0.1 times 1E-9 (`src/rcvraw.c:566`).
     fn tgd(raw: i64) -> f64 {
         raw as f64 * 0.1 * 1E-9
-    }
-
-    /// A semi-circle field: the scaled integer times pi (`getbits*P2_n*SC2RAD`).
-    fn semicircles(raw: i64, n: i32) -> f64 {
-        scaled(raw, n) * PI_IS
     }
 
     /// Checks the fields that D1 and D2 have in common against the integers, by the C lines
