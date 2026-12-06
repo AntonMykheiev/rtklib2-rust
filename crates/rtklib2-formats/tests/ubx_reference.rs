@@ -11,18 +11,22 @@ mod common;
 mod convbin;
 mod local_record;
 
-use convbin::NavValue;
-use local_record::{
-    LOCAL_FOLDER_PREFIX, LOCAL_RECORD, RECORD_SYSTEM_ORDER, RECORD_SYSTEMS, ZEDF9P_20261205,
-    ZEDF9P_20261205_COUNTS, data_set_files, local_file, read_local_record, rinex2_nav_relative,
-    rinex2_obs_relative, ubx_log_relative,
-};
-use rtklib2_core::ephemeris::{GroupDelay, ura_index};
-use rtklib2_core::sat::System;
-use rtklib2_core::time::Time;
+use std::path::Path;
 
-/// The modulus of the printed value: `fmod(obs,1e9)` (`src/rinex.c:2363`).
-const OBS_MODULUS: f64 = 1e9;
+use common::PosLine;
+use convbin::{NavValue, Q_VALUES, SppCounts, SppRule};
+use local_record::{
+    LOCAL_FOLDER_PREFIX, LOCAL_RECORD, LocalRecord, RECORD_SYSTEM_ORDER, RECORD_SYSTEMS,
+    ZEDF9P_20261205, ZEDF9P_20261205_COUNTS, data_set_files, local_file, read_local_record,
+    rinex2_nav_relative, rinex2_obs_relative, spp_gps_pos_relative, ubx_log_relative,
+};
+use rtklib2_core::Error;
+use rtklib2_core::ephemeris::{GroupDelay, Navigation, ura_index};
+use rtklib2_core::obs::ObsEpoch;
+use rtklib2_core::sat::System;
+use rtklib2_core::spp::{Solution, SppOptions};
+use rtklib2_core::time::Time;
+use rtklib2_formats::rinex::{read_nav_file, read_obs_file};
 
 /// The first and the last GPS week of the clock window of section 10 of
 /// `testdata/reference/commands.txt` ("GPS week"): `adjgpsweek` (`src/rtkcmn.c:2029-2035`)
@@ -219,7 +223,7 @@ fn local_observations() {
                 );
                 if let (Some(value), Some(printed)) = (value, field.value) {
                     assert!(
-                        (value % OBS_MODULUS - printed).abs()
+                        (value % convbin::OBS_MODULUS - printed).abs()
                             <= convbin::print_bound(convbin::VALUE_DECIMALS),
                         "O4 the value of the field"
                     );
@@ -439,4 +443,159 @@ fn local_navigation() {
             same_ion_value(b3, p7);
         }
     }
+}
+
+/// The counts of run 3 from the record: N01 (epochs of the file), N11 (solutions), N12
+/// (epochs without a solution) and N13 (the solutions of each Q); each id has the
+/// length of its entry in `ZEDF9P_20261205_COUNTS`.
+fn spp_counts(record: &LocalRecord) -> SppCounts {
+    let per_q = record.count("N13");
+    assert!(per_q.len() == Q_VALUES, "S3 N13 does not have 7 values");
+    let mut counts_per_q = [0; Q_VALUES];
+    counts_per_q.copy_from_slice(per_q);
+    SppCounts {
+        epochs: record.count("N01")[0],
+        solutions: record.count("N11")[0],
+        without_solution: record.count("N12")[0],
+        per_q: counts_per_q,
+    }
+}
+
+/// The solution lines of the `.pos` file of run 3 (D18): the one parser of
+/// `tests/common/mod.rs`. A read error and a missing file have a line of their own.
+fn local_pos_lines(folder: &Path) -> Vec<PosLine> {
+    let file = local_file(folder, &spp_gps_pos_relative(ZEDF9P_20261205));
+    let text = std::fs::read_to_string(file);
+    assert!(text.is_ok(), "S1 the solution file cannot be read");
+    common::parse_pos_lines(&text.unwrap_or_default())
+}
+
+/// The rules S1 to S3 of `compare_spp_run`: one `panic!` line for each rule, so the
+/// location of a failure names the rule. The texts hold no value.
+fn check_spp_rules(results: &[Result<Solution, Error>], lines: &[PosLine], counts: &SppCounts) {
+    match convbin::compare_spp_run(results, lines, counts) {
+        Ok(()) => {}
+        Err(SppRule::Epochs) => panic!("S1 Epochs: the number of epochs"),
+        Err(SppRule::Lines) => panic!("S1 Lines: the number of solution lines"),
+        Err(SppRule::Solutions) => panic!("S1 Solutions: the number of solutions"),
+        Err(SppRule::WithoutSolution) => panic!("S1 WithoutSolution: epochs without solution"),
+        Err(SppRule::Empty) => panic!("S1 Empty: no solution"),
+        Err(SppRule::Time) => panic!("S2 Time: the time of a solution"),
+        Err(SppRule::Position) => panic!("S2 Position: the position of a solution"),
+        Err(SppRule::Q) => panic!("S2 Q: the Q of a solution"),
+        Err(SppRule::Ns) => panic!("S2 Ns: the number of satellites"),
+        Err(SppRule::Deviation) => panic!("S2 Deviation: a deviation"),
+        Err(SppRule::AgeRatio) => panic!("S2 AgeRatio: the age or the ratio"),
+        Err(SppRule::Raim) => panic!("S2 Raim: a satellite was excluded by RAIM"),
+        Err(SppRule::PerQ) => panic!("S3 PerQ: the solutions of a Q"),
+    }
+}
+
+/// Runs one `Spp` over the epochs in order, with the options of run 3 of section 10 of
+/// `testdata/reference/commands.txt` (`rnx2rtkp -p 0 -sys G`, no `-k` file): the defaults
+/// of the library, which are the defaults of `prcopt_default` (`src/rtkcmn.c:204-212`),
+/// with the system GPS only (`app/consapp/rnx2rtkp/rnx2rtkp.c:141-154`). RAIM is not set:
+/// run 3 used no RAIM (the default is off), and a changed default fails the rule on the
+/// counts or the rule `Raim`.
+fn run_gps_spp(epochs: &[ObsEpoch], nav: &Navigation) -> Vec<Result<Solution, Error>> {
+    let mut options = SppOptions::default();
+    options.systems = vec![System::Gps];
+    convbin::run_spp(options, epochs, nav)
+}
+
+/// Rules S0 to S3 (RR-29, comment 19323 and 19324, D13 to D15): the GPS single point
+/// positioning of `rtklib2-core` on the epochs and the ephemerides that the decoders give
+/// from the log, after the rounding of the 2.11 files (D10), against the `.pos` file of
+/// run 3 (`rnx2rtkp -p 0 -sys G`) and the counts of the record.
+///
+/// S0 premises: P-S1 (the only GPS signal of index 0 is `L1C`), P-S2 (the epochs are
+/// more than `DTTOL` apart), P-S3 (no two GPS records with the same `toe`), and the
+/// store holds every record. The pairing of the results with the lines is by order.
+#[test]
+#[ignore = "local data (Q3)"]
+fn local_spp() {
+    quiet_panics();
+    let folder = common::local_testdata_dir();
+    let record_file = local_file(&folder, LOCAL_RECORD);
+    let record = read_local_record(&record_file, ZEDF9P_20261205, &ZEDF9P_20261205_COUNTS);
+    let log_file = local_file(&folder, &ubx_log_relative(ZEDF9P_20261205));
+    let obs_file = local_file(&folder, &rinex2_obs_relative(ZEDF9P_20261205));
+    let log_bytes = std::fs::read(log_file);
+    assert!(log_bytes.is_ok(), "S0 the log can be read");
+    let log = convbin::decode_ubx_log(&log_bytes.unwrap_or_default());
+    let obs = convbin::read_obs_211(&obs_file);
+    let (written, _shared) = convbin::written_epochs(&log.epochs, &obs.types);
+
+    // The epochs that `rnx2rtkp` reads.
+    let mut epochs: Vec<ObsEpoch> = Vec::new();
+    for written_epoch in &written {
+        let epoch = convbin::spp_epoch(written_epoch, &obs.types);
+        assert!(epoch.is_some(), "S0 the time of an epoch does not convert");
+        if let Some(epoch) = epoch {
+            epochs.push(epoch);
+        }
+    }
+    assert!(
+        epochs.iter().all(convbin::gps_index0_is_l1c),
+        "S0 P-S1 a GPS satellite has another signal of index 0"
+    );
+    assert!(
+        convbin::epochs_apart(&epochs),
+        "S0 P-S2 two epochs are not more than DTTOL apart"
+    );
+
+    // The ephemerides and the Klobuchar values that the 2.11 file holds.
+    let mut records = Vec::new();
+    for eph in log.gps_ephemerides() {
+        let rounded = convbin::round_ephemeris(eph);
+        assert!(rounded.is_some(), "S0 an ephemeris does not round");
+        if let Some(rounded) = rounded {
+            records.push(rounded);
+        }
+    }
+    assert!(
+        convbin::unique_gps_toe(&records),
+        "S0 P-S3 two records have the same satellite and the same toe"
+    );
+    let nav = Navigation::new(records, log.last_klobuchar().map(convbin::round_klobuchar));
+    assert!(
+        as_record_count(nav.ephemerides().len()) == record.count("N06")[0],
+        "S0 the store does not hold every record"
+    );
+
+    let results = run_gps_spp(&epochs, &nav);
+    let lines = local_pos_lines(&folder);
+    check_spp_rules(&results, &lines, &spp_counts(&record));
+}
+
+/// Rule S4 (RR-29, D17): the same run, but the inputs are the 2.11 files of run 1 read by
+/// the library (`read_obs_file`, `read_nav_file`), with the same options, the premise
+/// P-S2 and the same comparison. A failure of `local_spp` with a pass of this test points
+/// to the chain from the log to the inputs; a failure of both at the same rule points to
+/// the SPP engine or to the RINEX reader.
+#[test]
+#[ignore = "local data (Q3)"]
+fn local_spp_rinex() {
+    quiet_panics();
+    let folder = common::local_testdata_dir();
+    let record_file = local_file(&folder, LOCAL_RECORD);
+    let record = read_local_record(&record_file, ZEDF9P_20261205, &ZEDF9P_20261205_COUNTS);
+    let obs_file = local_file(&folder, &rinex2_obs_relative(ZEDF9P_20261205));
+    let nav_file = local_file(&folder, &rinex2_nav_relative(ZEDF9P_20261205));
+    let obs = read_obs_file(obs_file);
+    let Ok(obs) = obs else {
+        panic!("S4 the observation file cannot be read");
+    };
+    let nav = read_nav_file(nav_file);
+    let Ok(nav) = nav else {
+        panic!("S4 the navigation file cannot be read");
+    };
+    assert!(
+        convbin::epochs_apart(&obs.epochs),
+        "S4 P-S2 two epochs are not more than DTTOL apart"
+    );
+
+    let results = run_gps_spp(&obs.epochs, &nav);
+    let lines = local_pos_lines(&folder);
+    check_spp_rules(&results, &lines, &spp_counts(&record));
 }

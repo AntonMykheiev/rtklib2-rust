@@ -1,13 +1,14 @@
 //! The C rules of `convbin` for the observation file and for the GPS navigation file,
-//! and the parsers of its RINEX 2.11 observation and navigation files (task RR-29,
-//! stages 2 and 3). The C source is RTKLIB-EX at the reference commit
-//! (`reference/RTKLIB-EX`, commit 62d4677). A C line is cited as `<path>.c:<n>`.
+//! the parsers of its RINEX 2.11 observation and navigation files, and the inputs and
+//! the comparison of the SPP run of `rnx2rtkp` (task RR-29, stages 2 to 4). The C source
+//! is RTKLIB-EX at the reference commit (`reference/RTKLIB-EX`, commit 62d4677). A C
+//! line is cited as `<path>.c:<n>`.
 //!
-//! The ports here are the oracle of the local tests `local_observations` and
-//! `local_navigation`. They do not call the code under test for a rule: `c_slot` does
-//! not call `c_keeps` of `src/ubx/rawx.rs`, and the file parser does not use the RINEX
-//! readers of the library (the observation reader joins the types into codes, so it
-//! loses which field is blank, and RR-53 is changing it).
+//! The ports here are the oracle of the local tests `local_observations`,
+//! `local_navigation` and `local_spp`. They do not call the code under test for a rule:
+//! `c_slot` does not call `c_keeps` of `src/ubx/rawx.rs`, and the file parser does not
+//! use the RINEX readers of the library (the observation reader joins the types into
+//! codes, so it loses which field is blank, and RR-53 is changing it).
 //!
 //! This module never prints anything. The types of this module derive no `Debug`, and
 //! an error text names a rule id (V1 to V7 for the observation file, V1 and F2 to F5 for
@@ -56,16 +57,21 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::str::FromStr;
 
+use rtklib2_core::Error;
 use rtklib2_core::atmos::Klobuchar;
-use rtklib2_core::ephemeris::Ephemeris;
-use rtklib2_core::obs::{ObsEpoch, SignalObs};
+use rtklib2_core::ephemeris::Navigation;
+use rtklib2_core::ephemeris::{Ephemeris, GroupDelay};
+use rtklib2_core::obs::{ObsEpoch, SatObs, SignalObs};
 use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::signal::Code;
+use rtklib2_core::spp::{Solution, Spp, SppOptions};
 use rtklib2_core::time::Time;
 use rtklib2_formats::navmsg::NavEvent;
 use rtklib2_formats::ubx::FrameReader;
 use rtklib2_formats::ubx::rawx::{Rawx, RawxDecoder};
 use rtklib2_formats::ubx::sfrbx::{Sfrbx, SfrbxDecoder};
+
+use crate::common::{DEVIATION_BOUND, POSITION_BOUND, PosLine, TIME_BOUND, compare_pos_line};
 
 /// Number of frequency slots of a satellite in the C build: `-DNFREQ=4` (section 10 of
 /// `testdata/reference/commands.txt`, "Build of convbin").
@@ -494,6 +500,20 @@ const YEAR_FIRST_1900S: f64 = 80.0;
 const YEAR_2000: f64 = 2000.0;
 /// Added to a 2-digit year from `YEAR_FIRST_1900S` (`src/rtkcmn.c:1610`).
 const YEAR_1900: f64 = 1900.0;
+/// The modulus of the 2-digit year of the printed time: `(int)ep[0]%100`
+/// (`src/rinex.c:2514`, `src/rinex.c:2809`).
+const YEAR_MODULUS: i32 = 100;
+
+/// The year of a 2-digit year as `str2time` reads it: below 80 it is 20yy, else 19yy
+/// (`src/rtkcmn.c:1610`). The one owner of this rule.
+fn year_of_two_digits(two_digits: f64) -> f64 {
+    two_digits
+        + if two_digits < YEAR_FIRST_1900S {
+            YEAR_2000
+        } else {
+            YEAR_1900
+        }
+}
 
 /// The text of one field of a data line.
 pub struct FieldText {
@@ -678,12 +698,7 @@ fn parse_epoch_head(line: &str, number: usize) -> Result<EpochHead, String> {
     {
         return Err(fail("V4", number, "the time is not a calendar time"));
     }
-    values[0] = year
-        + if year < YEAR_FIRST_1900S {
-            YEAR_2000
-        } else {
-            YEAR_1900
-        };
+    values[0] = year_of_two_digits(year);
     // The event flag, `src/rinex.c:2514`: the constant 0.
     if bytes[FLAG_AT] != b'0' {
         return Err(fail("V5", number, "the event flag is not 0"));
@@ -1150,11 +1165,7 @@ fn parse_record_line_1(line: &str, number: usize) -> Result<RecordText, String> 
         return Err(fail("F4", number, "the second is not dd.d"));
     }
     toc[NAV_TOC_FIELDS - 1] = second.parse().unwrap_or_default();
-    toc[0] += if toc[0] < YEAR_FIRST_1900S {
-        YEAR_2000
-    } else {
-        YEAR_1900
-    };
+    toc[0] = year_of_two_digits(toc[0]);
     let values = parse_nav_tokens(
         &line[NAV_TOC_END..],
         NAV_VALUES_PER_LINE[0],
@@ -1295,4 +1306,391 @@ pub fn read_nav_211(path: &Path) -> NavText {
             _ => rule_panic("navigation file", path, &error),
         },
     }
+}
+
+// ---------------------------------------------------------------------------------
+// The inputs of the SPP run (stage 4)
+// ---------------------------------------------------------------------------------
+
+/// The modulus of the printed value: `fmod(obs,1e9)` (`src/rinex.c:2363`).
+pub const OBS_MODULUS: f64 = 1e9;
+
+/// The tolerance of the time difference inside one epoch of `rnx2rtkp` in s: `DTTOL`
+/// (`src/rtklib.h:260`; the build of section 2 has no `-DOBS_100HZ`, `src/rtklib.h:257`).
+/// `nextobsf` keeps a record with a difference of at most `DTTOL` in the epoch
+/// (`src/postpos.c:202`).
+pub const DTTOL: f64 = 0.025;
+
+/// Seconds of a minute, for the whole seconds of a time.
+const SECS_PER_MIN: i64 = 60;
+/// The number of Q values of a solution: `SOLQ_FIX` (1) to `SOLQ_DR` (7), `MAXSOLQ`
+/// (`src/rtklib.h:409-416`): the length of `SppCounts::per_q`.
+pub const Q_VALUES: usize = 7;
+
+/// A calendar time as a file prints it and C reads it back: the seconds with `decimals`
+/// decimals (`%010.7f`, `src/rinex.c:2513`, or `%04.1f`, `src/rinex.c:2808`), the year
+/// as `(int)ep[0]%100` (`src/rinex.c:2514`, `src/rinex.c:2809`), then `str2time`
+/// (`src/rtkcmn.c:1600-1613`). `None` when the text or the calendar gives no time.
+fn read_back_calendar(calendar: [f64; 6], decimals: usize) -> Option<Time> {
+    let seconds: f64 = format!("{:.*}", decimals, calendar[5]).parse().ok()?;
+    let year = year_of_two_digits(f64::from(calendar[0] as i32 % YEAR_MODULUS));
+    Time::from_calendar([
+        year,
+        calendar[1],
+        calendar[2],
+        calendar[3],
+        calendar[4],
+        seconds,
+    ])
+    .ok()
+}
+
+/// The value that C reads back from the printed `value` with `n` significant digits:
+/// `c_nav_text`, then `parse_nav_value`. For a finite value below 1e99 in size the text
+/// always parses (every decoded GPS value is far inside this). For a larger value (the
+/// exponent then has 3 digits) and for a value that is not finite the text does not
+/// parse and the result is NaN; a record that an epoch selects then fails an SPP rule.
+pub fn c_round_nav(value: f64, n: i32) -> f64 {
+    parse_nav_value(c_nav_text(value, n).trim()).map_or(f64::NAN, |parsed| parsed.value)
+}
+
+/// The time of an epoch as the 2.11 observation file prints it and C reads it back:
+/// `time2epoch_n` with 7 decimals (`src/rtkcmn.c:1660-1665`: when `1.0-t.sec` is below
+/// `0.5/pow(10.0,n)` the time moves to the next whole second, `src/rtkcmn.c:1663`), the
+/// seconds as `%010.7f` (`src/rinex.c:2513`), then `str2time` (`src/rtkcmn.c:1600-1613`).
+/// `None` when the calendar does not give a time.
+pub fn round_epoch_time(t: Time) -> Option<Time> {
+    let mut calendar = t.to_calendar();
+    let decimals = i32::try_from(SECOND_DECIMALS).ok()?;
+    if 1.0 - t.frac() < 0.5 / 10f64.powi(decimals) {
+        calendar[5] = t.secs().rem_euclid(SECS_PER_MIN) as f64 + 1.0;
+    }
+    read_back_calendar(calendar, SECOND_DECIMALS)
+}
+
+/// The value of an observation as the 2.11 file prints it and C reads it back: `%14.3f`
+/// of `fmod(obs,1e9)` (`src/rinex.c:2363`; Rust `%` on `f64` is `fmod`).
+pub fn round_obs_value(value: f64) -> f64 {
+    format!("{:.*}", VALUE_DECIMALS, value % OBS_MODULUS)
+        .parse()
+        .unwrap_or(f64::NAN)
+}
+
+/// The time of clock of a record as the 2.11 navigation file prints it and C reads it
+/// back: the calendar of `time2epoch` (`src/rinex.c:2794`), the seconds as `%04.1f`
+/// (`src/rinex.c:2808`), then `str2time` (`read_back_calendar`).
+fn round_toc(toc: Time) -> Option<Time> {
+    read_back_calendar(toc.to_calendar(), TOC_DECIMALS)
+}
+
+/// The GPS ephemeris as the 2.11 navigation file prints it (`outrnxnavb`,
+/// `src/rinex.c:2815-2893`) and C reads it back (`decode_eph`, `src/rinex.c:1197-1244`).
+/// Each value of the list goes through `c_round_nav` with 12 digits. `a` is the square of
+/// the rounded `sqrt(a)` (`src/rinex.c:2829`, `src/rinex.c:1220`). `toc` has 1 decimal.
+/// `toe` and `ttr` come from the week and the rounded time of week, then `adjweek` with
+/// the rounded `toc` (`src/rinex.c:1230-1231`). `iode`, `iodc`, `week`, `code`, `flag`,
+/// `svh`, `fit` and `sva` stay: they are whole numbers (`local_navigation` compares them).
+/// `None` for a group delay that is not a GPS TGD, and when a time does not convert.
+pub fn round_ephemeris(eph: &Ephemeris) -> Option<Ephemeris> {
+    let round = |value: f64| c_round_nav(value, NAV_DIGITS);
+    let GroupDelay::Tgd(tgd) = eph.group_delay else {
+        return None;
+    };
+    let toc = round_toc(eph.toc)?;
+    let toes = round(eph.toes);
+    let root = round(eph.a.sqrt());
+    let ttr_week = round(ttr_value(eph.ttr, eph.week));
+    let mut out = eph.clone();
+    out.f0 = round(eph.f0);
+    out.f1 = round(eph.f1);
+    out.f2 = round(eph.f2);
+    out.crs = round(eph.crs);
+    out.deln = round(eph.deln);
+    out.m0 = round(eph.m0);
+    out.cuc = round(eph.cuc);
+    out.e = round(eph.e);
+    out.cus = round(eph.cus);
+    out.toes = toes;
+    out.cic = round(eph.cic);
+    out.omg0 = round(eph.omg0);
+    out.cis = round(eph.cis);
+    out.i0 = round(eph.i0);
+    out.crc = round(eph.crc);
+    out.omg = round(eph.omg);
+    out.omgd = round(eph.omgd);
+    out.idot = round(eph.idot);
+    out.a = root * root;
+    out.group_delay = GroupDelay::Tgd(round(tgd));
+    out.toc = toc;
+    out.toe = Time::from_gps_week(eph.week, toes).ok()?.adjust_week(toc);
+    out.ttr = Time::from_gps_week(eph.week, ttr_week)
+        .ok()?
+        .adjust_week(toc);
+    Some(out)
+}
+
+/// The Klobuchar values as the 2.11 header prints them (4 digits, `src/rinex.c:2621`) and
+/// C reads them back.
+pub fn round_klobuchar(klobuchar: &Klobuchar) -> Klobuchar {
+    Klobuchar {
+        alpha: klobuchar.alpha.map(|value| c_round_nav(value, ION_DIGITS)),
+        beta: klobuchar.beta.map(|value| c_round_nav(value, ION_DIGITS)),
+    }
+}
+
+/// The observation epoch that `rnx2rtkp` reads from the 2.11 file for a written epoch
+/// (D10 of the record of RR-29): the time through `round_epoch_time`; all written
+/// satellites, sorted by `Satellite` (`sortobs`, `src/postpos.c:782`, `cmpobs`,
+/// `src/rtkcmn.c:3097-3104`); the library filter `systems` is the C `navsys` filter
+/// (`src/postpos.c:457-461`). A value stays only when a header type of its kind takes its
+/// slot (`rinex2_slot`; `C` and `P` give the pseudorange, `L` the phase, `D` the Doppler,
+/// `S` the strength), goes through `round_obs_value`, and is dropped when it is 0.0
+/// before or after the rounding (the file prints a blank for 0.0 and C reads 0.0 for a
+/// blank, which is no value). The LLI stays as written, and `code_selection` is `None`
+/// (version 2.11, as `rawx.rs` gives it). `None` when the time does not convert.
+pub fn spp_epoch(epoch: &WrittenEpoch, types: &[String]) -> Option<ObsEpoch> {
+    let mut satellites: Vec<SatObs> = Vec::new();
+    for sat in &epoch.satellites {
+        let codes = slot_codes(&sat.slots);
+        let system = sat.satellite.system();
+        let taken = |kinds: &[u8], index: usize| {
+            types.iter().any(|rinex_type| {
+                rinex_type
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|kind| kinds.contains(kind))
+                    && rinex2_slot(RINEX_VERSION, system, &codes, rinex_type) == Some(index)
+            })
+        };
+        let kept = |value: Option<f64>, take: bool| {
+            value
+                .filter(|value| take && *value != 0.0)
+                .map(round_obs_value)
+                .filter(|value| *value != 0.0)
+        };
+        let mut signals: Vec<SignalObs> = Vec::new();
+        for (index, slot) in sat.slots.iter().enumerate() {
+            let Some(signal) = slot else { continue };
+            let kept_signal = SignalObs {
+                code: signal.code,
+                pseudorange: kept(signal.pseudorange, taken(b"CP", index)),
+                phase: kept(signal.phase, taken(b"L", index)),
+                doppler: kept(signal.doppler, taken(b"D", index)),
+                snr: kept(signal.snr, taken(b"S", index)),
+                lli: signal.lli,
+            };
+            if kept_signal.pseudorange.is_some()
+                || kept_signal.phase.is_some()
+                || kept_signal.doppler.is_some()
+                || kept_signal.snr.is_some()
+            {
+                signals.push(kept_signal);
+            }
+        }
+        satellites.push(SatObs {
+            satellite: sat.satellite,
+            signals,
+        });
+    }
+    satellites.sort_by_key(|sat| sat.satellite);
+    Some(ObsEpoch {
+        time: round_epoch_time(epoch.time)?,
+        satellites,
+        code_selection: None,
+    })
+}
+
+// ---------------------------------------------------------------------------------
+// The premises of the SPP run (stage 4)
+// ---------------------------------------------------------------------------------
+
+/// Premise P-S1: each GPS satellite has at most one signal with the frequency index 0,
+/// and its code is `L1C`. Then the pseudorange of index 0 is the value that C reads from
+/// the type `C1` as `C1C` (the reader `convcode`, `src/rinex.c:278-280`; the writer puts
+/// `L1C` into `C1`, `src/rinex.c:2388-2391`), and no other code competes for it.
+pub fn gps_index0_is_l1c(epoch: &ObsEpoch) -> bool {
+    epoch
+        .satellites
+        .iter()
+        .filter(|sat| sat.satellite.system() == System::Gps)
+        .all(|sat| {
+            let mut index0 = sat
+                .signals
+                .iter()
+                .filter(|signal| signal.code.frequency_index(System::Gps) == Some(0));
+            match (index0.next(), index0.next()) {
+                (None, _) => true,
+                (Some(signal), None) => signal.code == Code::L1C,
+                (Some(_), Some(_)) => false,
+            }
+        })
+}
+
+/// Premise P-S2: each time is more than `DTTOL` after the time before it. Then `rnx2rtkp`
+/// makes the same epochs in the same order: no merge (`nextobsf` keeps a record with a
+/// difference of exactly `DTTOL` in the epoch, `src/postpos.c:202`, so the rule is
+/// "greater than"), no new order and no exact duplicate.
+pub fn epochs_apart(epochs: &[ObsEpoch]) -> bool {
+    epochs
+        .windows(2)
+        .all(|pair| pair[1].time - pair[0].time > DTTOL)
+}
+
+/// Premise P-S3: no two records have the same satellite and the same whole seconds of
+/// `toe`. Then `uniqeph` removes no record and no two records have equal sort keys, so
+/// the store of C and the store of the library hold the same records in the same order.
+pub fn unique_gps_toe(records: &[Ephemeris]) -> bool {
+    let mut seen: BTreeSet<(Satellite, i64)> = BTreeSet::new();
+    records
+        .iter()
+        .all(|record| seen.insert((record.satellite, record.toe.secs())))
+}
+
+// ---------------------------------------------------------------------------------
+// The comparison of an SPP run with the .pos file (stage 4)
+// ---------------------------------------------------------------------------------
+
+/// The counts that the run of `rnx2rtkp` has: from the record of the local data set, or,
+/// in a CI test, from a public file. The type has no `Debug`.
+pub struct SppCounts {
+    /// The epochs of the file (`results.len()`).
+    pub epochs: u64,
+    /// The epochs with a solution: the lines of the `.pos` file.
+    pub solutions: u64,
+    /// The epochs without a solution.
+    pub without_solution: u64,
+    /// The solutions of each Q, for Q = 1 to 7.
+    pub per_q: [u64; Q_VALUES],
+}
+
+/// The rule that failed first in `compare_spp_run`. The type has no `Debug` and no
+/// `PartialEq`; a test names the variant with `matches!`.
+#[derive(Clone, Copy)]
+pub enum SppRule {
+    /// S1: the number of results.
+    Epochs,
+    /// S1: the number of `.pos` lines.
+    Lines,
+    /// S1: the number of results with a solution.
+    Solutions,
+    /// S1: the number of results without a solution.
+    WithoutSolution,
+    /// S1: no solution at all, so the comparison would pass on nothing.
+    Empty,
+    /// S2: the time of a solution.
+    Time,
+    /// S2: the position.
+    Position,
+    /// S2: the Q.
+    Q,
+    /// S2: the number of satellites.
+    Ns,
+    /// S2: the six deviations.
+    Deviation,
+    /// S2: the age and the ratio.
+    AgeRatio,
+    /// S2: RAIM left a satellite out, which C did not.
+    Raim,
+    /// S3: the number of solutions of one Q.
+    PerQ,
+}
+
+/// Whether the whole GPS time of the solution is the time of the line, within
+/// `TIME_BOUND`. The week and the time of week of the line give one time, so the print of
+/// the next week with the time of week 0.000 at the end of a week
+/// (`src/solution.c:1757-1761`) is the same time as the last instant of the old week.
+pub fn same_solution_time(time: Time, line: &PosLine) -> bool {
+    Time::from_gps_week(line.week, line.tow)
+        .is_ok_and(|printed| (time - printed).abs() <= TIME_BOUND)
+}
+
+/// Compares the results of one run with the lines of the `.pos` file of `rnx2rtkp`; the
+/// first rule that fails is the result (D15 of the record of RR-29, stage 4).
+///
+/// S1, the counts: `Epochs`, `Lines`, `Solutions`, `WithoutSolution`, `Empty`. S2, for
+/// the k-th solution and the k-th line, in this order: `Time`, `Position` (each of the 3
+/// values at most `POSITION_BOUND`), `Q`, `Ns`, `Deviation` (each of the 6 values at most
+/// `DEVIATION_BOUND`), `AgeRatio`, `Raim` (`raim_excluded` is `None`). S3: `PerQ`.
+///
+/// Both lists are in time order and S1 gives them the same length, so the order pairs
+/// them. A wrong pair goes unseen only when it passes both `Time` and `Position` (D15).
+pub fn compare_spp_run(
+    results: &[Result<Solution, Error>],
+    lines: &[PosLine],
+    counts: &SppCounts,
+) -> Result<(), SppRule> {
+    let solutions: Vec<&Solution> = results
+        .iter()
+        .filter_map(|result| result.as_ref().ok())
+        .collect();
+    let count = |number: usize| u64::try_from(number).unwrap_or(u64::MAX);
+    if count(results.len()) != counts.epochs {
+        return Err(SppRule::Epochs);
+    }
+    if count(lines.len()) != counts.solutions {
+        return Err(SppRule::Lines);
+    }
+    if count(solutions.len()) != counts.solutions {
+        return Err(SppRule::Solutions);
+    }
+    if count(results.len() - solutions.len()) != counts.without_solution {
+        return Err(SppRule::WithoutSolution);
+    }
+    if counts.solutions == 0 {
+        return Err(SppRule::Empty);
+    }
+    for (solution, line) in solutions.iter().zip(lines) {
+        let difference = compare_pos_line(solution, line);
+        if !same_solution_time(solution.time, line) {
+            return Err(SppRule::Time);
+        }
+        if !difference
+            .position
+            .iter()
+            .all(|value| *value <= POSITION_BOUND)
+        {
+            return Err(SppRule::Position);
+        }
+        if !difference.same_q {
+            return Err(SppRule::Q);
+        }
+        if !difference.same_satellites {
+            return Err(SppRule::Ns);
+        }
+        if !difference
+            .deviations
+            .iter()
+            .all(|value| *value <= DEVIATION_BOUND)
+        {
+            return Err(SppRule::Deviation);
+        }
+        if !difference.age_ratio_none {
+            return Err(SppRule::AgeRatio);
+        }
+        if solution.raim_excluded.is_some() {
+            return Err(SppRule::Raim);
+        }
+    }
+    for (index, wanted) in counts.per_q.iter().enumerate() {
+        let q = u8::try_from(index + 1).unwrap_or(u8::MAX);
+        let found = solutions
+            .iter()
+            .filter(|solution| solution.status.q() == q)
+            .count();
+        if count(found) != *wanted {
+            return Err(SppRule::PerQ);
+        }
+    }
+    Ok(())
+}
+
+/// One `Spp` over the epochs in order, one `solve` for each epoch (C: one `rtkpos` run over
+/// the epochs of `postpos`, `src/postpos.c`). The one owner of this loop for the SPP tests.
+pub fn run_spp(
+    options: SppOptions,
+    epochs: &[ObsEpoch],
+    nav: &Navigation,
+) -> Vec<Result<Solution, Error>> {
+    let mut spp = Spp::new(options);
+    epochs.iter().map(|epoch| spp.solve(epoch, nav)).collect()
 }
