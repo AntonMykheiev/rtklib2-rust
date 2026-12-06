@@ -4,7 +4,8 @@
 //! values and the counts of the local files. Its format and the script that writes it
 //! are in section 10 of `testdata/reference/commands.txt` ("Local record file").
 //!
-//! This module never prints anything and never puts the text of a line, a size, a hash
+//! This module prints nothing except the location line that the panic hook of
+//! `quiet_panics` writes, and it never puts the text of a line, a size, a hash
 //! or a count into an error text: an error names a rule id (P1 to P11) and a line
 //! number, so a failing local test cannot leak a value of the record. The types of
 //! this module derive no `Debug` for the same reason.
@@ -418,4 +419,18 @@ impl LocalRecord {
     pub fn files(&self) -> impl Iterator<Item = (&str, u64)> {
         self.files.iter().map(|(path, size)| (path.as_str(), *size))
     }
+}
+
+/// Sets a panic hook that writes only the location of the panic. So no text of an
+/// `assert!` and no value of a panic of a slice or of a parser reaches the output.
+///
+/// This is the one print of this module (the module documentation says that it prints
+/// nothing otherwise). Every local test calls it first.
+pub fn quiet_panics() {
+    std::panic::set_hook(Box::new(|info| {
+        let (file, line) = info
+            .location()
+            .map_or(("unknown", 0), |at| (at.file(), at.line()));
+        eprintln!("local test failed at {file}:{line}");
+    }));
 }

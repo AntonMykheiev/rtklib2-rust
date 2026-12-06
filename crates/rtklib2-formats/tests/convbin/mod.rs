@@ -1801,6 +1801,17 @@ pub fn compare_spp_run(
     Ok(())
 }
 
+/// The options of the local SPP runs: the defaults of the library, which are the defaults of
+/// `prcopt_default` (`src/rtkcmn.c:204-212`), with the system GPS only
+/// (`app/consapp/rnx2rtkp/rnx2rtkp.c:141-154`). RAIM is not set: run 3 used no RAIM (the
+/// default is off). The one owner for `run_gps_spp` of `ubx_reference.rs` and for the live
+/// session test.
+pub fn gps_options() -> SppOptions {
+    let mut options = SppOptions::default();
+    options.systems = vec![System::Gps];
+    options
+}
+
 /// One `Spp` over the epochs in order, one `solve` for each epoch (C: one `rtkpos` run over
 /// the epochs of `postpos`, `src/postpos.c`). The one owner of this loop for the SPP tests.
 pub fn run_spp(
