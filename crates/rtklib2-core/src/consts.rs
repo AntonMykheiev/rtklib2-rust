@@ -14,6 +14,9 @@ pub const RE_WGS84: f64 = 6378137.0;
 /// Earth flattening (WGS84). C: `FE_WGS84`, `src/rtklib.h:97`.
 pub const FE_WGS84: f64 = 1.0 / 298.257223563;
 
+/// Height of the ionosphere single layer (m). C: `HION`, `src/rtklib.h:99`.
+pub const HION: f64 = 350000.0;
+
 /// L1/E1 frequency (Hz). C: `FREQL1`, `src/rtklib.h:103`.
 pub const FREQL1: f64 = 1.57542E9;
 
