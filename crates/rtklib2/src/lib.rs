@@ -3,18 +3,20 @@
 //! This is the crate that users add to their projects. It re-exports the modules of
 //! `rtklib2-core` and `rtklib2-formats`, so one dependency is enough.
 //!
-//! # What it can do now (slice S2)
+//! # What it can do now (slices S2 and S3)
 //!
-//! - Read a RINEX 2 observation file and a RINEX 2 GPS navigation file
+//! - Read RINEX 2 and RINEX 3 observation and navigation files
 //!   ([`rinex::read_obs_file`], [`rinex::read_nav_file`]).
-//! - Compute a single point position of each epoch with GPS pseudoranges
-//!   ([`spp::Spp`]).
-//! - Write the solutions as a `.pos` file in the format of RTKLIB
-//!   ([`pos::PosWriter`]).
+//! - Compute a single point position of each epoch with the pseudoranges of GPS,
+//!   GLONASS, Galileo, BeiDou and QZSS, with an optional RAIM check, and the receiver
+//!   velocity from the Doppler measurements ([`spp::Spp`]).
+//! - Write the positions as a `.pos` file in the format of RTKLIB, without the velocity
+//!   columns ([`pos::PosWriter`]).
 //!
-//! The solutions of the stored GPS data set agree with the C program RTKLIB-EX
-//! epoch by epoch within the tolerances of the tests. Other systems, RTK and the other
-//! file formats come in later slices.
+//! The solutions of the stored data sets (GPS data of slice S2, one hour of the station
+//! STR1 with five systems) agree with the C program RTKLIB-EX epoch by epoch within the
+//! tolerances of the tests. NavIC follows the rules of the C program, but no stored data
+//! set checks it. RTK and the other file formats come in later slices.
 //!
 //! # Errors
 //!

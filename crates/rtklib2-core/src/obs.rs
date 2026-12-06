@@ -211,10 +211,22 @@ impl SatObs {
     /// # Ok::<(), rtklib2_core::Error>(())
     /// ```
     pub fn best_pseudorange(&self, frequency_index: usize) -> Option<(Code, f64)> {
+        self.best_value(frequency_index, |signal| signal.pseudorange)
+    }
+
+    /// The best signal of one frequency index among the signals that have the value that
+    /// `value` gives: the highest [`Code::priority`] wins, a code without a priority ranks
+    /// last, and among equal ranks the first in `signals` wins. One owner of this rule for
+    /// the pseudorange and the Doppler.
+    fn best_value(
+        &self,
+        frequency_index: usize,
+        value: impl Fn(&SignalObs) -> Option<f64>,
+    ) -> Option<(Code, f64)> {
         let system = self.satellite.system();
         let mut best: Option<(Option<u8>, Code, f64)> = None;
         for signal in &self.signals {
-            let Some(pseudorange) = signal.pseudorange else {
+            let Some(found) = value(signal) else {
                 continue;
             };
             if signal.code.frequency_index(system) != Some(frequency_index) {
@@ -223,10 +235,70 @@ impl SatObs {
             // `None` is smaller than any `Some`, so a code without priority ranks last.
             let rank = signal.code.priority(system);
             if best.is_none_or(|(best_rank, _, _)| rank > best_rank) {
-                best = Some((rank, signal.code, pseudorange));
+                best = Some((rank, signal.code, found));
             }
         }
-        best.map(|(_, code, pseudorange)| (code, pseudorange))
+        best.map(|(_, code, found)| (code, found))
+    }
+
+    /// The value of the code that a selection gives for one frequency index: `None` when no
+    /// code is selected or that code has no value, even when another code of the index has
+    /// one. One owner of this rule for the pseudorange and the Doppler.
+    fn selected_value(
+        &self,
+        frequency_index: usize,
+        selection: &CodeSelection,
+        value: impl Fn(&SignalObs) -> Option<f64>,
+    ) -> Option<(Code, f64)> {
+        let code = selection.code(self.satellite.system(), frequency_index)?;
+        self.signals
+            .iter()
+            .filter(|signal| signal.code == code)
+            .find_map(value)
+            .map(|found| (code, found))
+    }
+
+    /// The Doppler frequency (Hz) of one frequency index, as stored.
+    ///
+    /// With `Some`: the Doppler of the code that the selection gives for the index
+    /// ([`CodeSelection::code`]); `None` when no code is selected or that code has no
+    /// Doppler, even when another code of the index has one (C: the slot of the index
+    /// holds only the types of the selected code, `src/rinex.c:1034-1036`). With `None`: the
+    /// Doppler of the signal of the index with the highest [`Code::priority`] among the
+    /// signals that have a Doppler (C for RINEX 2.11 and earlier: every type of the index
+    /// goes to the slot, `src/rinex.c:850` and `913-926`). The value is returned as stored,
+    /// also 0.0 and values that are not finite.
+    ///
+    /// ```
+    /// use rtklib2_core::obs::{SatObs, SignalObs};
+    /// use rtklib2_core::sat::{Satellite, System};
+    /// use rtklib2_core::signal::Code;
+    ///
+    /// let sat = SatObs {
+    ///     satellite: Satellite::new(System::Gps, 5)?,
+    ///     signals: vec![SignalObs {
+    ///         code: Code::L1C,
+    ///         pseudorange: None,
+    ///         phase: None,
+    ///         doppler: Some(-1200.5),
+    ///         snr: None,
+    ///         lli: 0,
+    ///     }],
+    /// };
+    /// assert_eq!(sat.doppler(0, None), Some((Code::L1C, -1200.5)));
+    /// assert_eq!(sat.doppler(1, None), None);
+    /// # Ok::<(), rtklib2_core::Error>(())
+    /// ```
+    pub fn doppler(
+        &self,
+        frequency_index: usize,
+        selection: Option<&CodeSelection>,
+    ) -> Option<(Code, f64)> {
+        let value = |signal: &SignalObs| signal.doppler;
+        match selection {
+            Some(selection) => self.selected_value(frequency_index, selection, value),
+            None => self.best_value(frequency_index, value),
+        }
     }
 
     /// The pseudorange of one frequency index by a code selection.
@@ -243,12 +315,7 @@ impl SatObs {
         let Some(selection) = selection else {
             return self.best_pseudorange(frequency_index);
         };
-        let code = selection.code(self.satellite.system(), frequency_index)?;
-        self.signals
-            .iter()
-            .filter(|signal| signal.code == code)
-            .find_map(|signal| signal.pseudorange)
-            .map(|pseudorange| (code, pseudorange))
+        self.selected_value(frequency_index, selection, |signal| signal.pseudorange)
     }
 
     /// The pseudorange that C `satposs` uses for the transmission time: the first
@@ -580,5 +647,79 @@ mod tests {
         // A selection of another system does not apply.
         let other = selection(System::Galileo, &[Code::L1C]);
         assert_eq!(both.transmission_pseudorange(Some(&other)), None);
+    }
+
+    /// A signal with a pseudorange and a Doppler, each possibly missing.
+    fn signal_with_doppler(
+        code: Code,
+        pseudorange: Option<f64>,
+        doppler: Option<f64>,
+    ) -> SignalObs {
+        SignalObs {
+            doppler,
+            ..signal(code, pseudorange)
+        }
+    }
+
+    // Rule O1 source: `set_index` puts only the types of the selected code into the slot of
+    // the index (`src/rinex.c:1034-1036`, printed 2026-12-06), so `D[0]` of a record is the
+    // Doppler of the selected code only (the pseudorange rule is the same). Values are inputs.
+    #[test]
+    fn o1_doppler_with_a_selection_is_the_one_of_the_selected_code() {
+        let s = selection(System::Gps, &[Code::L1C, Code::L1W]);
+        // Premise: L1C is the selected code of the index 0 (priority 14 above 11).
+        assert_eq!(s.code(System::Gps, 0), Some(Code::L1C));
+        // The selected code has a pseudorange and no Doppler; L1W (not selected) has one.
+        let sat = gps5(vec![
+            signal_with_doppler(Code::L1C, Some(2.0e7), None),
+            signal_with_doppler(Code::L1W, None, Some(-500.25)),
+        ]);
+        assert_eq!(sat.pseudorange(0, Some(&s)), Some((Code::L1C, 2.0e7)));
+        assert_eq!(sat.doppler(0, Some(&s)), None);
+        // The selected code has a Doppler: its value, not the one of the other code.
+        let both = gps5(vec![
+            signal_with_doppler(Code::L1W, None, Some(-500.25)),
+            signal_with_doppler(Code::L1C, Some(2.0e7), Some(100.5)),
+        ]);
+        assert_eq!(both.pseudorange(0, Some(&s)), Some((Code::L1C, 2.0e7)));
+        assert_eq!(both.doppler(0, Some(&s)), Some((Code::L1C, 100.5)));
+        // A value 0.0 is returned as stored (the engine skips it).
+        let zero = gps5(vec![signal_with_doppler(Code::L1C, Some(2.0e7), Some(0.0))]);
+        assert_eq!(zero.doppler(0, Some(&s)), Some((Code::L1C, 0.0)));
+        // Another index has no Doppler.
+        assert_eq!(both.doppler(1, Some(&s)), None);
+    }
+
+    // Rule O2 source: for RINEX 2.11 and earlier every type of the index goes to the slot
+    // (`src/rinex.c:850`, `913-926`); `D1` is converted to code 1C (`convcode`,
+    // `src/rinex.c:318-324`) and `P1` to 1W (`src/rinex.c:270-273`). A record with `C1` blank,
+    // `P1` and `D1` has the code of `P1` and the Doppler of `D1`.
+    #[test]
+    fn o2_doppler_without_a_selection_is_the_one_of_the_best_code() {
+        // L1C has a Doppler only, L1W a pseudorange only.
+        let sat = gps5(vec![
+            signal_with_doppler(Code::L1W, Some(2.0e7), None),
+            signal_with_doppler(Code::L1C, None, Some(100.5)),
+        ]);
+        assert_eq!(sat.pseudorange(0, None), Some((Code::L1W, 2.0e7)));
+        assert_eq!(sat.doppler(0, None), Some((Code::L1C, 100.5)));
+        // Two Dopplers: the higher priority wins, in either order of the list.
+        let system = System::Gps;
+        assert!(Code::L1C.priority(system) > Code::L1W.priority(system));
+        let low_first = gps5(vec![
+            signal_with_doppler(Code::L1W, None, Some(-500.25)),
+            signal_with_doppler(Code::L1C, None, Some(100.5)),
+        ]);
+        assert_eq!(low_first.doppler(0, None), Some((Code::L1C, 100.5)));
+        let high_first = gps5(vec![
+            signal_with_doppler(Code::L1C, None, Some(100.5)),
+            signal_with_doppler(Code::L1W, None, Some(-500.25)),
+        ]);
+        assert_eq!(high_first.doppler(0, None), Some((Code::L1C, 100.5)));
+        // No Doppler at all.
+        assert_eq!(
+            gps5(vec![signal(Code::L1C, Some(2.0e7))]).doppler(0, None),
+            None
+        );
     }
 }
