@@ -1485,6 +1485,9 @@ const NAV_304_TOC_AT: usize = 4;
 const NAV_304_TOC_END: usize = 23;
 /// Width of the year `%04.0f` (`src/rinex.c:2803`).
 const NAV_304_YEAR_WIDTH: usize = 4;
+/// Decimals of the second of the time of clock on line 1: `%02.0f` (`src/rinex.c:2803`). The
+/// 2.11 line has one (`TOC_DECIMALS`).
+pub const NAV_304_SECOND_DECIMALS: usize = 0;
 
 /// The parsed 3.04 navigation file: only what the checks of Galileo need.
 pub struct Nav304Text {

@@ -575,8 +575,9 @@ fn same_galileo_value(x: f64, p: &NavValue) {
 ///
 /// E0 are the premises of the pairing. E0B and E0C: C decodes Galileo pages from the F/NAV
 /// frames (`sigId` 3) and from UBX-TRK-SFRBX, and the library does not, so the log must hold
-/// none of them. E1 the counts; E1E is the main check of the decoder: the events equal the
-/// parsed `E` records. E2 the satellite, the time of clock and the 29 values of template
+/// none of them. E1B to E1D check the parser and the file against the record script (both
+/// count the same body lines); only E1E (the events equal the parsed `E` records) and E2 check
+/// the decoder. E2 the satellite, the time of clock and the 29 values of template
 /// (h) (`src/rinex.c:2815-2893`).
 #[test]
 #[ignore = "local data (Q3)"]
@@ -603,7 +604,8 @@ fn local_galileo_records() {
         "E0C the log has a TRK-SFRBX frame"
     );
 
-    // E1 the counts, against the record and the log.
+    // E1B to E1D check the parser and the file against the record script (both count the
+    // same body lines); E1E and E2 check the decoder.
     assert!(record.count("N08")[2] > 0, "E1A the file has no E record");
     assert!(
         as_record_count(nav.galileo.len()) == record.count("N08")[2],
@@ -635,7 +637,7 @@ fn local_galileo_records() {
         assert!(toc.is_ok(), "E2 the toc of the record is not a time");
         let toc_difference = eph.toc - toc.unwrap_or(eph.toc);
         assert!(
-            toc_difference.abs() <= convbin::print_bound(convbin::TOC_DECIMALS),
+            toc_difference.abs() <= convbin::print_bound(convbin::NAV_304_SECOND_DECIMALS),
             "E2 the toc"
         );
 
