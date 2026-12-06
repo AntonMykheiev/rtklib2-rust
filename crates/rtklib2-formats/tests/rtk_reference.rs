@@ -244,24 +244,43 @@ fn navsys_bits_give_the_systems_in_the_order_of_the_bits() {
 
 /// The options of the engine for a stored run of GPS only with the C defaults, with a check
 /// of each key of the stored option file that a field stands for. The value of each key is
-/// the one that the C program ran with; the field is named in the comment. Two keys are read:
-/// `pos1-posmode` (`kinematic` or `static`, field `mode`) and `pos1-dynamics` (`on` or `off`,
-/// field `dynamics`).
+/// the one that the C program ran with; the field is named in the comment. These keys are
+/// read and give a field: `pos1-posmode` (`mode`), `pos1-dynamics` (`dynamics`),
+/// `pos1-frequency` (`frequencies`), `pos1-elmask` (`elevation_mask`), `pos2-aroutcnt`
+/// (`max_outage`), `pos2-maxage` (`max_age`), `pos2-slipthres` (`slip_threshold_gf`),
+/// `pos2-rejphase` (`max_innovation_phase`), `pos2-rejcode` (`max_innovation_code`),
+/// `pos2-niter` (`iterations`) and `out-outsingle` (`output_single`). Any other text of
+/// them panics. The other keys are asserted to have the default value.
 fn gps_pair_options(run: &RtkRun) -> RtkOptions {
     let conf = |key: &str| conf_value(&run.conf, key).trim();
+    let number = |key: &str| -> f64 {
+        conf(key)
+            .parse()
+            .unwrap_or_else(|_| panic!("{key} {:?} is not a number", conf(key)))
+    };
+    let flag = |key: &str| match conf(key) {
+        "on" => true,
+        "off" => false,
+        other => panic!("{key} {other:?}"),
+    };
     let mode = match conf("pos1-posmode") {
         "kinematic" => RtkMode::Kinematic,
         "static" => RtkMode::Static,
         other => panic!("pos1-posmode {other:?}"),
     };
-    let dynamics = match conf("pos1-dynamics") {
-        "on" => true,
-        "off" => false,
-        other => panic!("pos1-dynamics {other:?}"),
+    let frequencies = match conf("pos1-frequency") {
+        "l1" => 1,
+        "l1+l2" => 2,
+        other => panic!("pos1-frequency {other:?}"),
     };
-    assert_eq!(conf("pos1-frequency"), "l1+l2"); // frequencies
+    // the same bits as the default of `SppOptions` (`spp.rs:281`): degrees to radians
+    let elevation_mask = number("pos1-elmask").to_radians();
+    let count = |key: &str| -> u32 {
+        conf(key)
+            .parse()
+            .unwrap_or_else(|_| panic!("{key} {:?} is not a count", conf(key)))
+    };
     assert_eq!(conf("pos1-soltype"), "forward"); // the engine runs forward
-    assert_eq!(conf("pos1-elmask"), "15"); // elevation_mask (15 degrees)
     assert_eq!(conf("pos1-ionoopt"), "brdc"); // ionosphere (Off)
     assert_eq!(conf("pos1-tropopt"), "saas"); // troposphere (Model)
     assert_eq!(conf("pos1-posopt5"), "off"); // raim
@@ -269,16 +288,9 @@ fn gps_pair_options(run: &RtkRun) -> RtkOptions {
     assert_eq!(conf("pos2-armode"), "off"); // no ambiguity resolution
     assert_eq!(conf("pos2-arthres1"), "0.25"); // acceleration_variance_limit
     assert_eq!(conf("pos2-arlockcnt"), "0"); // min_lock
-    assert_eq!(conf("pos2-aroutcnt"), "20"); // max_outage
-    assert_eq!(conf("pos2-maxage"), "30"); // max_age
-    assert_eq!(conf("pos2-slipthres"), "0.05"); // slip_threshold_gf
     assert_eq!(conf("pos2-dopthres"), "0"); // slip_threshold_doppler (None)
-    assert_eq!(conf("pos2-rejphase"), "5"); // max_innovation_phase
-    assert_eq!(conf("pos2-rejcode"), "30"); // max_innovation_code
-    assert_eq!(conf("pos2-niter"), "1"); // iterations
     assert_eq!(conf("pos2-baselen"), "0"); // baseline (None)
     assert_eq!(conf("pos2-basesig"), "0"); // baseline (None)
-    assert_eq!(conf("out-outsingle"), "off"); // output_single
     assert_eq!(conf("misc-timeinterp"), "off"); // interpolate_base
     for key in [
         "stats-eratio1",
@@ -306,7 +318,16 @@ fn gps_pair_options(run: &RtkRun) -> RtkOptions {
     let mut options = RtkOptions::default();
     options.systems = run.systems.clone();
     options.mode = mode;
-    options.dynamics = dynamics;
+    options.dynamics = flag("pos1-dynamics");
+    options.frequencies = frequencies;
+    options.elevation_mask = elevation_mask;
+    options.max_outage = count("pos2-aroutcnt");
+    options.max_age = number("pos2-maxage");
+    options.slip_threshold_gf = Some(number("pos2-slipthres"));
+    options.max_innovation_phase = number("pos2-rejphase");
+    options.max_innovation_code = number("pos2-rejcode");
+    options.iterations = count("pos2-niter");
+    options.output_single = flag("out-outsingle");
     options
 }
 
