@@ -15,17 +15,17 @@ use std::collections::BTreeMap;
 
 use crate::common::{
     NANO, PointErrorMessage, PosLine, RTK_RUNS, RtkMessage, RtkTraceEpoch, RtkTraceLine,
-    STAT_ACCELERATION_BOUND, STAT_ANGLE_BOUND, STAT_BIAS_BOUND, STAT_CLOCK_BOUND,
-    STAT_POSITION_BOUND, STAT_RESIDUAL_BOUND, STAT_VARIANCE_BOUND, STAT_VELOCITY_BOUND, StatEpoch,
-    TRACE_RESIDUAL_BOUND, TRACE_STATE_BOUND, TRACE_VARIANCE_BOUND, conf_entries, conf_value,
-    read_rtk_run_file, satellite_of_c_number, testdata,
+    STAT_ACCELERATION_BOUND, STAT_ANGLE_BOUND, STAT_ATMOSPHERE_BOUND, STAT_BIAS_BOUND,
+    STAT_CLOCK_BOUND, STAT_POSITION_BOUND, STAT_RESIDUAL_BOUND, STAT_VARIANCE_BOUND,
+    STAT_VELOCITY_BOUND, StatEpoch, TRACE_RESIDUAL_BOUND, TRACE_STATE_BOUND, TRACE_VARIANCE_BOUND,
+    conf_entries, conf_value, read_rtk_run_file, satellite_of_c_number, testdata,
 };
 use rtklib2_core::Error;
 use rtklib2_core::coord::{covariance_to_ecef, ecef_to_enu, ecef_to_geodetic, geodetic_to_ecef};
 use rtklib2_core::ephemeris::Navigation;
 use rtklib2_core::obs::ObsEpoch;
 use rtklib2_core::rtk::{
-    DoubleDifference, DoubleDifferencePass, ResidualKind, Rtk, RtkEvent, RtkMode,
+    DoubleDifference, DoubleDifferencePass, ResidualKind, Rtk, RtkEvent, RtkMode, RtkTroposphere,
 };
 use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::spp::{Solution, SolutionStatus};
@@ -325,6 +325,13 @@ const CLOCK_OFFSET_SYSTEMS: [System; 5] = [
 /// * d. `$CLK` (C 267-270, `src/pntpos.c:442-448`): the clock bias of the solution in ns
 ///   against `dtr[0]`, and the offsets of the systems of [`CLOCK_OFFSET_SYSTEMS`] in ns
 ///   against `dtr[1]` to `dtr[5]` (0.0 for a system that the solution does not list).
+/// * g. `$TROP` (C 286-293, printed only with `tropopt>=TROPOPT_EST`). With
+///   `options.troposphere == Model` the status epoch has no `$TROP` line and
+///   `states.troposphere` is `[None, None]`. Otherwise the receivers of the `$TROP` lines are 1
+///   and 2 in this order (`i+1`, 290-291), the zenith delay of each is compared with
+///   `states.troposphere[r][0]` within `STAT_ATMOSPHERE_BOUND` (`%.4f` of `x[IT(i)]`, 291), and
+///   the fixed column is exactly 0.0 (`xa[0]=j<rtk->na?rtk->xa[j]:0.0`, 289; `rtk->na=NR(opt)`
+///   2253 and `xa=zeros(na,1)` 2258: the ambiguity resolution is not ported).
 pub fn assert_status_views(
     context: &str,
     index: usize,
@@ -426,6 +433,35 @@ pub fn assert_status_views(
             .map_or(0.0, |entry| entry.offset);
         let difference = (offset * NANO - wanted).abs();
         assert_within(place, "$CLK offset", difference, STAT_CLOCK_BOUND, largest);
+    }
+    // g: `$TROP` (C 286-293)
+    if options.troposphere == RtkTroposphere::Model {
+        assert!(
+            c.troposphere.is_empty(),
+            "{context}epoch {index}: $TROP lines"
+        );
+        assert_eq!(
+            states.troposphere,
+            [None, None],
+            "{context}epoch {index}: troposphere"
+        );
+    } else {
+        let receivers: Vec<u8> = c.troposphere.iter().map(|t| t.receiver).collect();
+        assert_eq!(receivers, [1, 2], "{context}epoch {index}: $TROP receivers");
+        for (view, t) in states.troposphere.iter().zip(&c.troposphere) {
+            assert_optional(
+                place,
+                "$TROP delay",
+                view.map(|values| values[0]),
+                t.delay,
+                STAT_ATMOSPHERE_BOUND,
+                largest,
+            );
+            assert_eq!(
+                t.fixed_delay, 0.0,
+                "{context}epoch {index}: $TROP fixed delay"
+            ); // C 289 with `xa` zeros
+        }
     }
     // d: the list of `$SAT` (C 306-310)
     let views = rtk.satellites();
