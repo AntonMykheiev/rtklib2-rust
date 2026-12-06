@@ -26,9 +26,10 @@
 //! message: a wrong payload size, fewer than 10 words for a GPS satellite (C: -1 too,
 //! `src/rcv/ublox.c:897-900`), fewer than 4 words for a GLONASS satellite (C: -1 too,
 //! `src/rcv/ublox.c:1119-1122`), or fewer than 8 words for a Galileo satellite (C: -1 too,
-//! `src/rcv/ublox.c:934-937`, and for F/NAV `src/rcv/ublox.c:1000-1003`), or fewer than 10
-//! words for a BeiDou satellite (C: -1 too, `src/rcv/ublox.c:1054-1057`) or a QZSS satellite
-//! (the GPS path, `src/rcv/ublox.c:897-900`). GLONASS goes to
+//! `src/rcv/ublox.c:934-937`, and for F/NAV `src/rcv/ublox.c:1000-1003`), fewer than 10
+//! words for a BeiDou satellite (C: -1 too, `src/rcv/ublox.c:1054-1057`), or fewer than 9 words
+//! for a QZSS satellite (the GPS length test, `src/rcv/ublox.c:897-900`; exactly 9 words give
+//! `Ok(None)`, KQ2 below). GLONASS goes to
 //! `decode_gnav` with `freqId` (`src/rcv/ublox.c:1242`); the channel number is
 //! `freqId - 7` (`src/rcv/ublox.c:1150`).
 //!
