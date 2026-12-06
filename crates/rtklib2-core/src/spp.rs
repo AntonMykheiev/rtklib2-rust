@@ -337,18 +337,24 @@ pub struct TimeOffset {
     pub offset: f64,
 }
 
-/// The receiver velocity and clock drift of one epoch, from the Doppler measurements.
+/// The receiver velocity of one epoch, with the clock drift when it comes from the Doppler
+/// measurements.
 ///
-/// C: `estvel`, `src/pntpos.c:598-630`. See [`Solution::velocity`] for when it exists.
+/// Two writers make a velocity. The single point position gives it from the Doppler
+/// measurements, with a clock drift (C: `estvel`, `src/pntpos.c:598-630`; see
+/// [`Solution::velocity`] for when it exists). The RTK filter ([`Rtk`](crate::rtk::Rtk)) gives
+/// the velocity state of its filter, with no clock drift (C: `relpos`, `src/rtkpos.c:2201-2209`).
 ///
 /// Known difference K10 extended: C stores the covariance as `float` (`src/pntpos.c:622-627`);
 /// this value is `f64`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Velocity {
-    /// Receiver velocity in ECEF (m/s). C: `sol->rr[3]` to `sol->rr[5]`, `src/pntpos.c:621`.
+    /// Receiver velocity in ECEF (m/s). C: `sol->rr[3]` to `sol->rr[5]`, `src/pntpos.c:621` for
+    /// the Doppler velocity and `src/rtkpos.c:2203` for the velocity of the RTK filter.
     pub ecef: [f64; 3],
     /// Covariance of the velocity in ECEF (m2/s2). Row and column order: x, y, z. C: `qv`,
-    /// `src/pntpos.c:622-627` (xx, yy, zz, xy, yz, zx).
+    /// `src/pntpos.c:622-627` (xx, yy, zz, xy, yz, zx) for the Doppler velocity; for the velocity
+    /// of the RTK filter `src/rtkpos.c:2204-2208`, the same elements of the filter covariance.
     pub covariance: [[f64; 3]; 3],
     /// Receiver clock drift (s/s): the fourth state `x[3]` of C (`src/pntpos.c:602`, in m/s)
     /// divided by the speed of light. C does not output it. `None` for a velocity of the RTK
@@ -388,9 +394,13 @@ pub struct Solution {
     /// Number of satellites that the solution used.
     pub satellites: usize,
     /// Age of the differential correction (s); `None` for single point positioning
-    /// (C prints 0).
+    /// (C prints 0). The RTK engine ([`Rtk`](crate::rtk::Rtk)) gives `Some`: the rover time
+    /// minus the base time, stored as a 32-bit value as C does (`float age`,
+    /// `src/rtklib.h:934`) and widened to `f64`. It is also `Some` for a `Single` solution of
+    /// the RTK engine.
     pub age: Option<f64>,
-    /// Ambiguity ratio; `None` for single point positioning (C prints 0).
+    /// Ambiguity ratio; `None` for single point positioning (C prints 0) and for a float RTK
+    /// solution, which has no ambiguity resolution.
     pub ratio: Option<f64>,
     /// The satellite of the record that RAIM left out, `None` when RAIM did not run.
     ///
@@ -404,6 +414,10 @@ pub struct Solution {
     pub raim_excluded: Option<Satellite>,
     /// The receiver velocity and clock drift from the Doppler measurements, or `None` when
     /// there is no estimate.
+    ///
+    /// The solution of the RTK engine ([`Rtk::solve`](crate::rtk::Rtk::solve)) has the
+    /// velocity of its filter instead when the engine runs with dynamics; that velocity has
+    /// `clock_drift` `None`. The rest of this text is about the single point velocity.
     ///
     /// C: `estvel`, `src/pntpos.c:693-695`, called after a valid position, also after a
     /// kept RAIM trial. It uses the records that the position of this solution used (for a
