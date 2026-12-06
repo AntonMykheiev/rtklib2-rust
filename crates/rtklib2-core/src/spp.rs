@@ -2256,7 +2256,7 @@ mod tests {
         assert!(trials[..4].iter().all(Option::is_none));
         let (blunder_rms, used) = trials[4].unwrap();
         assert_eq!(used, 5);
-        assert!(blunder_rms > 100.0, "{blunder_rms}");
+        assert!(blunder_rms > RAIM_START_RMS, "{blunder_rms}");
         let (good_rms, used) = trials[5].unwrap();
         assert_eq!(used, 5);
         assert!(good_rms < ABOUT_ZERO_RMS, "{good_rms}");
@@ -2369,9 +2369,9 @@ mod tests {
     /// The records of `pair_records` and one good record F after the pair.
     fn pair_and_record_after() -> Vec<SatData> {
         let mut sats = pair_records();
-        let mut plan = synthetic(&RAIM_PLAN);
-        with_model_atmosphere(&mut plan);
-        sats.push(plan.pop().unwrap());
+        let mut records = synthetic(&RAIM_PLAN);
+        with_model_atmosphere(&mut records);
+        sats.push(records.pop().unwrap());
         sats
     }
 
@@ -2385,12 +2385,13 @@ mod tests {
     ///   read the slot 4. No earlier trial wrote it (trials 0 to 3 skip it), so `vsat_e` of
     ///   that slot was never set (`src/pntpos.c:487`): C is not defined for these trials.
     /// * The trial without D (trial 4) has D' at the slot 4 and F at the slot 5; the trial
-    ///   without D' (trial 5) has D at the slot 4 and F at the slot 5: F is used with a
-    ///   residual of about 0.
+    ///   without D' (trial 5) has D at the slot 4 and F at the slot 5. In trial 5, F is used
+    ///   with a residual of about 0.
     /// * The trial without F (trial 6) has D and D' at the slots 4 and 5 and reads the slot 5.
     ///   `rescode` does not write it, so it holds what trial 5 wrote for F. C counts 4 real
     ///   rows and that slot: 5 satellites and an rms of about 0. It keeps the trial when its
-    ///   rms is not above that of trial 5 (`if (rms_e>rms) continue;`, `src/pntpos.c:520`).
+    ///   rms is not above the best rms so far, which is that of trial 5 when the trials 0 to
+    ///   3 kept no smaller one (`if (rms_e>rms) continue;`, `src/pntpos.c:520`).
     ///
     /// This port counts only the real rows of a trial: the trial without F has 4 used
     /// satellites and is skipped (fewer than 5). The trial without D' has 6 used satellites
