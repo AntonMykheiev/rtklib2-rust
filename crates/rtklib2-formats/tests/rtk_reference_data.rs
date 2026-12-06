@@ -585,18 +585,21 @@ fn gps_base_file_has_the_records_of_section_13() {
 // No stored extract has this message, so the lines below are built from that format: sat 5 is
 // `%3d` = "  5", the code numbers are `%2d`, the names are `%2s`.
 
-/// The format of line 668 with two code names (satellite 5, rover, F=0, code 1 `1C` to code 2
-/// `2W`).
+/// The format of line 668 with two code names (satellite 5, rover, F=0, code 1 `1C` to code 20
+/// `2W`). The numbers and names are the ones of the C table `obscodes` (`src/rtkcmn.c:259-262`:
+/// index 1 is `1C`, index 20 is `2W`), so C can print this line.
 const CODE_CHANGE_TWO_NAMES: &str =
-    "slip detected, code change (sat=  5 rcv=1 F=0 code= 1 1C to  2 2W)";
+    "slip detected, code change (sat=  5 rcv=1 F=0 code= 1 1C to 20 2W)";
 
-/// The same with a blank `%2s` name for the old code (a code without a name).
+/// The same with a blank `%2s` name for the old code. C cannot print this line from line 668
+/// (the name of code 0 is blank, but line 666 and line 661 exclude code 0); it only checks that
+/// the parser does not move the fields when a name is blank.
 const CODE_CHANGE_BLANK_NAME: &str =
-    "slip detected, code change (sat=  5 rcv=1 F=0 code= 1    to  2 2W)";
+    "slip detected, code change (sat=  5 rcv=1 F=0 code= 1    to 20 2W)";
 
 /// The format with a code number that is not a number: no valid line of C.
 const CODE_CHANGE_BAD_NUMBER: &str =
-    "slip detected, code change (sat=  5 rcv=1 F=0 code= x 1C to  2 2W)";
+    "slip detected, code change (sat=  5 rcv=1 F=0 code= x 1C to 20 2W)";
 
 #[test]
 fn code_change_message_keeps_the_two_code_names() {
@@ -608,7 +611,7 @@ fn code_change_message_keeps_the_two_code_names() {
             frequency: 0,
             old_code: 1,
             old_code_name: "1C".to_string(),
-            new_code: 2,
+            new_code: 20,
             new_code_name: "2W".to_string(),
         }
     );
@@ -624,7 +627,7 @@ fn code_change_message_with_a_blank_name_has_an_empty_name() {
             frequency: 0,
             old_code: 1,
             old_code_name: String::new(),
-            new_code: 2,
+            new_code: 20,
             new_code_name: "2W".to_string(),
         }
     );
