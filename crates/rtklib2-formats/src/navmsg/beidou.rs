@@ -6,7 +6,7 @@
 //! ten words of one subframe (30 bits each) as a receiver delivers them and gives a
 //! [`NavEvent::Ephemeris`] when the last subframe of a new ephemeris arrives. The satellites
 //! of the IGSO and MEO orbits send the message D1, the GEO satellites send D2
-//! ([`is_geo`]). The signals B1I and B2I carry the same data, and the decoder does not ask
+//! (`is_geo`). The signals B1I and B2I carry the same data, and the decoder does not ask
 //! which signal a subframe came from.
 //!
 //! It ports these functions of the reference commit (RTKLIB-EX `62d4677`):
@@ -712,7 +712,7 @@ impl BeidouNav {
     ///
     /// - `None` for a satellite that is not a BeiDou satellite;
     /// - a subframe id (3 bits at bit 15) outside 1 to 5 gives `None` (KB4);
-    /// - a satellite that is not a GEO ([`is_geo`]) sends D1: the subframes 1 to 3 are stored
+    /// - a satellite that is not a GEO (`is_geo`) sends D1: the subframes 1 to 3 are stored
     ///   in the row `id - 1`, only the subframe 3 can give a result, and the subframes 4 and 5
     ///   give `None` and are not stored (KB3);
     /// - a GEO satellite sends D2: only the subframe 1 is used, its page number (4 bits at bit
