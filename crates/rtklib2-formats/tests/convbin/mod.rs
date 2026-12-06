@@ -1,16 +1,19 @@
-//! The C rules of `convbin` for the observation file, and the parser of its RINEX 2.11
-//! observation file (task RR-29, stage 2). The C source is RTKLIB-EX at the reference
-//! commit (`reference/RTKLIB-EX`, commit 62d4677). A C line is cited as `<path>.c:<n>`.
+//! The C rules of `convbin` for the observation file and for the GPS navigation file,
+//! and the parsers of its RINEX 2.11 observation and navigation files (task RR-29,
+//! stages 2 and 3). The C source is RTKLIB-EX at the reference commit
+//! (`reference/RTKLIB-EX`, commit 62d4677). A C line is cited as `<path>.c:<n>`.
 //!
-//! The ports here are the oracle of the local test `local_observations`. They do not
+//! The ports here are the oracle of the local tests `local_observations` and
+//! `local_navigation`. They do not
 //! call the code under test for a rule: `c_slot` does not call `c_keeps` of
 //! `src/ubx/rawx.rs`, and the file parser does not use the RINEX readers of the
 //! library (the observation reader joins the types into codes, so it loses which field
 //! is blank, and RR-53 is changing it).
 //!
 //! This module never prints anything. The types of this module derive no `Debug`, and
-//! an error text names a rule id (V1 to V7), a line number and a fixed reason, never
-//! the text of a line, so a failing local test cannot leak a value of a local file.
+//! an error text names a rule id (V1 to V7 for the observation file, V1 and F2 to F5 for
+//! the navigation file), a line number and a fixed reason, never the text of a line, so
+//! a failing local test cannot leak a value of a local file.
 //!
 //! # What the writer does that is not ported, and why it has no effect on run 1
 //!
@@ -40,6 +43,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::str::FromStr;
 
+use rtklib2_core::atmos::Klobuchar;
+use rtklib2_core::ephemeris::Ephemeris;
 use rtklib2_core::obs::{ObsEpoch, SignalObs};
 use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::signal::Code;
@@ -116,6 +121,30 @@ pub struct UbxLog {
     pub epochs: Vec<ObsEpoch>,
     /// The navigation events of the SFRBX messages, in log order.
     pub nav: Vec<NavEvent>,
+}
+
+impl UbxLog {
+    /// The GPS ephemerides of the log, in log order. Version 2.11 has no QZSS
+    /// (`src/convrnx.c:1480`), so only GPS events pair with the records of the 2.11
+    /// navigation file (the k-th event with the k-th record, D8 of the record of RR-29).
+    pub fn gps_ephemerides(&self) -> Vec<&Ephemeris> {
+        self.nav
+            .iter()
+            .filter_map(|event| match event {
+                NavEvent::Ephemeris(eph) if eph.satellite.system() == System::Gps => Some(eph),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The last Klobuchar event of the log: the 2.11 navigation file holds the last GPS
+    /// ION (`decode_ionutc`, `src/rcv/ublox.c:886`; D9 of the record of RR-29).
+    pub fn last_klobuchar(&self) -> Option<&Klobuchar> {
+        self.nav.iter().rev().find_map(|event| match event {
+            NavEvent::Klobuchar(klobuchar) => Some(klobuchar),
+            _ => None,
+        })
+    }
 }
 
 /// Decodes a UBX log the way convbin reads it: one `FrameReader`, RAWX to one
@@ -485,9 +514,14 @@ fn fail(rule: &str, line: usize, reason: &str) -> String {
     format!("{rule} line {line}: {reason}")
 }
 
-/// A field of 1 or more ASCII digits and nothing else.
+/// Whether the field is 1 or more ASCII digits and nothing else.
+fn is_digits(field: &str) -> bool {
+    !field.is_empty() && field.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A field of 1 or more ASCII digits and nothing else, as a number.
 fn digits(field: &str) -> Option<usize> {
-    if field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit()) {
+    if !is_digits(field) {
         return None;
     }
     field.parse().ok()
@@ -813,37 +847,409 @@ pub fn parse_obs_211(text: &str) -> Result<ObsText, String> {
     Ok(ObsText { types, epochs })
 }
 
+// ---------------------------------------------------------------------------------
+// The GPS navigation file of version 2.11 (stage 3)
+// ---------------------------------------------------------------------------------
+
+/// The letter before the exponent of a navigation value: `NAVEXP` (`src/rinex.c:126`).
+const NAV_EXPONENT_LETTER: char = 'D';
+/// Digits of the exponent of a navigation value: `%+03.0f` is a sign and 2 digits
+/// (`src/rinex.c:2601`).
+const NAV_EXPONENT_DIGITS: usize = 2;
+/// Significant digits of an ephemeris value: `outnavf` calls `outnavf_n` with 12
+/// (`src/rinex.c:2605`).
+pub const NAV_DIGITS: i32 = 12;
+/// Significant digits of an ION value: `outnavf_n(fp,ion[i*4+j],4)` (`src/rinex.c:2621`).
+pub const ION_DIGITS: i32 = 4;
+/// Decimals of the second of `toc` on line 1 of a record: `%04.1f` (`src/rinex.c:2808`).
+pub const TOC_DECIMALS: usize = 1;
+/// A value below this absolute value is printed as 0: `fabs(value)<1E-99`
+/// (`src/rinex.c:2598`).
+const NAV_ZERO_BELOW: f64 = 1e-99;
+/// Seconds of a week, as the literal `604800.0` of `src/rinex.c:2880`.
+pub const WEEK_SECONDS: f64 = 604_800.0;
+/// Lines of a GPS record of version 2.11 (`src/rinex.c:2807-2894`).
+const NAV_RECORD_LINES: usize = 8;
+/// Values on each line of such a record: 3 on line 1 (`src/rinex.c:2815-2817`), 4 on
+/// lines 2 to 7, 2 on line 8 (`src/rinex.c:2880-2883`).
+const NAV_VALUES_PER_LINE: [usize; NAV_RECORD_LINES] = [3, 4, 4, 4, 4, 4, 4, 2];
+/// Values of one record: the sum of `NAV_VALUES_PER_LINE`.
+pub const NAV_RECORD_VALUES: usize = 29;
+const _: () = {
+    let mut sum = 0;
+    let mut line = 0;
+    while line < NAV_RECORD_LINES {
+        sum += NAV_VALUES_PER_LINE[line];
+        line += 1;
+    }
+    assert!(sum == NAV_RECORD_VALUES);
+};
+/// Values on an ION line of the 2.11 header: `j<4` (`src/rinex.c:2619`).
+const ION_VALUES_PER_LINE: usize = 4;
+/// The label of the alpha line and of the beta line (`src/rinex.c:2610`).
+const ION_ALPHA_LABEL: &str = "ION ALPHA";
+const ION_BETA_LABEL: &str = "ION BETA";
+/// Column (counted from 0) where the PRN field ends: `%2d` (`src/rinex.c:2808`).
+const NAV_PRN_END: usize = 2;
+/// Columns (counted from 0) of the time of clock on line 1: columns 4 to 22
+/// (template (f) of section 10 of `testdata/reference/commands.txt`).
+const NAV_TOC_AT: usize = 3;
+const NAV_TOC_END: usize = 22;
+/// Fields of the time of clock: year, month, day, hour, minute, second
+/// (`src/rinex.c:2808-2809`).
+const NAV_TOC_FIELDS: usize = 6;
+/// Blank columns that start lines 2 to 8: `sep` is 3 blanks (`src/rinex.c:2810`).
+const NAV_LINE_INDENT: usize = 3;
+/// The highest PRN that the 2 columns of `%2d` can hold.
+const NAV_PRN_MAX: usize = 99;
+
+/// A value of the navigation file as the text gives it: `value` is the number that C
+/// reads, `exponent` is the printed exponent `E` (the value is `0.ddd * 10^E`).
+#[derive(Clone, Copy)]
+pub struct NavValue {
+    pub value: f64,
+    pub exponent: i32,
+}
+
+/// Reads one value token `[-].<digits>D<sign><2 digits>`: the letter `D` is read as `E`
+/// and the text is converted to `f64`, as C `str2num` does (`src/rtkcmn.c:1576-1591`:
+/// `D` or `d` becomes `E`, then `strtod`). Gives `None` for any other form.
+pub fn parse_nav_value(token: &str) -> Option<NavValue> {
+    let negative = token.starts_with('-');
+    let unsigned = token.strip_prefix('-').unwrap_or(token);
+    let (mantissa, exponent) = unsigned
+        .strip_prefix('.')?
+        .split_once(NAV_EXPONENT_LETTER)?;
+    let sign = exponent.chars().next()?;
+    let exponent_digits = exponent.get(1..)?;
+    if !is_digits(mantissa)
+        || !matches!(sign, '+' | '-')
+        || exponent_digits.len() != NAV_EXPONENT_DIGITS
+        || !is_digits(exponent_digits)
+    {
+        return None;
+    }
+    let power: i32 = exponent_digits.parse().ok()?;
+    let text = format!("{}.{mantissa}E{exponent}", if negative { "-" } else { "" });
+    Some(NavValue {
+        value: text.parse().ok()?,
+        exponent: if sign == '-' { -power } else { power },
+    })
+}
+
+/// Port of `outnavf_n` (`src/rinex.c:2596-2602`): the text of `value` with `n`
+/// significant digits. `e` is 0 when `|value| < 1e-99`, else `floor(log10(|value|)+1)`.
+/// The digits are `|value| / 10^(e-n)` with 0 decimals and at least `n` digits
+/// (`%0*.0f`); when they round up to 10^n the text has `n+1` digits. The text is a blank,
+/// the sign (`-` or a blank), `.`, the digits, `D` and `e` as `%+03.0f`. `powf` is C `pow`
+/// and `{:.0}` is `%.0f`; both round an exact half to even in a tie that no test uses.
+pub fn c_nav_text(value: f64, n: i32) -> String {
+    let magnitude = value.abs();
+    let e = if magnitude < NAV_ZERO_BELOW {
+        0.0
+    } else {
+        (magnitude.log10() + 1.0).floor()
+    };
+    let digits = magnitude / 10f64.powf(e - f64::from(n));
+    let sign = if value < 0.0 { '-' } else { ' ' };
+    let width = usize::try_from(n).unwrap_or_default();
+    format!(" {sign}.{digits:0width$.0}{NAV_EXPONENT_LETTER}{e:+03.0}")
+}
+
+/// Port of the transmission time of `outrnxnavb` for GPS (`src/rinex.c:2874-2880`): the
+/// time of week of `ttr` plus (the week of `ttr` minus `week`) times 604800.
+pub fn ttr_value(ttr: Time, week: i32) -> f64 {
+    let (ttr_week, tow) = ttr.to_gps_week();
+    tow + f64::from(ttr_week - week) * WEEK_SECONDS
+}
+
+/// Whether the decoded value `x` meets the number rule for a printed value `p` with
+/// `digits` significant digits: `|x - p| <= 0.51 * 10^(E-digits)`, where `E` is the
+/// printed exponent (D9 of the record of RR-29 and 19147 of RR-13: the last printed
+/// digit has the size `10^(E-digits)`).
+pub fn nav_value_matches(x: f64, p: &NavValue, digits: i32) -> bool {
+    (x - p.value).abs() <= PRINT_BOUND_FACTOR * 10f64.powi(p.exponent - digits)
+}
+
+/// One record of the navigation file.
+pub struct RecordText {
+    pub prn: u8,
+    /// Year (4 digits), month, day, hour, minute, second of `toc`.
+    pub toc: [f64; 6],
+    /// The 29 values in the order of template (f).
+    pub values: Vec<NavValue>,
+}
+
+/// The parsed 2.11 GPS navigation file.
+pub struct NavText {
+    /// Lines `ION ALPHA` and `ION BETA` of the header (N09 of the record).
+    pub ion_alpha_lines: usize,
+    pub ion_beta_lines: usize,
+    /// The values of these lines: alpha 0 to 3, then beta 0 to 3.
+    pub ion: Vec<NavValue>,
+    /// The whole records of 8 lines.
+    pub records: Vec<RecordText>,
+    /// The body lines after the whole records: the number of body lines modulo 8, as the
+    /// record script counts N06.
+    pub lines_left: usize,
+}
+
+/// The values of a text line, split at blanks. There must be `count` of them and each
+/// must be a navigation value. The error is the rule, the line number and one of the two
+/// fixed reasons: `reasons[0]` for the count, `reasons[1]` for a value.
+fn parse_nav_tokens(
+    text: &str,
+    count: usize,
+    rule: &str,
+    number: usize,
+    reasons: [&str; 2],
+) -> Result<Vec<NavValue>, String> {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.len() != count {
+        return Err(fail(rule, number, reasons[0]));
+    }
+    tokens
+        .into_iter()
+        .map(|token| parse_nav_value(token).ok_or_else(|| fail(rule, number, reasons[1])))
+        .collect()
+}
+
+/// Rule F2 and F3: the header. Returns the alpha values, the beta values, the numbers of
+/// the two kinds of lines and the index of the first line after the header. An `ION`
+/// line has its label from column 61 and 4 values in columns 1 to 60, split at blanks
+/// (template (e)).
+fn parse_nav_header(lines: &[&str]) -> Result<NavHeader, String> {
+    let mut header = NavHeader {
+        alpha: Vec::new(),
+        beta: Vec::new(),
+        alpha_lines: 0,
+        beta_lines: 0,
+        end: 0,
+    };
+    for (index, line) in lines.iter().enumerate() {
+        let number = index + 1;
+        let label = line.get(LABEL_AT..).unwrap_or("");
+        if label.starts_with("END OF HEADER") {
+            header.end = index + 1;
+            return Ok(header);
+        }
+        let is_alpha = label.starts_with(ION_ALPHA_LABEL);
+        if !is_alpha && !label.starts_with(ION_BETA_LABEL) {
+            continue;
+        }
+        let values = parse_nav_tokens(
+            &line[..LABEL_AT],
+            ION_VALUES_PER_LINE,
+            "F2",
+            number,
+            [
+                "an ION line does not hold 4 values",
+                "an ION value does not parse",
+            ],
+        )?;
+        if is_alpha {
+            header.alpha_lines += 1;
+            header.alpha.extend(values);
+        } else {
+            header.beta_lines += 1;
+            header.beta.extend(values);
+        }
+    }
+    Err(fail("F3", lines.len(), "no END OF HEADER"))
+}
+
+/// What the header of a navigation file gives.
+struct NavHeader {
+    alpha: Vec<NavValue>,
+    beta: Vec<NavValue>,
+    alpha_lines: usize,
+    beta_lines: usize,
+    end: usize,
+}
+
+/// Rule F4: line 1 of a record (template (f), `src/rinex.c:2808-2809`): the PRN in
+/// columns 1 and 2, a blank, the time of clock in columns 4 to 22 split at blanks (a year
+/// below 80 is 20yy, `src/rtkcmn.c:1610`), then 3 values.
+fn parse_record_line_1(line: &str, number: usize) -> Result<RecordText, String> {
+    if line.len() <= NAV_TOC_END {
+        return Err(fail("F4", number, "the first line is short"));
+    }
+    let prn = padded_count(&line[..NAV_PRN_END])
+        .filter(|prn| (1..=NAV_PRN_MAX).contains(prn))
+        .and_then(|prn| u8::try_from(prn).ok());
+    let Some(prn) = prn else {
+        return Err(fail("F4", number, "the PRN is not a number from 1 to 99"));
+    };
+    if line.as_bytes()[NAV_PRN_END] != b' ' {
+        return Err(fail("F4", number, "the column after the PRN is not blank"));
+    }
+    let fields: Vec<&str> = line[NAV_TOC_AT..NAV_TOC_END].split_whitespace().collect();
+    if fields.len() != NAV_TOC_FIELDS {
+        return Err(fail("F4", number, "the time of clock has not 6 fields"));
+    }
+    let mut toc = [0.0; NAV_TOC_FIELDS];
+    for (value, field) in toc.iter_mut().zip(&fields[..NAV_TOC_FIELDS - 1]) {
+        let number_field = digits(field).filter(|_| field.len() == EPOCH_PAIR_WIDTH);
+        let Some(parsed) = number_field else {
+            return Err(fail("F4", number, "a time field is not 2 digits"));
+        };
+        *value = parsed as f64;
+    }
+    // The second, `%04.1f`: `dd.d`.
+    let second = fields[NAV_TOC_FIELDS - 1];
+    let second_ok = second.split_once('.').is_some_and(|(whole, fraction)| {
+        whole.len() == EPOCH_PAIR_WIDTH
+            && fraction.len() == TOC_DECIMALS
+            && is_digits(whole)
+            && is_digits(fraction)
+    });
+    if !second_ok {
+        return Err(fail("F4", number, "the second is not dd.d"));
+    }
+    toc[NAV_TOC_FIELDS - 1] = second.parse().unwrap_or_default();
+    toc[0] += if toc[0] < YEAR_FIRST_1900S {
+        YEAR_2000
+    } else {
+        YEAR_1900
+    };
+    let values = parse_nav_tokens(
+        &line[NAV_TOC_END..],
+        NAV_VALUES_PER_LINE[0],
+        "F4",
+        number,
+        [
+            "line 1 does not hold 3 values",
+            "a value of line 1 does not parse",
+        ],
+    )?;
+    Ok(RecordText { prn, toc, values })
+}
+
+/// Rule F5: line 2 to 8 of a record: 3 blanks, then the values (template (f)).
+fn parse_record_line(line: &str, number: usize, count: usize) -> Result<Vec<NavValue>, String> {
+    if line.len() < NAV_LINE_INDENT || !line[..NAV_LINE_INDENT].bytes().all(|b| b == b' ') {
+        return Err(fail(
+            "F5",
+            number,
+            "a value line does not start with 3 blanks",
+        ));
+    }
+    parse_nav_tokens(
+        &line[NAV_LINE_INDENT..],
+        count,
+        "F5",
+        number,
+        [
+            "a value line has another number of values",
+            "a value does not parse",
+        ],
+    )
+}
+
+/// Parses a RINEX 2.11 GPS navigation file as convbin writes it (templates (e) and (f)
+/// of section 10 of `testdata/reference/commands.txt`; `src/rinex.c:2596-2625` and
+/// `src/rinex.c:2807-2894`).
+///
+/// * V1 bytes and line ends (as for the observation file);
+/// * F2 an ION line of the header; F3 the end of the header;
+/// * F4 line 1 of a record; F5 lines 2 to 8 of a record.
+///
+/// After `END OF HEADER` only whole records of 8 lines are read; `lines_left` is the
+/// number of the other lines. The error text starts with the rule id and names the line
+/// number.
+pub fn parse_nav_211(text: &str) -> Result<NavText, String> {
+    let lines = split_lines(text)?;
+    let header = parse_nav_header(&lines)?;
+    let body = &lines[header.end..];
+    let mut records = Vec::new();
+    for (record_index, record) in body.as_chunks::<NAV_RECORD_LINES>().0.iter().enumerate() {
+        let first_number = header.end + record_index * NAV_RECORD_LINES + 1;
+        let mut parsed = parse_record_line_1(record[0], first_number)?;
+        for (offset, line) in record.iter().enumerate().skip(1) {
+            let values =
+                parse_record_line(line, first_number + offset, NAV_VALUES_PER_LINE[offset])?;
+            parsed.values.extend(values);
+        }
+        records.push(parsed);
+    }
+    let mut ion = header.alpha;
+    ion.extend(header.beta);
+    Ok(NavText {
+        ion_alpha_lines: header.alpha_lines,
+        ion_beta_lines: header.beta_lines,
+        ion,
+        records,
+        lines_left: body.len() % NAV_RECORD_LINES,
+    })
+}
+
+// ---------------------------------------------------------------------------------
+// Reading a local file
+// ---------------------------------------------------------------------------------
+
+/// Reads the bytes of a file. Panics with the path on an error. `#[track_caller]` gives
+/// the location of the caller, so each reader has its own line.
+#[track_caller]
+fn read_bytes(path: &Path, what: &str) -> Vec<u8> {
+    match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => panic!("cannot read {what} {}: {error}", path.display()),
+    }
+}
+
+/// The text of the bytes. Panics when they are not ASCII (rule V1).
+#[track_caller]
+fn ascii_text(bytes: Vec<u8>, path: &Path, what: &str) -> String {
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => panic!("{what} {}: V1 the bytes are not ASCII", path.display()),
+    }
+}
+
 /// Panics with the path and the error text. Each caller line is its own location, so
 /// the location that the hook of a local test prints names the rule.
 #[track_caller]
-fn rule_panic(path: &Path, error: &str) -> ! {
-    panic!("observation file {}: {error}", path.display())
+fn rule_panic(what: &str, path: &Path, error: &str) -> ! {
+    panic!("{what} {}: {error}", path.display())
 }
 
 /// Reads and parses a 2.11 observation file. Panics with a text that names the path
 /// and the error text. Each rule id (V1 to V7) panics on a line of its own below, and a
 /// read error and a byte error have lines of their own, so the location names the cause.
 pub fn read_obs_211(path: &Path) -> ObsText {
-    let bytes = std::fs::read(path)
-        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
-    let text = String::from_utf8(bytes).unwrap_or_else(|_| {
-        panic!(
-            "observation file {}: V1 the bytes are not ASCII",
-            path.display()
-        )
-    });
+    let bytes = read_bytes(path, "observation file");
+    let text = ascii_text(bytes, path, "observation file");
     match parse_obs_211(&text) {
         Ok(parsed) => parsed,
         // The rule id is the first word of the error text.
         Err(error) => match error.split(' ').next().unwrap_or_default() {
-            "V1" => rule_panic(path, &error),
-            "V2" => rule_panic(path, &error),
-            "V3" => rule_panic(path, &error),
-            "V4" => rule_panic(path, &error),
-            "V5" => rule_panic(path, &error),
-            "V6" => rule_panic(path, &error),
-            "V7" => rule_panic(path, &error),
-            _ => rule_panic(path, &error),
+            "V1" => rule_panic("observation file", path, &error),
+            "V2" => rule_panic("observation file", path, &error),
+            "V3" => rule_panic("observation file", path, &error),
+            "V4" => rule_panic("observation file", path, &error),
+            "V5" => rule_panic("observation file", path, &error),
+            "V6" => rule_panic("observation file", path, &error),
+            "V7" => rule_panic("observation file", path, &error),
+            _ => rule_panic("observation file", path, &error),
+        },
+    }
+}
+
+/// Reads and parses a 2.11 GPS navigation file. Panics as `read_obs_211` does, with the
+/// rule ids V1 and F2 to F5 on lines of their own.
+pub fn read_nav_211(path: &Path) -> NavText {
+    let bytes = read_bytes(path, "navigation file");
+    let text = ascii_text(bytes, path, "navigation file");
+    match parse_nav_211(&text) {
+        Ok(parsed) => parsed,
+        // The rule id is the first word of the error text.
+        Err(error) => match error.split(' ').next().unwrap_or_default() {
+            "V1" => rule_panic("navigation file", path, &error),
+            "F2" => rule_panic("navigation file", path, &error),
+            "F3" => rule_panic("navigation file", path, &error),
+            "F4" => rule_panic("navigation file", path, &error),
+            "F5" => rule_panic("navigation file", path, &error),
+            _ => rule_panic("navigation file", path, &error),
         },
     }
 }

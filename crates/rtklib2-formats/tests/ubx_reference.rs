@@ -11,15 +11,25 @@ mod common;
 mod convbin;
 mod local_record;
 
+use convbin::NavValue;
 use local_record::{
     LOCAL_FOLDER_PREFIX, LOCAL_RECORD, RECORD_SYSTEM_ORDER, RECORD_SYSTEMS, ZEDF9P_20261205,
-    ZEDF9P_20261205_COUNTS, data_set_files, local_file, read_local_record, rinex2_obs_relative,
-    ubx_log_relative,
+    ZEDF9P_20261205_COUNTS, data_set_files, local_file, read_local_record, rinex2_nav_relative,
+    rinex2_obs_relative, ubx_log_relative,
 };
+use rtklib2_core::ephemeris::{GroupDelay, ura_index};
+use rtklib2_core::sat::System;
 use rtklib2_core::time::Time;
 
 /// The modulus of the printed value: `fmod(obs,1e9)` (`src/rinex.c:2363`).
 const OBS_MODULUS: f64 = 1e9;
+
+/// The first and the last GPS week in which the computer clock of the run of `convbin`
+/// gives the same full week as the decoder here, for the data of section 10 of
+/// `testdata/reference/commands.txt` ("GPS week": week 2447, clock weeks 2446 to 3469;
+/// `adjgpsweek`, `src/rtkcmn.c:2029-2035`).
+const CLOCK_WEEK_FIRST: i32 = 2446;
+const CLOCK_WEEK_LAST: i32 = 3469;
 
 /// A count of the log as the `u64` of the record.
 fn as_record_count(number: usize) -> u64 {
@@ -221,6 +231,198 @@ fn local_observations() {
                 assert!(field.lli == expected_lli, "O5 the LLI digit");
                 assert!(field.deviation_blank, "O5 the deviation column is blank");
             }
+        }
+    }
+}
+
+/// Checks one value of a navigation record: `|x - p| <= 0.51 * 10^(E-12)` (19147 of
+/// RR-13, rule N2). `#[track_caller]` gives the line of the call, so the location that
+/// the hook prints names the field. The text holds no data.
+#[track_caller]
+fn same_nav_value(x: f64, p: &NavValue) {
+    assert!(
+        convbin::nav_value_matches(x, p, convbin::NAV_DIGITS),
+        "N2 a value of the record"
+    );
+}
+
+/// Rules N0 to N3 (RR-29, comment 19249): the GPS ephemerides and the ION values that
+/// the SFRBX decoder gives, against the 2.11 GPS navigation file of run 1 and against the
+/// record. The k-th GPS ephemeris event of the log pairs with the k-th record of the file
+/// (D8): both write a record at each new ephemeris, from a fresh state, in log order, and
+/// version 2.11 has no QZSS (`src/convrnx.c:1480`).
+///
+/// Premise of the week (note 2 of the review of stage 2, comment 19278): C sets the week
+/// of an ephemeris from the clock of the computer (`adjgpsweek`, `src/rcvraw.c:1084`),
+/// and the decoder uses the time of the epoch. They agree only inside the window of
+/// section 10. The test cannot see the clock of the run of `convbin`; it asserts N0, that
+/// the first epoch is inside the window. The `week` comparison of N2 then fails if the
+/// clock of the run was outside it.
+///
+/// Not asserted without a local value: the clock of the run of `convbin` (above). The
+/// pairing by order also needs that C and the decoder start a new record by the same rule
+/// (IODE, IODC, `toe` or `toc` differ); a difference shows as N1 or N2.
+#[test]
+#[ignore = "local data (Q3)"]
+fn local_navigation() {
+    quiet_panics();
+    let folder = common::local_testdata_dir();
+    let record_file = local_file(&folder, LOCAL_RECORD);
+    let record = read_local_record(&record_file, ZEDF9P_20261205, &ZEDF9P_20261205_COUNTS);
+    let log_file = local_file(&folder, &ubx_log_relative(ZEDF9P_20261205));
+    let nav_file = local_file(&folder, &rinex2_nav_relative(ZEDF9P_20261205));
+    let log_bytes = std::fs::read(log_file);
+    assert!(log_bytes.is_ok(), "N0 the log can be read");
+    let log = convbin::decode_ubx_log(&log_bytes.unwrap_or_default());
+    let nav = convbin::read_nav_211(&nav_file);
+    let events = log.gps_ephemerides();
+
+    // N0 premise: the first epoch is in the window of the clock of the run.
+    let first_week = log.epochs.first().map(|epoch| epoch.time.to_gps_week().0);
+    assert!(first_week.is_some(), "N0 the log has an epoch");
+    let first_week = first_week.unwrap_or_default();
+    assert!(
+        (CLOCK_WEEK_FIRST..=CLOCK_WEEK_LAST).contains(&first_week),
+        "N0 the first epoch is outside the window of the clock"
+    );
+
+    // N1 the number of records and of lines left, against the record and the log. The
+    // set must have records, so the loop below cannot pass on an empty set.
+    assert!(record.count("N06")[0] > 0, "N1 the file has records");
+    assert!(
+        as_record_count(nav.records.len()) == record.count("N06")[0],
+        "N1 the number of records"
+    );
+    assert!(
+        nav.records.len() == events.len(),
+        "N1 the number of ephemeris events"
+    );
+    assert!(
+        as_record_count(nav.lines_left) == record.count("N06")[1],
+        "N1 the lines left"
+    );
+
+    for (eph, rec) in events.iter().zip(&nav.records) {
+        // N2 the satellite and the time of clock.
+        assert!(
+            eph.satellite.system() == System::Gps,
+            "N2 the satellite is GPS"
+        );
+        assert!(eph.satellite.prn() == rec.prn, "N2 the PRN of the record");
+        let toc = Time::from_calendar(rec.toc);
+        assert!(toc.is_ok(), "N2 the toc of the record is a time");
+        let toc_difference = eph.toc - toc.unwrap_or(eph.toc);
+        assert!(
+            toc_difference.abs() <= convbin::print_bound(convbin::TOC_DECIMALS),
+            "N2 the toc"
+        );
+
+        // N2 the 29 values in the order of template (f).
+        let [
+            f0,
+            f1,
+            f2,
+            iode,
+            crs,
+            deln,
+            m0,
+            cuc,
+            e,
+            cus,
+            sqrt_a,
+            toes,
+            cic,
+            omg0,
+            cis,
+            i0,
+            crc,
+            omg,
+            omgd,
+            idot,
+            code,
+            week,
+            flag,
+            ura,
+            svh,
+            tgd,
+            iodc,
+            ttr,
+            fit,
+        ] = rec.values.as_slice()
+        else {
+            panic!("N2 the record has 29 values");
+        };
+        let GroupDelay::Tgd(tgd_value) = eph.group_delay else {
+            panic!("N2 the group delay is a GPS TGD");
+        };
+        same_nav_value(eph.f0, f0);
+        same_nav_value(eph.f1, f1);
+        same_nav_value(eph.f2, f2);
+        same_nav_value(f64::from(eph.iode), iode);
+        same_nav_value(eph.crs, crs);
+        same_nav_value(eph.deln, deln);
+        same_nav_value(eph.m0, m0);
+        same_nav_value(eph.cuc, cuc);
+        same_nav_value(eph.e, e);
+        same_nav_value(eph.cus, cus);
+        same_nav_value(eph.a.sqrt(), sqrt_a);
+        same_nav_value(eph.toes, toes);
+        same_nav_value(eph.cic, cic);
+        same_nav_value(eph.omg0, omg0);
+        same_nav_value(eph.cis, cis);
+        same_nav_value(eph.i0, i0);
+        same_nav_value(eph.crc, crc);
+        same_nav_value(eph.omg, omg);
+        same_nav_value(eph.omgd, omgd);
+        same_nav_value(eph.idot, idot);
+        same_nav_value(f64::from(eph.code), code);
+        same_nav_value(f64::from(eph.week), week);
+        same_nav_value(f64::from(eph.flag), flag);
+        // The URA is printed as a value in m (`uravalue`); C reads it back as an index.
+        assert!(ura_index(ura.value) == eph.sva, "N2 the URA index");
+        same_nav_value(f64::from(eph.svh), svh);
+        same_nav_value(tgd_value, tgd);
+        same_nav_value(f64::from(eph.iodc), iodc);
+        same_nav_value(convbin::ttr_value(eph.ttr, eph.week), ttr);
+        same_nav_value(eph.fit, fit);
+    }
+
+    // N3 the ION lines, against the record, and the values (D9). C writes no ION line
+    // when all 8 values are 0 (`src/rinex.c:2614`), so then the decoded values are 0.
+    assert!(
+        as_record_count(nav.ion_alpha_lines) == record.count("N09")[0],
+        "N3 the ION ALPHA lines"
+    );
+    assert!(
+        as_record_count(nav.ion_beta_lines) == record.count("N09")[1],
+        "N3 the ION BETA lines"
+    );
+    let klobuchar = log.last_klobuchar();
+    assert!(klobuchar.is_some(), "N3 the log has a Klobuchar event");
+    if let Some(klobuchar) = klobuchar {
+        let decoded: Vec<f64> = klobuchar
+            .alpha
+            .iter()
+            .chain(&klobuchar.beta)
+            .copied()
+            .collect();
+        if nav.ion.is_empty() {
+            assert!(
+                decoded.iter().all(|x| *x == 0.0),
+                "N3 no ION line but a value that is not 0"
+            );
+        } else {
+            assert!(
+                nav.ion.len() == decoded.len(),
+                "N3 the number of ION values"
+            );
+            assert!(
+                decoded
+                    .iter()
+                    .zip(&nav.ion)
+                    .all(|(x, p)| convbin::nav_value_matches(*x, p, convbin::ION_DIGITS)),
+                "N3 an ION value"
+            );
         }
     }
 }

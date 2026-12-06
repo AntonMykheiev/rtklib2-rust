@@ -1,17 +1,20 @@
-//! CI tests of the C rules of convbin and of the parser of the 2.11 observation file
-//! (`tests/convbin/mod.rs`, task RR-29, stage 2). They use made-up data that each test
-//! builds and never read the local test data folder.
+//! CI tests of the C rules of convbin and of the parsers of the 2.11 observation file and
+//! of the 2.11 GPS navigation file (`tests/convbin/mod.rs`, task RR-29, stages 2 and 3).
+//! They use made-up data that each test builds and never read the local test data
+//! folder.
 //!
 //! The source of each expected value is named at the test: a C line of the reference
-//! commit 62d4677 (`reference/RTKLIB-EX`) worked by hand, or the templates (a) and (b)
-//! of section 10 of `testdata/reference/commands.txt`. No expected value comes from the
-//! code under test.
+//! commit 62d4677 (`reference/RTKLIB-EX`) worked by hand, the templates (a), (b), (e) and
+//! (f) of section 10 of `testdata/reference/commands.txt`, or the formula of a C
+//! function. No expected value comes from the code under test.
 
 mod convbin;
 
 use convbin::{
-    MAXOBS, NFREQ, RINEX_VERSION, SECOND_DECIMALS, SLOTS, TTOL, VALUE_DECIMALS, WrittenEpoch,
-    c_slot, c_slots, decode_ubx_log, parse_obs_211, print_bound, rinex2_slot, written_epochs,
+    ION_DIGITS, MAXOBS, NAV_DIGITS, NFREQ, NavValue, RINEX_VERSION, SECOND_DECIMALS, SLOTS, TTOL,
+    VALUE_DECIMALS, WrittenEpoch, c_nav_text, c_slot, c_slots, decode_ubx_log, nav_value_matches,
+    parse_nav_211, parse_nav_value, parse_obs_211, print_bound, rinex2_slot, ttr_value,
+    written_epochs,
 };
 use rtklib2_core::obs::{ObsEpoch, SatObs, SignalObs};
 use rtklib2_core::sat::{Satellite, System};
@@ -722,6 +725,138 @@ fn decode_ubx_log_keeps_the_epochs_in_log_order() {
     );
 }
 
+/// The 240 data bits of one GPS LNAV subframe, as the layout of IS-GPS-200 (and of C
+/// `decode_frame_eph`, `src/rcvraw.c:1023-1067`) numbers them: a field is given by the
+/// word (1 to 10) and the first bit (1 to 24) inside the word.
+struct SubframeBits([bool; 240]);
+
+impl SubframeBits {
+    /// A subframe with its handover word: the 17-bit truncated time of week count in
+    /// bits 1 to 17 of word 2 and the subframe id in bits 20 to 22 (`src/rcvraw.c:1024`).
+    fn new(tow_count: u32, id: u32) -> SubframeBits {
+        let mut bits = SubframeBits([false; 240]);
+        bits.put(2, 1, 17, tow_count);
+        bits.put(2, 20, 3, id);
+        bits
+    }
+
+    fn put(&mut self, word: usize, first: usize, width: usize, value: u32) {
+        let start = (word - 1) * 24 + first - 1;
+        for k in 0..width {
+            self.0[start + k] = (value >> (width - 1 - k)) & 1 == 1;
+        }
+    }
+
+    /// The 10 words of an SFRBX message: the 24 data bits in bits 6 to 29 and 6 parity
+    /// bits of 0 (the decoder does not check them, `src/rcv/ublox.c:892-924`).
+    fn words(&self) -> [u32; 10] {
+        let mut words = [0; 10];
+        for (n, word) in words.iter_mut().enumerate() {
+            let data = self.0[n * 24..(n + 1) * 24]
+                .iter()
+                .fold(0_u32, |acc, bit| (acc << 1) | u32::from(*bit));
+            *word = data << 6;
+        }
+        words
+    }
+}
+
+/// The SFRBX frame of a GPS satellite (3.17.9.1 of UBX-22008968): `gnssId` 0, the
+/// `svId`, `sigId` 0, `freqId` 0, 10 words, `chn` 7, version 2, one reserved byte, then
+/// the words (little-endian).
+fn sfrbx_gps_frame(sv_id: u8, words: [u32; 10]) -> Vec<u8> {
+    let mut payload = vec![0, sv_id, 0, 0, 10, 7, 2, 0];
+    for word in words {
+        payload.extend(word.to_le_bytes());
+    }
+    rxm_frame(0x13, payload)
+}
+
+/// The three subframes of an ephemeris with the made-up integers that the test below
+/// lists: the time of week count 1000 (6000 s), the week bits 976, the IODC of
+/// `iodc_high` in its two top bits and `iode` in its low byte, `toc` and `toe` raw 1000
+/// (16000 s). All other fields are 0.
+fn ephemeris_frames(sv_id: u8, iode: u32, iodc_high: u32) -> Vec<u8> {
+    let mut sf1 = SubframeBits::new(1000, 1);
+    sf1.put(3, 1, 10, 976);
+    sf1.put(3, 23, 2, iodc_high);
+    sf1.put(8, 1, 8, iode);
+    sf1.put(8, 9, 16, 1000);
+    let mut sf2 = SubframeBits::new(1001, 2);
+    sf2.put(3, 1, 8, iode);
+    sf2.put(10, 1, 16, 1000);
+    let mut sf3 = SubframeBits::new(1002, 3);
+    sf3.put(10, 1, 8, iode);
+    let mut bytes = sfrbx_gps_frame(sv_id, sf1.words());
+    bytes.extend(sfrbx_gps_frame(sv_id, sf2.words()));
+    bytes.extend(sfrbx_gps_frame(sv_id, sf3.words()));
+    bytes
+}
+
+/// The ionosphere page (subframe 4, page SV id 56, data id 2): alpha 0 is the raw 8 in
+/// bits 9 to 16 of word 3 and beta 0 is the raw 3 in bits 17 to 24 of word 4
+/// (`src/rcvraw.c:1224-1232`).
+fn ion_frame(sv_id: u8) -> Vec<u8> {
+    let mut page = SubframeBits::new(1003, 4);
+    page.put(3, 1, 2, 2);
+    page.put(3, 3, 6, 56);
+    page.put(3, 9, 8, 8);
+    page.put(4, 17, 8, 3);
+    sfrbx_gps_frame(sv_id, page.words())
+}
+
+/// Notes 1 and 2 of the review of stage 2 (RR-29, comment 19278).
+///
+/// Note 1: GPS subframes come before the first RAWX. C decodes such a message with
+/// `raw.time` of the conversion pass, which is `str->tstart` (`src/convrnx.c:322`,
+/// `src/convrnx.c:1357`; `tstart` is the time of the first message that has a time,
+/// `src/convrnx.c:298-300`), the time of the first epoch. The decoder here must wait and
+/// use the time of the first epoch, not the time of a later epoch.
+///
+/// Note 2: C sets the week of an ephemeris with `adjgpsweek` and the clock of the
+/// computer (`src/rcvraw.c:1084`, `src/rtkcmn.c:2029-2035`), and the Rust decoder uses
+/// the time of the epoch. The same formula, `week + (w - week + 1) / 1024 * 1024` with C
+/// integer division, gives the full week; the two agree only when the clock and the
+/// epoch are in the same window of 1024 weeks (section 10 of
+/// `testdata/reference/commands.txt` gives the window of the real run). Without a clock
+/// the test asserts what the formula gives for the time of the epoch: the week bits 976
+/// with `w` = 2000 give 976 + (2000 - 976 + 1) / 1024 * 1024 = 976 + 1024 = 2000, and with
+/// `w` = 3100 they give 976 + (3100 - 976 + 1) / 1024 * 1024 = 976 + 2048 = 3024. So the
+/// first group of frames (before the first epoch, week 2000) must give week 2000, and the
+/// second group (after the epoch of week 3100) week 3024.
+///
+/// The events: group 1 has IODE 49 and IODC 0x131 (305: the high bits 1, low byte 49)
+/// for G05 and an ionosphere page; group 2 has IODE 50 and IODC 50. `ttr` is the time of
+/// week count 1000 times 6 s = 6000 s, `toe` and `toc` are 1000 times 16 s = 16000 s,
+/// in the week of the event (16000 is within half a week of 6000, so the week does not
+/// move, `src/rcvraw.c:1086-1087`).
+#[test]
+fn decode_ubx_log_decodes_gps_subframes_before_the_first_epoch() {
+    let mut log = ephemeris_frames(5, 49, 1);
+    log.extend(ion_frame(5));
+    log.extend(rxm_frame(0x15, rawx_payload(100.0, 2000)));
+    log.extend(rxm_frame(0x15, rawx_payload(200.0, 3100)));
+    log.extend(ephemeris_frames(5, 50, 0));
+    let decoded = decode_ubx_log(&log);
+    let events = decoded.gps_ephemerides();
+    assert_eq!(events.len(), 2);
+    let expected = [(49, 305, 2000), (50, 50, 3024)];
+    for (eph, (iode, iodc, week)) in events.iter().zip(expected) {
+        assert_eq!(eph.satellite, satellite(System::Gps, 5));
+        assert_eq!((eph.iode, eph.iodc, eph.week), (iode, iodc, week));
+        assert_eq!(eph.toes, 16000.0);
+        assert_eq!(eph.ttr.to_gps_week(), (week, 6000.0));
+        assert_eq!(eph.toe.to_gps_week(), (week, 16000.0));
+        assert_eq!(eph.toc.to_gps_week(), (week, 16000.0));
+        assert_eq!(eph.svh, 0);
+    }
+    // The ionosphere page: alpha 0 is 8 * 2^-30 = 2^-27 and beta 0 is 3 * 2^11
+    // (`src/rcvraw.c:1225` and `src/rcvraw.c:1229`), the other values are 0.
+    let klobuchar = decoded.last_klobuchar().expect("a Klobuchar event");
+    assert_eq!(klobuchar.alpha, [2.0_f64.powi(-27), 0.0, 0.0, 0.0]);
+    assert_eq!(klobuchar.beta, [6144.0, 0.0, 0.0, 0.0]);
+}
+
 // ---------------------------------------------------------------------------------
 // parse_obs_211
 // ---------------------------------------------------------------------------------
@@ -1104,4 +1239,458 @@ fn parse_obs_211_error_text_holds_no_text_of_the_line() {
     assert!(!error.contains("2100012x"));
     assert!(!error.contains("G01"));
     assert!(error.starts_with("V7 line "));
+}
+
+// ---------------------------------------------------------------------------------
+// c_nav_text
+// ---------------------------------------------------------------------------------
+
+/// Source: `src/rinex.c:2598-2601`. `e` is 0 for a value below 1e-99 in magnitude, else
+/// `floor(log10(|v|)+1)`. The text is `" %s.%0*.0f%s%+03.0f"`: a blank, `-` or a blank,
+/// `.`, the digits `|v|/10^(e-n)` with 0 decimals and at least `n` digits, `D`, and `e`
+/// with a sign and 2 digits. So a positive value has 2 blanks before the point.
+#[test]
+fn c_nav_text_zero_and_tiny_values() {
+    // 0.0: e = 0, digits 0 / 10^-12 = 0, printed with 12 digits.
+    assert_eq!(c_nav_text(0.0, NAV_DIGITS), "  .000000000000D+00");
+    // 1e-100 is below 1e-99: e = 0 (`src/rinex.c:2598`), digits 1e-100 * 1e12 = 0.
+    assert_eq!(c_nav_text(1e-100, NAV_DIGITS), "  .000000000000D+00");
+    // The sign comes from `value<0.0` (`src/rinex.c:2600`), also for a tiny value.
+    assert_eq!(c_nav_text(-1e-100, NAV_DIGITS), " -.000000000000D+00");
+}
+
+/// Source: `src/rinex.c:2598-2601`, worked by hand with n = 12.
+#[test]
+fn c_nav_text_twelve_digits() {
+    // 12345.678: log10 = 4.09, +1 = 5.09, floor 5 = e. digits = 12345.678 / 10^-7
+    // = 123456780000 (12 digits). Text `  .123456780000D+05`.
+    assert_eq!(c_nav_text(12345.678, NAV_DIGITS), "  .123456780000D+05");
+    // -0.0123: log10 = -1.91, +1 = -0.91, floor -1 = e. digits = 0.0123 / 10^-13
+    // = 123000000000. Text ` -.123000000000D-01`.
+    assert_eq!(c_nav_text(-0.0123, NAV_DIGITS), " -.123000000000D-01");
+    // 100.0: log10 = 2 exactly, +1 = 3, floor 3 = e. digits = 100 / 10^-9 =
+    // 100000000000. The value is 0.1 * 10^3, so the text has `.1` and `D+03`.
+    assert_eq!(c_nav_text(100.0, NAV_DIGITS), "  .100000000000D+03");
+}
+
+/// Source: `src/rinex.c:2598-2601`, worked by hand with n = 4 (the ION values).
+#[test]
+fn c_nav_text_four_digits() {
+    // 2.5e-7: log10 = -6.6, +1 = -5.6, floor -6 = e. digits = 2.5e-7 / 10^-10 = 2500.
+    assert_eq!(c_nav_text(2.5e-7, ION_DIGITS), "  .2500D-06");
+    // -131072: log10 = 5.117, +1 = 6.117, floor 6 = e. digits = 131072 / 10^2 =
+    // 1310.72, which rounds to 1311 (the dropped part .72 is not a half).
+    assert_eq!(c_nav_text(-131072.0, ION_DIGITS), " -.1311D+06");
+}
+
+/// Source: `src/rinex.c:2600` and template (e) of section 10: when the rounded digits are
+/// 10^n, `%0*.0f` prints n+1 digits.
+#[test]
+fn c_nav_text_digits_that_round_up_to_a_power_of_ten() {
+    // 0.99996: log10 = -1.7e-5, +1 = 0.99998, floor 0 = e. digits = 0.99996 / 10^-4 =
+    // 9999.6, which rounds to 10000: 5 digits.
+    assert_eq!(c_nav_text(0.99996, ION_DIGITS), "  .10000D+00");
+    // The same with n = 12: 0.9999999999996 gives digits 999999999999.6, which rounds
+    // to 10^12: 13 digits.
+    assert_eq!(
+        c_nav_text(0.9999999999996, NAV_DIGITS),
+        "  .1000000000000D+00"
+    );
+}
+
+// ---------------------------------------------------------------------------------
+// parse_nav_value
+// ---------------------------------------------------------------------------------
+
+/// Source: template (e) of section 10 (`[-].<digits>D<sign><2 digits>`) and `str2num`
+/// (`src/rtkcmn.c:1576-1591`: `D` is read as `E`, then `strtod`). Each expected value is
+/// the decimal of the token, written as a Rust literal.
+#[test]
+fn parse_nav_value_reads_value_and_exponent() {
+    let cases: [(&str, f64, i32); 6] = [
+        (".123456789012D+05", 12345.6789012, 5),
+        ("-.5000D-07", -0.5e-7, -7),
+        (".000000000000D+00", 0.0, 0),
+        (".1000000000000D+01", 1.0, 1),
+        ("-.250000000000D+00", -0.25, 0),
+        (".2500D-06", 2.5e-7, -6),
+    ];
+    for (token, value, exponent) in cases {
+        let parsed = parse_nav_value(token).expect("a value token");
+        assert_eq!(parsed.value, value);
+        assert_eq!(parsed.exponent, exponent);
+    }
+}
+
+/// Source: template (e): a token needs the `.`, the digits, the letter `D`, the sign and
+/// exactly 2 exponent digits.
+#[test]
+fn parse_nav_value_rejects_other_forms() {
+    for token in [
+        ".5000E+01",  // the letter E, not D
+        ".5000d+01",  // a small d
+        "5000D+01",   // no point
+        ".D+01",      // no digits
+        ".5000D+1",   // one exponent digit
+        ".5000D+001", // three exponent digits
+        ".5000D01",   // no sign
+        ".5000D+0x",  // not a digit
+        ".50x0D+01",  // not a digit in the mantissa
+        "--.5D+01",   // two signs
+        "",
+        "-",
+    ] {
+        assert!(parse_nav_value(token).is_none(), "token {token}");
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// nav_value_matches
+// ---------------------------------------------------------------------------------
+
+/// Source: the rule of 19147 and D9 of 19248: `|x - p| <= 0.51 * 10^(E - n)`.
+#[test]
+fn nav_value_matches_uses_the_printed_exponent() {
+    // E = 0, n = 12: the unit is 1e-12 and the bound 0.51e-12.
+    let p = NavValue {
+        value: 0.25,
+        exponent: 0,
+    };
+    assert!(nav_value_matches(0.25 + 0.5e-12, &p, NAV_DIGITS));
+    assert!(!nav_value_matches(0.25 + 0.6e-12, &p, NAV_DIGITS));
+    // E = 5, n = 12: the unit is 1e-7 and the bound 0.51e-7.
+    let p = NavValue {
+        value: 12345.0,
+        exponent: 5,
+    };
+    assert!(nav_value_matches(12345.0 - 0.5e-7, &p, NAV_DIGITS));
+    assert!(!nav_value_matches(12345.0 + 0.6e-7, &p, NAV_DIGITS));
+    // E = 6, n = 4: the unit is 100 and the bound 51.
+    let p = NavValue {
+        value: -131100.0,
+        exponent: 6,
+    };
+    assert!(nav_value_matches(-131050.0, &p, ION_DIGITS));
+    assert!(!nav_value_matches(-131152.0, &p, ION_DIGITS));
+}
+
+// ---------------------------------------------------------------------------------
+// ttr_value
+// ---------------------------------------------------------------------------------
+
+/// Source: `src/rinex.c:2874-2880`: `ttr` is the time of week of `eph->ttr` and the value
+/// is `ttr+(week-eph->week)*604800.0`, where `week` is the week of `eph->ttr` and
+/// `eph->week` the week of the record.
+#[test]
+fn ttr_value_adds_the_weeks_after_the_week_of_the_record() {
+    let same_week = Time::from_gps_week(2000, 123.5).expect("a made-up time");
+    assert_eq!(ttr_value(same_week, 2000), 123.5);
+    // One week after: 100 + 1 * 604800.
+    let next_week = Time::from_gps_week(2001, 100.0).expect("a made-up time");
+    assert_eq!(ttr_value(next_week, 2000), 604_900.0);
+    // One week before: 100 - 604800.
+    assert_eq!(ttr_value(same_week, 2001), 123.5 - 604_800.0);
+}
+
+// ---------------------------------------------------------------------------------
+// parse_nav_211
+// ---------------------------------------------------------------------------------
+
+/// Six exact values that the made-up records use: the token, its value and its
+/// exponent. Each value is the decimal of its token.
+const NAV_PICK: [(&str, f64, i32); 6] = [
+    (".250000000000D+00", 0.25, 0),
+    ("-.750000000000D+00", -0.75, 0),
+    (".125000000000D+01", 1.25, 1),
+    (".100000000000D+03", 100.0, 3),
+    ("-.500000000000D-01", -0.05, -1),
+    (".000000000000D+00", 0.0, 0),
+];
+
+/// The text of a value as `outnavf_n` prints it: a blank, then the sign or a blank, then
+/// the token without its sign (`src/rinex.c:2600`).
+fn nav_field_text(token: &str) -> String {
+    if token.starts_with('-') {
+        format!(" {token}")
+    } else {
+        format!("  {token}")
+    }
+}
+
+/// The 8 lines of a record (template (f)): line 1 is the PRN field (`%2d`), a blank, the
+/// time of clock (19 columns) and 3 values; lines 2 to 8 are 3 blanks and 4 values (line
+/// 8: 2 values), each value as `nav_field_text` gives it (`src/rinex.c:2808-2893`).
+fn nav_record(prn: &str, toc: &str, tokens: &[&str]) -> Vec<String> {
+    assert_eq!(tokens.len(), 29);
+    let mut lines = Vec::new();
+    let mut tokens = tokens.iter();
+    for (line, count) in [3, 4, 4, 4, 4, 4, 4, 2].into_iter().enumerate() {
+        let mut text = if line == 0 {
+            format!("{prn} {toc}")
+        } else {
+            "   ".to_string()
+        };
+        for token in tokens.by_ref().take(count) {
+            text += &nav_field_text(token);
+        }
+        lines.push(text);
+    }
+    lines
+}
+
+/// The tokens of a made-up record: the picks, starting at `shift`.
+fn nav_tokens(shift: usize) -> Vec<&'static str> {
+    (0..29).map(|k| NAV_PICK[(k + shift) % 6].0).collect()
+}
+
+/// A header line of the ION kind: 2 blanks, 4 values of 12 columns (a blank, then the
+/// value as `nav_field_text` gives it), the label from column 61 (`src/rinex.c:2617-2623`).
+fn ion_line(tokens: &[&str], label: &str) -> String {
+    let mut content = "  ".to_string();
+    for token in tokens {
+        content += " ";
+        content += &nav_field_text(token);
+    }
+    header_line(&content, label)
+}
+
+/// A header line without its LF.
+fn header_line(content: &str, label: &str) -> String {
+    header(content, label).trim_end_matches('\n').to_string()
+}
+
+const ALPHA_TOKENS: [&str; 4] = [".2500D-06", "-.1311D+06", ".5000D+00", ".10000D+01"];
+const BETA_TOKENS: [&str; 4] = [".0000D+00", "-.2500D-01", ".7500D+02", ".1250D+01"];
+/// The values and exponents of `ALPHA_TOKENS` and `BETA_TOKENS`, by hand.
+const ION_EXPECTED: [(f64, i32); 8] = [
+    (2.5e-7, -6),
+    (-131100.0, 6),
+    (0.5, 0),
+    (1.0, 1),
+    (0.0, 0),
+    (-0.025, -1),
+    (75.0, 2),
+    (1.25, 1),
+];
+
+/// The lines of the made-up file: the version line, the two ION lines, the end of the
+/// header, then 2 records. Record 2 has a 13-digit value as the first value of line 3.
+fn made_up_nav_lines() -> Vec<String> {
+    let mut lines = vec![
+        header_line(
+            "     2.11           N: GPS NAV DATA",
+            "RINEX VERSION / TYPE",
+        ),
+        ion_line(&ALPHA_TOKENS, "ION ALPHA"),
+        ion_line(&BETA_TOKENS, "ION BETA"),
+        header_line("", "END OF HEADER"),
+    ];
+    lines.extend(nav_record(" 5", "21 03 04 05 06 00.0", &nav_tokens(0)));
+    let mut second = nav_tokens(1);
+    second[7] = ".1000000000000D+01";
+    lines.extend(nav_record("12", "99 12 31 23 59 44.0", &second));
+    lines
+}
+
+fn nav_text(lines: &[String]) -> String {
+    lines.join("\n") + "\n"
+}
+
+/// Source: templates (e) and (f) of section 10. Two ION lines (the alpha line has a
+/// 5-digit value, the beta line a zero) and two records: record 1 has the picks from 0;
+/// record 2 has the picks from 1, the year 99 (19yy, `src/rtkcmn.c:1610`) and a 13-digit
+/// value (value 7, the first of line 3) that moves the later columns of its line.
+#[test]
+fn parse_nav_211_reads_ion_lines_and_records() {
+    let parsed = parse_nav_211(&nav_text(&made_up_nav_lines())).expect("a made-up file");
+    assert_eq!(parsed.ion_alpha_lines, 1);
+    assert_eq!(parsed.ion_beta_lines, 1);
+    assert_eq!(parsed.ion.len(), 8);
+    for (value, (expected, exponent)) in parsed.ion.iter().zip(ION_EXPECTED) {
+        assert_eq!(value.value, expected);
+        assert_eq!(value.exponent, exponent);
+    }
+    assert_eq!(parsed.lines_left, 0);
+    assert_eq!(parsed.records.len(), 2);
+    let first = &parsed.records[0];
+    assert_eq!(first.prn, 5);
+    assert_eq!(first.toc, [2021.0, 3.0, 4.0, 5.0, 6.0, 0.0]);
+    assert_eq!(first.values.len(), 29);
+    for (k, value) in first.values.iter().enumerate() {
+        assert_eq!(
+            (value.value, value.exponent),
+            (NAV_PICK[k % 6].1, NAV_PICK[k % 6].2)
+        );
+    }
+    let second = &parsed.records[1];
+    assert_eq!(second.prn, 12);
+    assert_eq!(second.toc, [1999.0, 12.0, 31.0, 23.0, 59.0, 44.0]);
+    assert_eq!(second.values.len(), 29);
+    for (k, value) in second.values.iter().enumerate() {
+        let expected = if k == 7 {
+            (1.0, 1)
+        } else {
+            (NAV_PICK[(k + 1) % 6].1, NAV_PICK[(k + 1) % 6].2)
+        };
+        assert_eq!((value.value, value.exponent), expected);
+    }
+}
+
+/// Source: the record script of section 10 (N06): `lines_left` is the number of body
+/// lines modulo 8. 9 body lines are 1 record and 1 line left; the extra line is not read.
+/// A header with no ION line (C writes none when all 8 values are 0, `src/rinex.c:2614`)
+/// and no record gives no value and no record.
+#[test]
+fn parse_nav_211_counts_the_lines_that_are_left() {
+    let mut lines = made_up_nav_lines();
+    lines.truncate(12);
+    lines.push("not a record line".to_string());
+    let parsed = parse_nav_211(&nav_text(&lines)).expect("a made-up file");
+    assert_eq!(parsed.records.len(), 1);
+    assert_eq!(parsed.lines_left, 1);
+
+    let mut lines = made_up_nav_lines();
+    lines.truncate(4);
+    lines.remove(1);
+    lines.remove(1);
+    let parsed = parse_nav_211(&nav_text(&lines)).expect("a made-up file");
+    assert_eq!(parsed.ion_alpha_lines, 0);
+    assert_eq!(parsed.ion_beta_lines, 0);
+    assert!(parsed.ion.is_empty());
+    assert!(parsed.records.is_empty());
+    assert_eq!(parsed.lines_left, 0);
+}
+
+/// Checks that the text fails with the rule and ends with the fixed reason.
+#[track_caller]
+fn assert_nav_rule(lines: &[String], rule: &str, reason: &str) {
+    let error = match parse_nav_211(&nav_text(lines)) {
+        Ok(_) => panic!("the made-up text must not parse"),
+        Err(error) => error,
+    };
+    assert!(
+        error.starts_with(&format!("{rule} line ")),
+        "expected {rule}, got {error}"
+    );
+    assert!(
+        error.ends_with(reason),
+        "expected the reason {reason:?}, got {error}"
+    );
+}
+
+/// The made-up lines with the line `index` replaced.
+fn with_line(index: usize, text: &str) -> Vec<String> {
+    let mut lines = made_up_nav_lines();
+    lines[index] = text.to_string();
+    lines
+}
+
+/// Index of the first line of record 1 in `made_up_nav_lines`.
+const FIRST_RECORD_LINE: usize = 4;
+
+/// Rules V1 and F2 and F3: bytes, an ION line, the end of the header.
+#[test]
+fn parse_nav_211_header_errors() {
+    let mut tab = made_up_nav_lines();
+    tab[0] = tab[0].replace("2.11", "2\t11");
+    assert_nav_rule(&tab, "V1", "byte outside 0x20 to 0x7E, LF and CR LF");
+    assert_nav_rule(
+        &with_line(
+            1,
+            &ion_line(&[".2500D-06", ".5000D+00", ".1250D+01"], "ION ALPHA"),
+        ),
+        "F2",
+        "an ION line does not hold 4 values",
+    );
+    let bad_beta = ion_line(
+        &[".0000D+00", ".0000D+00", ".0000D+00", ".1250E+01"],
+        "ION BETA",
+    );
+    assert_nav_rule(
+        &with_line(2, &bad_beta),
+        "F2",
+        "an ION value does not parse",
+    );
+    assert_nav_rule(
+        &with_line(3, &header_line("", "END OF HEADEX")),
+        "F3",
+        "no END OF HEADER",
+    );
+}
+
+/// Rule F4: line 1 of a record.
+#[test]
+fn parse_nav_211_record_line_1_errors() {
+    let tokens = nav_tokens(0);
+    let with_first = |prn: &str, toc: &str| {
+        let mut lines = made_up_nav_lines();
+        let record = nav_record(prn, toc, &tokens);
+        lines[FIRST_RECORD_LINE] = record[0].clone();
+        lines
+    };
+    assert_nav_rule(
+        &with_line(FIRST_RECORD_LINE, " 5 21 03 04"),
+        "F4",
+        "the first line is short",
+    );
+    let bad_prn = "the PRN is not a number from 1 to 99";
+    assert_nav_rule(&with_first("xx", "21 03 04 05 06 00.0"), "F4", bad_prn);
+    assert_nav_rule(&with_first(" 0", "21 03 04 05 06 00.0"), "F4", bad_prn);
+    let mut lines = made_up_nav_lines();
+    lines[FIRST_RECORD_LINE].replace_range(2..3, "x");
+    assert_nav_rule(&lines, "F4", "the column after the PRN is not blank");
+    assert_nav_rule(
+        &with_first(" 5", "21 03 04 05 06     "),
+        "F4",
+        "the time of clock has not 6 fields",
+    );
+    assert_nav_rule(
+        &with_first(" 5", "2x 03 04 05 06 00.0"),
+        "F4",
+        "a time field is not 2 digits",
+    );
+    assert_nav_rule(
+        &with_first(" 5", "21 03 04 05 06 0x.0"),
+        "F4",
+        "the second is not dd.d",
+    );
+    let mut two_values = made_up_nav_lines();
+    let cut = two_values[FIRST_RECORD_LINE].len() - 19;
+    two_values[FIRST_RECORD_LINE].truncate(cut);
+    assert_nav_rule(&two_values, "F4", "line 1 does not hold 3 values");
+    let mut bad_value = made_up_nav_lines();
+    bad_value[FIRST_RECORD_LINE] = bad_value[FIRST_RECORD_LINE].replacen("D+00", "E+00", 1);
+    assert_nav_rule(&bad_value, "F4", "a value of line 1 does not parse");
+}
+
+/// Rule F5: lines 2 to 8 of a record.
+#[test]
+fn parse_nav_211_record_value_line_errors() {
+    let mut indent = made_up_nav_lines();
+    indent[FIRST_RECORD_LINE + 1].replace_range(2..3, "x");
+    assert_nav_rule(&indent, "F5", "a value line does not start with 3 blanks");
+    let other = "a value line has another number of values";
+    // Line 2 with 3 values, and line 8 (2 values) with 4.
+    let mut three = made_up_nav_lines();
+    let cut = three[FIRST_RECORD_LINE + 1].len() - 19;
+    three[FIRST_RECORD_LINE + 1].truncate(cut);
+    assert_nav_rule(&three, "F5", other);
+    let mut four = made_up_nav_lines();
+    four[FIRST_RECORD_LINE + 7] += &nav_field_text(NAV_PICK[0].0);
+    four[FIRST_RECORD_LINE + 7] += &nav_field_text(NAV_PICK[0].0);
+    assert_nav_rule(&four, "F5", other);
+    let mut bad = made_up_nav_lines();
+    bad[FIRST_RECORD_LINE + 3] = bad[FIRST_RECORD_LINE + 3].replacen("D+00", "D+0", 1);
+    assert_nav_rule(&bad, "F5", "a value does not parse");
+}
+
+/// The error text names the rule and a line number and holds nothing of the line (the
+/// privacy rule D5 of the record).
+#[test]
+fn parse_nav_211_error_text_holds_no_text_of_the_line() {
+    let mut lines = made_up_nav_lines();
+    lines[FIRST_RECORD_LINE + 1] = lines[FIRST_RECORD_LINE + 1].replacen(".250000", ".25zz00", 1);
+    let error = parse_nav_211(&nav_text(&lines)).err().expect("an error");
+    assert!(!error.contains("25zz00"));
+    assert!(error.starts_with("F5 line 6: "));
 }
