@@ -328,8 +328,8 @@ pub(crate) struct VarianceTerms {
 /// * Code with `ef = 0`, and phase with `ef = 0` and `e0 > 0`: `fact` is 0, so `a` and `b`
 ///   are 0 and the variance is `2.0*(c*c)+d*d` when the sine of the elevation is not 0 (at
 ///   the elevation 0, `b*b/sinel/sinel` is `0/0`, NaN). The SNR term (line 436,
-///   `e=fact*err[6]`) is 0 too, so it adds 0.0 only while both power terms are finite
-///   (`0*inf` is NaN). Code with `ef > 0` and `e0 = 0` is not affected: code does not
+///   `e=fact*err[6]`) is 0 too, so it adds 0.0 only while the sum of the two power terms is
+///   finite (`0*inf` is NaN). Code with `ef > 0` and `e0 = 0` is not affected: code does not
 ///   divide (line 413).
 /// * An `snr_error` of 0 skips the SNR term (line 435, `err[6]>0`).
 ///

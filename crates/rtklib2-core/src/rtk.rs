@@ -50,15 +50,17 @@
 //! D14: only the bits 0 and 1 of the LLI are read. C puts the bits 0x40 and 0x80 of a decoder
 //! into the saved rover LLI by the OR of line 719 (`src/rtkpos.c`), and only in a forward run
 //! (693, 698). RINEX input is equal, because the C reader keeps only the bits 0 and 1
-//! (`src/rinex.c:834`). The full text is in the module `slip`.
+//! (`src/rinex.c:834`). The full text is in the source file `rtk/slip.rs`.
 //!
-//! D19: when the navigation data has no record of a GLONASS satellite, C takes its channel
-//! from the observation header line `GLONASS SLOT / FRQ #` (`src/rtkcmn.c:780-782`,
-//! `src/rinex.c:490-497`); the port holds no such table and gives no carrier frequency then.
-//! Such a satellite has no position, so it gives no residual (C `src/rtkpos.c:1053`); with an
-//! elevation mask above 0 it is not a common satellite (its base elevation stays 0, lines
-//! 1996 and 475). With a mask of 0 or below, C can add a phase bias state for it that the
-//! port does not add; that state has no double difference.
+//! D19: for a GLONASS satellite with no ephemeris record, C takes the channel from an observation
+//! header line `GLONASS SLOT / FRQ #` that lists the satellite (`src/rtkcmn.c:780-782`,
+//! `src/rinex.c:490-497`). The port keeps no such table, so a G1 or G2 code of that satellite has
+//! no frequency. With broadcast ephemeris the satellite has no position and no residual
+//! (`src/rtkpos.c:1053`). With an elevation mask of 0 or below it is still a common satellite (base
+//! elevation 0, lines 1996 and 475); then C adds a phase bias state for it (918-920), and from the
+//! next epoch on that state is part of the offset that `udbias` adds to every phase bias of the
+//! frequency (906-915). In a double difference of two GLONASS satellites with different channels
+//! the offset does not cancel (1320), so the float position can differ.
 
 use crate::error::Error;
 use crate::sat::{Satellite, System};
