@@ -8,12 +8,11 @@
 //! cycle slips (the module `slip`), adds the process noise to the phase biases, resets
 //! them after a slip, an outlier or an outage, corrects the common offset of the biases
 //! and starts the biases of new satellites. [`update_states`] calls them in the C order, with
-//! the troposphere update of `atmosphere` (C `udtrop`) between them when the troposphere is
-//! estimated.
+//! the ionosphere update (C `udion`) and the troposphere update (C `udtrop`) of `atmosphere`
+//! between them when the ionosphere or the troposphere is estimated.
 //!
 //! Not ported here, with its owner: the fixed mode (`src/rtkpos.c:491-494`) and the moving
-//! base, out of milestone 1; the estimated ionosphere (`udion`, `src/rtkpos.c:943-945`),
-//! task S4-8b (RR-80), and the ionosphere-free combination in `udbias`
+//! base, out of milestone 1; the ionosphere-free combination in `udbias`
 //! (`src/rtkpos.c:865-868` and `891-905`), task S4-8c (RR-81); the receiver bias of GLONASS
 //! (`udrcvbias`, `src/rtkpos.c:952-954`), the instantaneous ambiguity resolution and
 //! `icbias` (`src/rtkpos.c:846-848`, `873-875`), slice S5.
@@ -35,13 +34,13 @@
 //!   The other entries are sums of one term `1*P` and terms `0*P` in C, equal to the input
 //!   for a finite `P`.
 
-use super::atmosphere::update_troposphere;
+use super::atmosphere::{update_ionosphere, update_troposphere};
 use super::slip::{
     LLI_HALFC, LLI_SLIP, detect_code_change, detect_doppler, detect_geometry_free,
     detect_loss_of_lock, single_difference, slot_frequency, track_for, used_frequencies,
 };
 use super::state::{ObsRecord, StateKey, States, Tracks};
-use super::{RtkEvent, RtkMode, RtkOptions, RtkTroposphere};
+use super::{RtkEvent, RtkIonosphere, RtkMode, RtkOptions, RtkTroposphere};
 use crate::consts::{CLIGHT, RE_WGS84};
 use crate::coord::{covariance_to_ecef, ecef_to_geodetic, norm, sum_products};
 use crate::ephemeris::Navigation;
@@ -82,6 +81,8 @@ pub(super) struct TimeUpdate<'a> {
     pub(super) tt: f64,
     /// The single point solution of the rover, position then velocity (ECEF). C: `sol.rr`.
     pub(super) solution: &'a [f64; 6],
+    /// The base position (ECEF). C: `rtk->rb`.
+    pub(super) base_position: &'a [f64; 3],
     /// The observation records of the rover and the base. C: `obs`.
     pub(super) obs: &'a [ObsRecord],
     /// The index in `obs` of the rover record of each common satellite. C: `iu`.
@@ -95,6 +96,14 @@ pub(super) struct TimeUpdate<'a> {
     pub(super) options: &'a RtkOptions,
 }
 
+impl TimeUpdate<'_> {
+    /// The satellites of the common satellites: the satellite of the rover record of each, in
+    /// order. C: the list `sat` of `udstate` (`src/rtkpos.c:930-950`).
+    pub(super) fn satellites(&self) -> Vec<Satellite> {
+        self.rover.iter().map(|&u| self.obs[u].satellite).collect()
+    }
+}
+
 /// The key of the phase bias of a frequency and a satellite. C: `IB(s,f)`,
 /// `src/rtkpos.c:92`.
 fn bias_key(frequency: usize, satellite: Satellite) -> StateKey {
@@ -104,6 +113,19 @@ fn bias_key(frequency: usize, satellite: Satellite) -> StateKey {
 /// The position states. C: `rtk->x[0..2]`.
 pub(super) fn position(states: &States) -> [f64; 3] {
     [0, 1, 2].map(|i| states.value(StateKey::Position(i)))
+}
+
+/// The length of the baseline from the position states to the base position (m). C:
+/// `baseline`, `src/rtkpos.c:449-454`.
+pub(super) fn baseline_length(states: &States, base_position: &[f64; 3]) -> f64 {
+    let mut diff = [0.0; 3];
+    for (out, (x, rb)) in diff
+        .iter_mut()
+        .zip(position(states).iter().zip(base_position))
+    {
+        *out = x - rb; // 451
+    }
+    norm(&diff) // 453
 }
 
 /// Sets the position from the single point solution. C: `initx(...,sol.rr[i],VAR_POS,i)`
@@ -295,7 +317,7 @@ pub(super) fn update_biases(
         .zip(input.base)
         .map(|(u, r)| (&input.obs[*u], &input.obs[*r]))
         .collect();
-    let satellites: Vec<Satellite> = pairs.iter().map(|(rover, _)| rover.satellite).collect();
+    let satellites = input.satellites();
     // clear the cycle slips, 813-816 (`opt.nf`, 815)
     for satellite in &satellites {
         let track = track_for(tracks, *satellite, options);
@@ -410,8 +432,9 @@ pub(super) fn update_biases(
 }
 
 /// Time update of the states. C: `udstate` (`src/rtkpos.c:930-959`): the position, then,
-/// with an estimated troposphere, the troposphere (947-949), then the phase biases
-/// (`mode>PMODE_DGPS` always holds in the RTK engine, 956).
+/// with an estimated ionosphere, the ionosphere (943-945), then, with an estimated
+/// troposphere, the troposphere (947-949), then the phase biases (`mode>PMODE_DGPS` always
+/// holds in the RTK engine, 956).
 pub(super) fn update_states(
     states: &mut States,
     tracks: &mut Tracks,
@@ -420,10 +443,21 @@ pub(super) fn update_states(
 ) {
     // temporal update of the position, velocity and acceleration, 936-939
     update_position(states, input.tt, input.solution, input.options, events);
-    // the update of the ionosphere (`udion`, 943-945) is task S4-8b (RR-80); the update of the
-    // troposphere (`udtrop`, 947-949). C computes `bl` at 942 for `udion` only: `udtrop` does
-    // not read it (603). The update of the receiver bias of GLONASS (`udrcvbias`, 952-954) is
-    // S5.
+    // the update of the ionosphere (`udion`, 943-945) with the baseline `bl` of 942, which
+    // C computes after `udpos` from the position states and the base position; then the
+    // update of the troposphere (`udtrop`, 947-949), which does not read `bl` (603). The
+    // update of the receiver bias of GLONASS (`udrcvbias`, 952-954) is S5.
+    if input.options.ionosphere == RtkIonosphere::Estimate {
+        let baseline = baseline_length(states, input.base_position);
+        update_ionosphere(
+            states,
+            tracks,
+            &input.satellites(),
+            input.tt,
+            baseline,
+            input.options,
+        );
+    }
     if input.options.troposphere != RtkTroposphere::Model {
         update_troposphere(states, input.tt, input.options);
     }
@@ -456,6 +490,8 @@ mod tests {
 
     /// A rover position with a norm above half of the earth radius.
     const START: [f64; 6] = [4.0e6, 3.0e6, 2.0e6, 1.0, 2.0, 3.0];
+    /// A base position that is not `START` and not the origin (m).
+    const BASE: [f64; 3] = [4.0e6 + 100.0, 3.0e6 - 200.0, 2.0e6 + 50.0];
 
     /// The value and variance of the state `i` after the first set (497-503): the position
     /// with `VAR_POS`, the velocity with `VAR_VEL`, the acceleration 1E-6 with `VAR_ACC`.
@@ -923,6 +959,7 @@ mod tests {
             let input = TimeUpdate {
                 tt,
                 solution: &START,
+                base_position: &BASE,
                 obs: &obs,
                 rover: &rover,
                 base: &base,
@@ -1178,6 +1215,7 @@ mod tests {
         let input = TimeUpdate {
             tt: 0.0,
             solution: &START,
+            base_position: &BASE,
             obs: &obs,
             rover: &[0],
             base: &[1],
@@ -1209,6 +1247,7 @@ mod tests {
             let input = TimeUpdate {
                 tt: 0.0,
                 solution: &START,
+                base_position: &BASE,
                 obs: &obs,
                 rover: &[0],
                 base: &[1],
@@ -1243,5 +1282,57 @@ mod tests {
         // the position block and the bias are made as without the troposphere
         assert!((0..9).all(|k| states.contains(pos(k))));
         assert!(states.contains(StateKey::Bias(1, r1.satellite)));
+    }
+
+    /// RR-80, rule R4, 938-945: with `Estimate` the first call of `update_states` runs `udpos`,
+    /// then `udion`: the common satellite gets the value 1E-6 and the variance
+    /// `SQR(std[1]*bl/1E4)`, `bl` being the norm of the position after `udpos` minus the base
+    /// position (942); then `udbias`. The keys are in the C index order. With `Off` no
+    /// ionosphere key is held.
+    #[test]
+    fn update_states_starts_the_ionosphere_only_with_an_estimate() {
+        let (r1, b1) = pair(1);
+        let obs = [r1.clone(), b1.clone()];
+        let nav = nav();
+        let run = |ionosphere: RtkIonosphere| {
+            let mut s = Setup::new();
+            s.options.ionosphere = ionosphere;
+            let input = TimeUpdate {
+                tt: 0.0,
+                solution: &START,
+                base_position: &BASE,
+                obs: &obs,
+                rover: &[0],
+                base: &[1],
+                nav: &nav,
+                options: &s.options,
+            };
+            update_states(&mut s.states, &mut s.tracks, &input, &mut s.events);
+            s.states
+        };
+        let states = run(RtkIonosphere::Estimate);
+        let ionosphere = StateKey::Ionosphere(r1.satellite);
+        let mut expected: Vec<StateKey> = (0..9).map(pos).collect();
+        expected.extend([
+            ionosphere,
+            StateKey::Bias(0, r1.satellite),
+            StateKey::Bias(1, r1.satellite),
+        ]);
+        assert_eq!(states.keys(), expected);
+        // 942: `baseline` of the position after `udpos` (the single point solution) and `rb`
+        let diff: [f64; 3] = core::array::from_fn(|k| START[k] - BASE[k]);
+        let bl = norm(&diff);
+        assert_eq!(states.value(ionosphere), 1e-6);
+        assert_eq!(
+            states.variance(ionosphere),
+            (0.03 * bl / 1E4) * (0.03 * bl / 1E4)
+        );
+        let states = run(RtkIonosphere::Off);
+        assert!(
+            !states
+                .keys()
+                .iter()
+                .any(|key| matches!(key, StateKey::Ionosphere(_)))
+        );
     }
 }

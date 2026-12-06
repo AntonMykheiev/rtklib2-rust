@@ -31,7 +31,6 @@ pub(crate) enum StateKey {
     /// Position 0 to 2, velocity 3 to 5, acceleration 6 to 8 (ECEF).
     Position(usize),
     /// Ionosphere delay of a satellite.
-    #[allow(dead_code, reason = "made by RR-80 (estimated ionosphere, C `udion`)")]
     Ionosphere(Satellite),
     /// Troposphere of a receiver: zenith wet delay (0) and the two gradients (1, 2).
     Troposphere(Receiver, usize),

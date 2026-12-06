@@ -24,8 +24,9 @@
 //!
 //! * `state`: the store of the states (C `rtk->x`, `rtk->P`), the satellite tracks (C
 //!   `rtk->ssat`) and the observation records;
-//! * `atmosphere`: the estimated troposphere: the time update of its states, the delay of a
-//!   satellite and the terms of the double differences (C `udtrop`, `prectrop`, `ddres`);
+//! * `atmosphere`: the estimated troposphere and ionosphere: the time update of their
+//!   states, the delay of a satellite and the terms of the double differences (C `udtrop`,
+//!   `prectrop`, `udion`, `ionmapf`, `ddres`);
 //! * `filter`: the measurement update of the states (C `filter`);
 //! * `residuals`: the zero-difference residuals, the common satellites and the double
 //!   differences (C `zdres`, `selsat`, `ddres`);
@@ -141,9 +142,9 @@ const DEFAULT_ACCELERATION_VARIANCE_LIMIT: f64 = 0.25; // C: `thresar[1]`, `src/
 /// observation and navigation files; this crate does no input or output.
 ///
 /// In this version the engine takes the Saastamoinen model or the estimated troposphere
-/// (zenith wet delay, with or without gradients), no ionosphere state or ionosphere-free
-/// combination, no baseline constraint and no base interpolation: [`Rtk::new`] rejects the
-/// options that ask for more (see there).
+/// (zenith wet delay, with or without gradients), the estimated ionosphere (one state for
+/// each satellite), no ionosphere-free combination, no baseline constraint and no base
+/// interpolation: [`Rtk::new`] rejects the options that ask for more (see there).
 ///
 /// ```
 /// use rtklib2_core::Error;
@@ -198,14 +199,14 @@ impl Rtk {
     /// Gives [`Error::InvalidOptions`] when an option is not valid (the number of frequencies is
     /// not 1 to 4, the number of iterations is 0, a number is not finite or is negative where
     /// it must not be), and for the options that this version does not handle yet:
-    /// `ionosphere` is not [`RtkIonosphere::Off`] (an estimated ionosphere, task RR-80, or the
-    /// ionosphere-free combination, task RR-81), `baseline` is set (the baseline length
-    /// constraint, task RR-71) or `interpolate_base` is true (task RR-71). The troposphere
-    /// options [`RtkTroposphere::Estimate`] and [`RtkTroposphere::EstimateGradient`] are
-    /// accepted.
+    /// `ionosphere` is [`RtkIonosphere::IonoFree`] (the ionosphere-free combination, task
+    /// RR-81), `baseline` is set (the baseline length constraint, task RR-71) or
+    /// `interpolate_base` is true (task RR-71). The ionosphere option
+    /// [`RtkIonosphere::Estimate`] and the troposphere options [`RtkTroposphere::Estimate`] and
+    /// [`RtkTroposphere::EstimateGradient`] are accepted.
     pub fn new(options: RtkOptions) -> Result<Rtk, Error> {
         options.validate()?;
-        if options.ionosphere != RtkIonosphere::Off
+        if options.ionosphere == RtkIonosphere::IonoFree
             || options.baseline.is_some()
             || options.interpolate_base
         {
@@ -324,7 +325,8 @@ impl Rtk {
     /// [`SatelliteStatus::spp_valid`] (`src/rtkpos.c:308`); this list has all of them. Each
     /// entry has one status for each frequency in use: [`RtkOptions::frequencies`], or 1 with
     /// the ionosphere-free combination (C `NF`, `src/rtkpos.c:79`, used at 225 and 229).
-    /// The ionosphere is `None` in this version (task RR-80).
+    /// The ionosphere is the value of the state of the satellite, `None` when it is 0.0 or the
+    /// state is not held (C prints `x[II]`, `$ION`, `src/rtkpos.c:282`).
     pub fn satellites(&self) -> Vec<SatelliteStatus> {
         let count = used_frequencies(&self.options);
         self.tracks
@@ -354,7 +356,7 @@ impl Rtk {
                     azimuth: track.azel.map(|azel| azel[0]),
                     elevation: track.azel.map(|azel| azel[1]),
                     frequencies,
-                    ionosphere: None,
+                    ionosphere: nonzero(self.states.value(StateKey::Ionosphere(satellite))), // $ION 282
                 }
             })
             .collect()
@@ -1244,9 +1246,8 @@ mod tests {
     }
 
     /// `Rtk::new` takes the default options, rejects invalid options, and rejects each option
-    /// that a later task of the slice lifts (RR-80 and RR-81: the estimated ionosphere and
-    /// the ionosphere-free combination; RR-71: the baseline constraint and the base
-    /// interpolation).
+    /// that a later task of the slice lifts (RR-81: the ionosphere-free combination; RR-71: the
+    /// baseline constraint and the base interpolation).
     #[test]
     fn new_accepts_the_default_and_rejects_the_options_of_later_tasks() {
         assert!(Rtk::new(RtkOptions::default()).is_ok());
@@ -1256,7 +1257,6 @@ mod tests {
             assert_eq!(Rtk::new(options).unwrap_err(), Error::InvalidOptions);
         };
         rejected(&|o| o.ionosphere = RtkIonosphere::IonoFree);
-        rejected(&|o| o.ionosphere = RtkIonosphere::Estimate);
         rejected(&|o| o.baseline = Some(BaselineConstraint::new(10.0, 0.1)));
         rejected(&|o| o.interpolate_base = true);
         rejected(&|o| o.frequencies = 0); // `validate` runs first
@@ -1275,6 +1275,17 @@ mod tests {
         }
     }
 
+    /// RR-80, rule R1: `Rtk::new` takes the estimated ionosphere. C `rtkinit`
+    /// (`src/rtkpos.c:2241-2273`) takes every `ionoopt`.
+    #[test]
+    fn new_accepts_the_estimated_ionosphere() {
+        let options = RtkOptions {
+            ionosphere: RtkIonosphere::Estimate,
+            ..RtkOptions::default()
+        };
+        assert!(Rtk::new(options).is_ok());
+    }
+
     /// `Rtk::options` gives the options of `new`.
     #[test]
     fn options_gives_the_options_of_new() {
@@ -1289,6 +1300,24 @@ mod tests {
 
     fn gps(prn: u8) -> Satellite {
         Satellite::new(System::Gps, prn).unwrap()
+    }
+
+    /// RR-80, rule R6, C 282: `satellites()` gives the state `Ionosphere` of a satellite as
+    /// `Some`; a state set to 0.0 with `set_zero` and a track without the state give `None`.
+    #[test]
+    fn satellites_gives_the_ionosphere_state() {
+        let mut rtk = Rtk::new(RtkOptions::default()).unwrap();
+        let (outage, lock) = (rtk.options.max_outage, rtk.options.min_lock);
+        let (g05, g06, g07) = (gps(5), gps(6), gps(7));
+        for satellite in [g05, g06, g07] {
+            rtk.tracks.track_mut(satellite, 1, outage, lock);
+        }
+        rtk.states.init(StateKey::Ionosphere(g05), 0.00390625, 0.25);
+        rtk.states.init(StateKey::Ionosphere(g06), 0.5, 0.25);
+        rtk.states.set_zero(StateKey::Ionosphere(g06));
+        let views = rtk.satellites();
+        let values: Vec<Option<f64>> = views.iter().map(|v| v.ionosphere).collect();
+        assert_eq!(values, [Some(0.00390625), None, None]);
     }
 
     /// RR-75, `satellites()`: each field is the one that C `$SAT` prints (`src/rtkpos.c:306-317`

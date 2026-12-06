@@ -1,21 +1,28 @@
 // Derived from RTKLIB-EX (commit 62d4677), Copyright (c) 2007-2020, T. Takasu. BSD 2-Clause license, see LICENSE.
 
-//! The estimated troposphere of the RTK engine: the time update of its states, the delay of
-//! a satellite with the coefficients of the states, and the terms of the double differences.
-//! C: `udtrop` (`src/rtkpos.c:601-628`), `prectrop` (`1158-1181`) and the troposphere terms
-//! of `ddres` (`1245-1248` and `1304-1312`).
+//! The estimated troposphere and ionosphere of the RTK engine: the time update of their
+//! states, the delay of a satellite with the coefficients of the states, and the terms of the
+//! double differences. C: `udtrop` (`src/rtkpos.c:601-628`), `prectrop` (`1158-1181`), the
+//! troposphere terms of `ddres` (`1245-1248` and `1304-1312`), `udion` (`571-599`), the
+//! mapping function `ionmapf` and the ionosphere terms of `ddres` (`1241-1244` and
+//! `1294-1303`).
+//!
+//! The ionosphere has one state for each satellite, the slant delay of the first frequency
+//! (`StateKey::Ionosphere`); a state that is not held has the value 0.0.
 //!
 //! The states of a receiver are the zenith wet delay (key index 0) and, with
 //! [`RtkTroposphere::EstimateGradient`], the north and east gradients (1 and 2). With
 //! [`RtkTroposphere::Estimate`] there are no gradient states, as C has `NT` 2 then
 //! (`src/rtkpos.c:82`); the value of a gradient that is not held is 0.0, as in C.
 
-use super::residuals::DoubleDifferenceInput;
-use super::state::{StateKey, States};
-use super::{Receiver, RtkOptions, RtkTroposphere};
-use crate::atmos::niell_mapping;
+use super::residuals::{BASELINE_UNIT, DoubleDifferenceInput};
+use super::state::{StateKey, States, Tracks};
+use super::{Receiver, RtkIonosphere, RtkOptions, RtkTroposphere};
+use crate::atmos::{ionospheric_mapping, niell_mapping};
+use crate::consts::FREQL1;
 use crate::coord::ecef_to_geodetic;
 use crate::math;
+use crate::sat::Satellite;
 use crate::time::Time;
 use alloc::vec::Vec;
 
@@ -29,10 +36,71 @@ const INITIAL_GRADIENT: f64 = 1E-6;
 /// Factor of the process noise of a gradient to that of the zenith wet delay. C: `0.3` in
 /// `SQR(rtk->opt.prn[2]*0.3)`, `src/rtkpos.c:623`.
 const GRADIENT_NOISE_FACTOR: f64 = 0.3;
+/// An ionosphere state is reset when both outage counters are above this value. C:
+/// `GAP_RESION`, `src/rtkpos.c:73`.
+const GAP_RESION: u32 = 120;
+/// Initial value of an ionosphere state (m). C: `initx(rtk,1E-6,...)`, `src/rtkpos.c:590`.
+const INITIAL_IONOSPHERE: f64 = 1E-6;
+/// The number of receivers whose mapping factors are averaged. C: the `/2.0` of
+/// `src/rtkpos.c:1243`.
+const MAPPING_MEAN_COUNT: f64 = 2.0;
 /// The key indices of the two gradients (north, east) of a receiver.
 const GRADIENT_INDICES: [usize; 2] = [1, 2];
 /// The receivers in the C order: rover, base (`i=0,1`, `src/rtkpos.c:608`).
 const RECEIVERS: [Receiver; 2] = [Receiver::Rover, Receiver::Base];
+
+/// The time update of the ionosphere states. C: `udion`, `src/rtkpos.c:571-599` (called from
+/// `udstate`, 943-945). `tt` is the time since the last epoch (s), `baseline` the baseline
+/// length (m) and `satellites` the common satellites.
+///
+/// First, a held state whose satellite has both outage counters above 120 gets the value
+/// 0.0 and keeps its variance (579-584). With 1 frequency the second counter stays 0, so
+/// no state is reset then, as in C. Then for each common satellite: a state with the value
+/// 0.0 is started with 1E-6 and the variance `(std*bl/1E4)^2` (588-590), else the process
+/// noise `(prn*bl/1E4*cos(el))^2*|tt|` is added to its variance (592-596). `el` is the
+/// elevation of the single point position of the satellite, 0.0 when it has none (594).
+pub(super) fn update_ionosphere(
+    states: &mut States,
+    tracks: &Tracks,
+    satellites: &[Satellite],
+    tt: f64,
+    baseline: f64,
+    options: &RtkOptions,
+) {
+    let held: Vec<Satellite> = states
+        .keys()
+        .iter()
+        .filter_map(|key| match key {
+            StateKey::Ionosphere(satellite) => Some(*satellite),
+            _ => None,
+        })
+        .collect();
+    for satellite in held {
+        let key = StateKey::Ionosphere(satellite);
+        let long_outage = tracks
+            .get(satellite)
+            .is_some_and(|t| t.outage[0] > GAP_RESION && t.outage[1] > GAP_RESION);
+        if states.value(key) != 0.0 && long_outage {
+            states.set_zero(key); // 583
+        }
+    }
+    for &satellite in satellites {
+        let key = StateKey::Ionosphere(satellite);
+        if states.value(key) == 0.0 {
+            // 590: SQR(std[1]*bl/1E4)
+            let std = options.ionosphere_std * baseline / BASELINE_UNIT;
+            states.init(key, INITIAL_IONOSPHERE, std * std);
+        } else {
+            let el = tracks
+                .get(satellite)
+                .and_then(|t| t.azel)
+                .map_or(0.0, |azel| azel[1]); // 594
+            // 596: SQR(prn[1]*bl/1E4*fact)*fabs(tt), `fact=cos(el)`
+            let noise = options.ionosphere_noise * baseline / BASELINE_UNIT * math::cos(el);
+            states.add_variance(key, (noise * noise) * tt.abs());
+        }
+    }
+}
 
 /// The delay of one satellite at one receiver and the coefficients of the states. C: the
 /// return value and `dtdx` of `prectrop`.
@@ -167,6 +235,60 @@ pub(super) fn troposphere_factors(input: &DoubleDifferenceInput) -> Vec<Troposph
         .collect()
 }
 
+/// The ionosphere mapping factor `im` of every common satellite (pair) of a call of
+/// `double_differences`: the mean of the factors at the rover and at the base. C: `ddres`,
+/// `src/rtkpos.c:1229` and `1241-1244`. The rover position is the one of the states of the
+/// pass. A record without look angles has the elevation 0.0 (the C array `azel` starts with
+/// zeros).
+///
+/// The list is empty unless the ionosphere is estimated: C makes the factors only then
+/// (1242).
+pub(super) fn ionosphere_factors(input: &DoubleDifferenceInput) -> Vec<f64> {
+    if input.options.ionosphere != RtkIonosphere::Estimate {
+        return Vec::new();
+    }
+    let rover_geodetic = ecef_to_geodetic(&super::update::position(input.states)); // 1229
+    let base_geodetic = ecef_to_geodetic(input.base_position); // 1229
+    let elevation = |look: Option<super::residuals::Look>| look.map_or(0.0, |l| l.elevation);
+    input
+        .pairs
+        .iter()
+        .map(|&(iu, ir)| {
+            let rover = ionospheric_mapping(
+                &rover_geodetic,
+                elevation(input.rover.get(iu).and_then(|zd| zd.look)),
+            );
+            let base = ionospheric_mapping(
+                &base_geodetic,
+                elevation(input.base.get(ir).and_then(|zd| zd.look)),
+            );
+            (rover + base) / MAPPING_MEAN_COUNT // 1243
+        })
+        .collect()
+}
+
+/// The ionosphere terms of one double difference of the satellites `i` and `j`. C: `ddres`,
+/// `src/rtkpos.c:1294-1303`. `im` are the mapping factors and `freq` the frequencies of the
+/// rover slot of the row. The sign is -1.0 for a code row and 1.0 for a phase row (1296,
+/// 1297). The residual `v` is reduced by the double difference of the delays (1298); the row
+/// `h` gets the coefficients of the two ionosphere states (1300, 1301).
+pub(super) fn add_ionosphere_terms(
+    (v, h): (&mut f64, &mut Vec<(StateKey, f64)>),
+    states: &States,
+    (sat_i, sat_j): (Satellite, Satellite),
+    (im_i, im_j): (f64, f64),
+    (freq_i, freq_j): (f64, f64),
+    code: bool,
+) {
+    let sign = if code { -1.0 } else { 1.0 };
+    let didx_i = sign * im_i * ((FREQL1 / freq_i) * (FREQL1 / freq_i)); // 1296
+    let didx_j = sign * im_j * ((FREQL1 / freq_j) * (FREQL1 / freq_j)); // 1297
+    *v -= didx_i * states.value(StateKey::Ionosphere(sat_i))
+        - didx_j * states.value(StateKey::Ionosphere(sat_j)); // 1298
+    h.push((StateKey::Ionosphere(sat_i), didx_i)); // 1300
+    h.push((StateKey::Ionosphere(sat_j), -didx_j)); // 1301
+}
+
 /// The troposphere terms of one double difference of the satellites `i` and `j`. C: `ddres`,
 /// `src/rtkpos.c:1304-1312`. The residual `v` is reduced by the double difference of the
 /// delays (1306); the row `h` gets the coefficients of the zenith wet delay and, with
@@ -197,6 +319,7 @@ pub(super) fn add_troposphere_terms(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::sat::System;
     use core::f64::consts::PI;
 
     // Expected values are worked out from the C lines of `src/rtkpos.c` at the reference
@@ -461,5 +584,108 @@ pub(super) mod tests {
             assert_eq!(delay, 0.0);
             assert_eq!(dtdx, [0.0; 3]);
         }
+    }
+
+    // ---- the ionosphere (RR-80) ----
+
+    /// The baseline of the tests (m): 0.03 * 2.5e4 / 1E4 is the start standard deviation.
+    const BASELINE: f64 = 2.5e4;
+
+    fn g(prn: u8) -> Satellite {
+        Satellite::new(System::Gps, prn).unwrap()
+    }
+
+    fn ion(satellite: Satellite) -> StateKey {
+        StateKey::Ionosphere(satellite)
+    }
+
+    /// R3, C 585-590: two common satellites without a state start with 1E-6 and
+    /// `SQR(std[1]*bl/1E4)` (`std[1]` is 0.03 by default); a held satellite that is not
+    /// in the list keeps its value and variance (no noise).
+    #[test]
+    fn udion_starts_the_state_of_each_common_satellite() {
+        let mut states = States::new();
+        states.init(ion(g(9)), 0.5, 0.25);
+        update_ionosphere(
+            &mut states,
+            &Tracks::new(),
+            &[g(1), g(2)],
+            30.0,
+            BASELINE,
+            &RtkOptions::default(),
+        );
+        for satellite in [g(1), g(2)] {
+            assert_eq!(states.value(ion(satellite)), 1E-6);
+            assert_eq!(
+                states.variance(ion(satellite)),
+                (0.03 * 2.5e4 / 1E4) * (0.03 * 2.5e4 / 1E4)
+            );
+        }
+        assert_eq!(states.value(ion(g(9))), 0.5);
+        assert_eq!(states.variance(ion(g(9))), 0.25);
+    }
+
+    /// R3, C 592-596: a held state gets `SQR(prn[1]*bl/1E4*cos(el))*fabs(tt)` (`prn[1]` is
+    /// 1e-3 by default) with `el` of the single point position of the satellite, 0.0 without
+    /// one; the values stay.
+    #[test]
+    fn udion_adds_the_noise_with_the_elevation_factor() {
+        let mut states = States::new();
+        let mut tracks = Tracks::new();
+        for satellite in [g(1), g(2)] {
+            states.init(ion(satellite), 0.5, 0.25);
+            tracks.track_mut(satellite, 2, 20, 0);
+        }
+        tracks.track_mut(g(1), 2, 20, 0).azel = Some([0.3, 0.5]);
+        update_ionosphere(
+            &mut states,
+            &tracks,
+            &[g(1), g(2)],
+            -30.0,
+            BASELINE,
+            &RtkOptions::default(),
+        );
+        let n1 = 1e-3 * 2.5e4 / 1E4 * math::cos(0.5);
+        let n2 = 1e-3 * 2.5e4 / 1E4 * math::cos(0.0);
+        assert_eq!(states.value(ion(g(1))), 0.5);
+        assert_eq!(states.value(ion(g(2))), 0.5);
+        assert_eq!(states.variance(ion(g(1))), 0.25 + (n1 * n1) * 30.0);
+        assert_eq!(states.variance(ion(g(2))), 0.25 + (n2 * n2) * 30.0);
+    }
+
+    /// R3, C 579-584 and 590: a held state is set to 0.0 (the variance stays) only when both
+    /// outage counters are above 120; with the satellite common it starts again in the same
+    /// call.
+    #[test]
+    fn udion_resets_a_state_only_after_both_outages() {
+        let reset = |outage: [u32; 4], common: &[Satellite]| {
+            let mut states = States::new();
+            let mut tracks = Tracks::new();
+            states.init(ion(g(1)), 0.5, 0.25);
+            tracks.track_mut(g(1), 2, 20, 0).outage = outage;
+            update_ionosphere(
+                &mut states,
+                &tracks,
+                common,
+                30.0,
+                BASELINE,
+                &RtkOptions::default(),
+            );
+            states
+        };
+        let states = reset([121, 121, 0, 0], &[]);
+        assert_eq!(states.value(ion(g(1))), 0.0);
+        assert_eq!(states.variance(ion(g(1))), 0.25);
+        // 120 is not above 120; one counter alone and 1 frequency (second counter 0) do not
+        // reset
+        for outage in [[121, 120, 0, 0], [120, 121, 0, 0], [500, 0, 0, 0]] {
+            let states = reset(outage, &[]);
+            assert_eq!(states.value(ion(g(1))), 0.5, "{outage:?}");
+            assert_eq!(states.variance(ion(g(1))), 0.25, "{outage:?}");
+        }
+        let states = reset([121, 121, 0, 0], &[g(1)]);
+        let start = 0.03 * 2.5e4 / 1E4;
+        assert_eq!(states.value(ion(g(1))), 1E-6);
+        assert_eq!(states.variance(ion(g(1))), start * start);
     }
 }
