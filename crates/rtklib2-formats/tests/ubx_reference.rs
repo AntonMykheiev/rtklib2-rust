@@ -18,7 +18,8 @@ use convbin::{NavValue, Q_VALUES, SppCounts, SppRule};
 use local_record::{
     LOCAL_FOLDER_PREFIX, LOCAL_RECORD, LocalRecord, RECORD_SYSTEM_ORDER, RECORD_SYSTEMS,
     ZEDF9P_20261205, ZEDF9P_20261205_COUNTS, data_set_files, local_file, read_local_record,
-    rinex2_nav_relative, rinex2_obs_relative, spp_gps_pos_relative, ubx_log_relative,
+    rinex2_gnav_relative, rinex2_nav_relative, rinex2_obs_relative, spp_gps_pos_relative,
+    ubx_log_relative,
 };
 use rtklib2_core::Error;
 use rtklib2_core::ephemeris::{GroupDelay, Navigation, ura_index};
@@ -26,6 +27,7 @@ use rtklib2_core::obs::ObsEpoch;
 use rtklib2_core::sat::System;
 use rtklib2_core::spp::{Solution, SppOptions};
 use rtklib2_core::time::Time;
+use rtklib2_formats::navmsg::NavEvent;
 use rtklib2_formats::rinex::{read_nav_file, read_obs_file};
 
 /// The first and the last GPS week of the clock window of section 10 of
@@ -442,6 +444,123 @@ fn local_navigation() {
             same_ion_value(b2, p6);
             same_ion_value(b3, p7);
         }
+    }
+}
+
+/// Factor from m to km of a position, velocity and acceleration: C writes them with `/1E3`
+/// (`src/rinex.c:2972-2986`).
+const M_TO_KM: f64 = 1E3;
+
+/// Checks one value of a GLONASS record: `|x - p| <= 0.51 * 10^(E-12)` as `same_nav_value`
+/// does (the fixed rule of 19147 of RR-13 with the printed-zero rule of RR-29). It has its
+/// own text and its own `#[track_caller]` line for each value that the caller names. The
+/// text holds no data.
+#[track_caller]
+fn same_gnav_value(x: f64, p: &NavValue) {
+    assert!(
+        convbin::nav_value_matches(x, p, convbin::NAV_DIGITS),
+        "G2 a value of the record"
+    );
+}
+
+/// Rules G0 to G2 (RR-30): the GLONASS ephemerides that the SFRBX decoder gives, against
+/// the 2.11 GLONASS navigation file of run 1 and against the record. The k-th GLONASS
+/// event of the log pairs with the k-th record of the file (D8 of RR-29): both make a
+/// record at each new ephemeris, from a fresh state, in log order, and version 2.11
+/// writes the GLONASS records to a file of their own (`src/convrnx.c:1100-1141`).
+///
+/// G0 is the premise of the time: C decodes an SFRBX frame before the first RAWX with
+/// `raw->time` 0 (the conversion pass starts with a new raw state, `src/convrnx.c:1370-1378`),
+/// and the day of a GLONASS record comes from that time (`src/rcvraw.c:961`). So no
+/// GLONASS event may come from such a frame.
+#[test]
+#[ignore = "local data (Q3)"]
+fn local_glonass_records() {
+    quiet_panics();
+    let folder = common::local_testdata_dir();
+    let record_file = local_file(&folder, LOCAL_RECORD);
+    let record = read_local_record(&record_file, ZEDF9P_20261205, &ZEDF9P_20261205_COUNTS);
+    let log_file = local_file(&folder, &ubx_log_relative(ZEDF9P_20261205));
+    let gnav_file = local_file(&folder, &rinex2_gnav_relative(ZEDF9P_20261205));
+    let log_bytes = std::fs::read(log_file);
+    assert!(log_bytes.is_ok(), "G0 the log can be read");
+    let log = convbin::decode_ubx_log(&log_bytes.unwrap_or_default());
+    let gnav = convbin::read_gnav_211(&gnav_file);
+    let events = log.glonass_ephemerides();
+
+    // G0 premise: the log has an epoch, and no GLONASS event comes from a frame before it.
+    assert!(!log.epochs.is_empty(), "G0 the log has no epoch");
+    let early_glonass = log
+        .nav
+        .iter()
+        .take(log.nav_before_first_epoch)
+        .any(|event| matches!(event, NavEvent::GlonassEphemeris(_)));
+    assert!(!early_glonass, "G0 a GLONASS event before the first epoch");
+
+    // G1 the number of records and of lines left, against the record and the log. The
+    // set must have records, so the loop below cannot pass on an empty set.
+    assert!(record.count("N07")[0] > 0, "G1 the file has no records");
+    assert!(
+        as_record_count(gnav.records.len()) == record.count("N07")[0],
+        "G1 the number of records"
+    );
+    assert!(
+        gnav.records.len() == events.len(),
+        "G1 the number of ephemeris events"
+    );
+    assert!(
+        as_record_count(gnav.lines_left) == record.count("N07")[1],
+        "G1 the lines left"
+    );
+
+    for (eph, rec) in events.iter().zip(&gnav.records) {
+        // G2 the slot and the time of ephemeris (UTC in the file, `src/rinex.c:2953-2958`).
+        assert!(eph.satellite.prn() == rec.prn, "G2 the slot of the record");
+        let toe = Time::from_calendar(rec.toc);
+        assert!(toe.is_ok(), "G2 the toe of the record is not a time");
+        let toe_utc = eph.toe.gps_to_utc();
+        let toe_difference = toe_utc - toe.unwrap_or(toe_utc);
+        assert!(
+            toe_difference.abs() <= convbin::print_bound(convbin::TOC_DECIMALS),
+            "G2 the toe"
+        );
+
+        // G2 the 15 values in the order of template (g), `src/rinex.c:2967-2987`.
+        let [
+            minus_taun,
+            gamn,
+            tof,
+            pos_x,
+            vel_x,
+            acc_x,
+            health,
+            pos_y,
+            vel_y,
+            acc_y,
+            channel,
+            pos_z,
+            vel_z,
+            acc_z,
+            age,
+        ] = rec.values.as_slice()
+        else {
+            panic!("G2 the record has 15 values");
+        };
+        same_gnav_value(-eph.taun, minus_taun);
+        same_gnav_value(eph.gamn, gamn);
+        same_gnav_value(convbin::gnav_tof_value(eph.tof), tof);
+        same_gnav_value(eph.position[0] / M_TO_KM, pos_x);
+        same_gnav_value(eph.velocity[0] / M_TO_KM, vel_x);
+        same_gnav_value(eph.acceleration[0] / M_TO_KM, acc_x);
+        same_gnav_value(f64::from(eph.svh & 1), health);
+        same_gnav_value(eph.position[1] / M_TO_KM, pos_y);
+        same_gnav_value(eph.velocity[1] / M_TO_KM, vel_y);
+        same_gnav_value(eph.acceleration[1] / M_TO_KM, acc_y);
+        same_gnav_value(f64::from(eph.channel), channel);
+        same_gnav_value(eph.position[2] / M_TO_KM, pos_z);
+        same_gnav_value(eph.velocity[2] / M_TO_KM, vel_z);
+        same_gnav_value(eph.acceleration[2] / M_TO_KM, acc_z);
+        same_gnav_value(f64::from(eph.age), age);
     }
 }
 

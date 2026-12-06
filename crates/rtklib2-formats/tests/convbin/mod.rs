@@ -60,7 +60,7 @@ use std::str::FromStr;
 use rtklib2_core::Error;
 use rtklib2_core::atmos::Klobuchar;
 use rtklib2_core::ephemeris::Navigation;
-use rtklib2_core::ephemeris::{Ephemeris, GroupDelay};
+use rtklib2_core::ephemeris::{Ephemeris, GlonassEphemeris, GroupDelay};
 use rtklib2_core::obs::{ObsEpoch, SatObs, SignalObs};
 use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::signal::Code;
@@ -140,6 +140,12 @@ pub struct UbxLog {
     pub epochs: Vec<ObsEpoch>,
     /// The navigation events of the SFRBX messages, in log order.
     pub nav: Vec<NavEvent>,
+    /// The number of the first events of `nav` that come from SFRBX frames before the
+    /// first epoch. C decodes such a frame with `raw->time` 0 (the conversion pass starts
+    /// with a new raw state, `src/convrnx.c:1370-1378`), and `decode_ubx_log` with the time
+    /// of the first epoch; a system whose C path reads `raw->time` (GLONASS,
+    /// `src/rcvraw.c:961`) needs a check that no event of it is among these.
+    pub nav_before_first_epoch: usize,
 }
 
 impl UbxLog {
@@ -151,6 +157,19 @@ impl UbxLog {
             .iter()
             .filter_map(|event| match event {
                 NavEvent::Ephemeris(eph) if eph.satellite.system() == System::Gps => Some(eph),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The GLONASS ephemerides of the log, in log order. Run 1 of section 10 writes them
+    /// to a file of their own, in the order of the events (`src/convrnx.c:1100-1141`),
+    /// and the k-th event pairs with the k-th record of that file.
+    pub fn glonass_ephemerides(&self) -> Vec<&GlonassEphemeris> {
+        self.nav
+            .iter()
+            .filter_map(|event| match event {
+                NavEvent::GlonassEphemeris(eph) => Some(eph),
                 _ => None,
             })
             .collect()
@@ -181,6 +200,7 @@ pub fn decode_ubx_log(bytes: &[u8]) -> UbxLog {
     let mut log = UbxLog {
         epochs: Vec::new(),
         nav: Vec::new(),
+        nav_before_first_epoch: 0,
     };
     let mut last_time: Option<Time> = None;
     let mut waiting: Vec<Sfrbx> = Vec::new();
@@ -193,6 +213,7 @@ pub fn decode_ubx_log(bytes: &[u8]) -> UbxLog {
                             log.nav.push(event);
                         }
                     }
+                    log.nav_before_first_epoch = log.nav.len();
                 }
                 last_time = Some(epoch.time);
                 log.epochs.push(epoch);
@@ -1214,18 +1235,7 @@ fn parse_record_line(line: &str, number: usize, count: usize) -> Result<Vec<NavV
 pub fn parse_nav_211(text: &str) -> Result<NavText, String> {
     let lines = split_lines(text)?;
     let header = parse_nav_header(&lines)?;
-    let body = &lines[header.end..];
-    let mut records = Vec::new();
-    for (record_index, record) in body.as_chunks::<NAV_RECORD_LINES>().0.iter().enumerate() {
-        let first_number = header.end + record_index * NAV_RECORD_LINES + 1;
-        let mut parsed = parse_record_line_1(record[0], first_number)?;
-        for (offset, line) in record.iter().enumerate().skip(1) {
-            let values =
-                parse_record_line(line, first_number + offset, NAV_VALUES_PER_LINE[offset])?;
-            parsed.values.extend(values);
-        }
-        records.push(parsed);
-    }
+    let (records, lines_left) = parse_nav_records(&lines, header.end, &NAV_VALUES_PER_LINE)?;
     let mut ion = header.alpha;
     ion.extend(header.beta);
     Ok(NavText {
@@ -1233,7 +1243,88 @@ pub fn parse_nav_211(text: &str) -> Result<NavText, String> {
         ion_beta_lines: header.beta_lines,
         ion,
         records,
-        lines_left: body.len() % NAV_RECORD_LINES,
+        lines_left,
+    })
+}
+
+/// Rules F4 and F5: the whole records of the body of a navigation file. A record has one
+/// line for each entry of `values_per_line` (3 values on line 1, a PRN and a time of
+/// clock before them). Returns the records and the number of body lines after the whole
+/// records. `header_end` is the index of the first body line; the error text names the
+/// line number.
+fn parse_nav_records(
+    lines: &[&str],
+    header_end: usize,
+    values_per_line: &[usize],
+) -> Result<(Vec<RecordText>, usize), String> {
+    let body = &lines[header_end..];
+    let record_lines = values_per_line.len();
+    let mut records = Vec::new();
+    for (record_index, record) in body.chunks_exact(record_lines).enumerate() {
+        let first_number = header_end + record_index * record_lines + 1;
+        let mut parsed = parse_record_line_1(record[0], first_number)?;
+        for (offset, line) in record.iter().enumerate().skip(1) {
+            let values = parse_record_line(line, first_number + offset, values_per_line[offset])?;
+            parsed.values.extend(values);
+        }
+        records.push(parsed);
+    }
+    Ok((records, body.len() % record_lines))
+}
+
+// ---------------------------------------------------------------------------------
+// The GLONASS navigation file of version 2.11 (task RR-30)
+// ---------------------------------------------------------------------------------
+
+/// Lines of a GLONASS record of version 2.11: line 1 and three lines of values
+/// (`src/rinex.c:2967-2987`; the fourth line of version 3.05 is not written for 2.11,
+/// `src/rinex.c:2989`).
+const GNAV_RECORD_LINES: usize = 4;
+/// Values on each line of such a record: 3 on line 1 (`-taun`, `gamn`, `tof`,
+/// `src/rinex.c:2967-2969`) and 4 on lines 2 to 4 (`src/rinex.c:2972-2987`).
+const GNAV_VALUES_PER_LINE: [usize; GNAV_RECORD_LINES] = [3, 4, 4, 4];
+/// Values of one such record.
+pub const GNAV_RECORD_VALUES: usize = 15;
+const _: () = {
+    let mut sum = 0;
+    let mut line = 0;
+    while line < GNAV_RECORD_LINES {
+        sum += GNAV_VALUES_PER_LINE[line];
+        line += 1;
+    }
+    assert!(sum == GNAV_RECORD_VALUES);
+};
+/// Seconds of a day, the literal `86400.0` of `src/rinex.c:2951`.
+pub const DAY_SECONDS: f64 = 86400.0;
+
+/// The parsed 2.11 GLONASS navigation file.
+pub struct GnavText {
+    /// The whole records of 4 lines. `RecordText::toc` holds the time of ephemeris in
+    /// UTC (`src/rinex.c:2953-2958`), `prn` the slot, `values` the 15 values in the order
+    /// of template (g): `-taun`, `gamn`, `tof`; position, velocity and acceleration of x
+    /// and `svh & 1`; the same of y and `frq`; the same of z and `age`.
+    pub records: Vec<RecordText>,
+    /// The body lines after the whole records: the number of body lines modulo 4.
+    pub lines_left: usize,
+}
+
+/// The value of `tof` on line 1 of a version 2 record: the time of day in UTC
+/// (`src/rinex.c:2950-2951`: `time2gpst(gpst2utc(geph->tof),NULL)`, then `fmod` of 86400).
+pub fn gnav_tof_value(tof: Time) -> f64 {
+    tof.gps_to_utc().to_gps_week().1 % DAY_SECONDS
+}
+
+/// Parses a RINEX 2.11 GLONASS navigation file as convbin writes it (template (g) of
+/// section 10 of `testdata/reference/commands.txt`; `src/rinex.c:2903-2931` and
+/// `src/rinex.c:2939-2987`), with the rules V1 and F3 to F5 of `parse_nav_211`. The file
+/// has no ION line, and the parser takes no other header line into account.
+pub fn parse_gnav_211(text: &str) -> Result<GnavText, String> {
+    let lines = split_lines(text)?;
+    let header = parse_nav_header(&lines)?;
+    let (records, lines_left) = parse_nav_records(&lines, header.end, &GNAV_VALUES_PER_LINE)?;
+    Ok(GnavText {
+        records,
+        lines_left,
     })
 }
 
@@ -1304,6 +1395,25 @@ pub fn read_nav_211(path: &Path) -> NavText {
             "F4" => rule_panic("navigation file", path, &error),
             "F5" => rule_panic("navigation file", path, &error),
             _ => rule_panic("navigation file", path, &error),
+        },
+    }
+}
+
+/// Reads and parses a 2.11 GLONASS navigation file. Panics as `read_nav_211` does, with
+/// the rule ids V1 and F3 to F5 on lines of their own.
+pub fn read_gnav_211(path: &Path) -> GnavText {
+    let bytes = read_bytes(path, "GLONASS navigation file");
+    let text = ascii_text(bytes, path, "GLONASS navigation file");
+    match parse_gnav_211(&text) {
+        Ok(parsed) => parsed,
+        // The rule id is the first word of the error text.
+        Err(error) => match error.split(' ').next().unwrap_or_default() {
+            "V1" => rule_panic("GLONASS navigation file", path, &error),
+            "F2" => rule_panic("GLONASS navigation file", path, &error),
+            "F3" => rule_panic("GLONASS navigation file", path, &error),
+            "F4" => rule_panic("GLONASS navigation file", path, &error),
+            "F5" => rule_panic("GLONASS navigation file", path, &error),
+            _ => rule_panic("GLONASS navigation file", path, &error),
         },
     }
 }
