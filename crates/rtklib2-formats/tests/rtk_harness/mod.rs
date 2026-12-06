@@ -477,8 +477,9 @@ pub fn assert_double_differences(
     );
     let (first, second) = rows.split_at(rows.len() / 2);
     let same = |rows: &[DoubleDifference], pass| rows.iter().all(|row| row.pass == pass);
-    assert!(
-        rows.len() % 2 == 0,
+    assert_eq!(
+        first.len(),
+        second.len(),
         "{context}epoch {index}: an odd number of rows"
     );
     assert!(
