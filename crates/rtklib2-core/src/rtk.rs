@@ -57,6 +57,8 @@ mod state;
 
 mod filter;
 
+mod residuals;
+
 mod slip;
 mod update;
 
