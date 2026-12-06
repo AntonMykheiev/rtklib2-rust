@@ -304,6 +304,9 @@ fn event_counts(events: &[RtkEvent], counts: &mut [usize; 5]) {
     }
 }
 
+/// A column of the comparison: its name and the difference of one line.
+type Column = (&'static str, fn(&PosDifference) -> f64);
+
 /// The index of the largest value of a column and the value.
 fn largest_at(
     differences: &[PosDifference],
@@ -347,19 +350,19 @@ fn rtk_gps_kin_agrees_with_the_c_program() {
         .zip(&lines)
         .filter_map(|(result, line)| result.as_ref().ok().map(|s| compare_pos_line(s, line)))
         .collect();
-    let columns: [(&str, Box<dyn Fn(&PosDifference) -> f64>); 10] = [
-        ("time", Box::new(|d| d.time)),
-        ("north", Box::new(|d| d.position[0])),
-        ("east", Box::new(|d| d.position[1])),
-        ("up", Box::new(|d| d.position[2])),
-        ("sdn", Box::new(|d| d.deviations[0])),
-        ("sde", Box::new(|d| d.deviations[1])),
-        ("sdu", Box::new(|d| d.deviations[2])),
-        ("sdne", Box::new(|d| d.deviations[3])),
-        ("sdeu", Box::new(|d| d.deviations[4])),
-        ("sdun", Box::new(|d| d.deviations[5])),
+    let columns: [Column; 10] = [
+        ("time", |d| d.time),
+        ("north", |d| d.position[0]),
+        ("east", |d| d.position[1]),
+        ("up", |d| d.position[2]),
+        ("sdn", |d| d.deviations[0]),
+        ("sde", |d| d.deviations[1]),
+        ("sdu", |d| d.deviations[2]),
+        ("sdne", |d| d.deviations[3]),
+        ("sdeu", |d| d.deviations[4]),
+        ("sdun", |d| d.deviations[5]),
     ];
-    for (name, column) in &columns {
+    for (name, column) in columns {
         let (index, value) = largest_at(&differences, column);
         println!("largest difference of {name}: {value:.3e} at epoch {index}");
     }

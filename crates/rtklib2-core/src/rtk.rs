@@ -176,10 +176,11 @@ impl Rtk {
     ///
     /// Gives [`Error::InvalidOptions`] when an option is not valid (the number of frequencies is
     /// not 1 to 4, the number of iterations is 0, a number is not finite or is negative where
-    /// it must not be), and for the options that this version does not handle yet: `ionosphere` is not [`RtkIonosphere::Off`] (estimated and
-    /// ionosphere-free ionosphere, task RR-70), `troposphere` is not [`RtkTroposphere::Model`]
-    /// (estimated troposphere, task RR-70), `baseline` is set (the baseline length
-    /// constraint, task RR-71) or `interpolate_base` is true (task RR-71).
+    /// it must not be), and for the options that this version does not handle yet:
+    /// `ionosphere` is not [`RtkIonosphere::Off`] (an estimated ionosphere or the
+    /// ionosphere-free combination, task RR-70), `troposphere` is not
+    /// [`RtkTroposphere::Model`] (an estimated troposphere, task RR-70), `baseline` is set (the
+    /// baseline length constraint, task RR-71) or `interpolate_base` is true (task RR-71).
     pub fn new(options: RtkOptions) -> Result<Rtk, Error> {
         options.validate()?;
         if options.ionosphere != RtkIonosphere::Off
@@ -222,9 +223,9 @@ impl Rtk {
     /// the C `ns`, `age` is the time difference of rover and base in s as a 32-bit value
     /// (the C `float`), `ratio` is `None` (there is no ambiguity resolution), and
     /// `velocity` is the filter velocity (without a clock drift) with dynamics, else the
-    /// single point velocity, else `None`. The covariance is the one of the filter. `time` is the
-    /// C `sol.time`: the observation time minus the clock bias of the single point position of this call when it converged, else
-    /// the observation time (`src/pntpos.c:441` and `663`). `clock_bias` and `time_offsets`
+    /// single point velocity, else `None`. The covariance is the one of the filter. `time` is
+    /// the C `sol.time`: the observation time minus the clock bias of the single point position
+    /// of this call when it converged, else the observation time (`src/pntpos.c:441` and `663`). `clock_bias` and `time_offsets`
     /// are those of the last single point position that converged, in this call or an earlier
     /// one (C `dtr`, `src/pntpos.c:442-448`).
     ///

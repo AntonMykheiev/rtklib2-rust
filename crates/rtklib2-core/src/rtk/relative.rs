@@ -145,7 +145,7 @@ fn prepare(epoch: &ObsEpoch, systems: &[System]) -> ObsEpoch {
     ObsEpoch {
         time: epoch.time,
         satellites,
-        code_selection: epoch.code_selection.clone(),
+        code_selection: epoch.code_selection,
     }
 }
 
