@@ -1139,3 +1139,50 @@ this epoch.
   The line level number is written first: trace writes "%d " and the text
   (src/trace.c lines 57 to 74). A failed epoch has no line in the .pos file (outsols,
   src/solution.c lines 1725 and 1745).
+
+12. RAIM and receiver velocity on the fault data set
+
+The working folder is the repository root. <bin>, <out> and the line ends are as in
+section 4. NAV is as in section 9. FAULT is the file of section 11:
+
+  NAV = testdata/rinex/STR100AUS_R_20263000000_01D_MN.rnx
+  FAULT = testdata/rinex/str1_raim_fault.rnx
+
+Date of the run: 2026-12-06. Platform: as section 3. Task RR-56.
+
+Run spp_raim_vel_fault
+  Purpose:    the fault file with RAIM on and the velocity output. It is the only C
+              evidence of the chain from a kept RAIM trial to the velocity.
+  Option file: testdata/reference/spp_raim_vel.conf, three lines (line ends LF, the same
+              column of = as in spp_raim.conf, section 11):
+                pos1-posopt5       =on
+                out-outvel         =on
+                out-timeform       =tow
+              One file holds both options, because each -k resets all options to the
+              defaults of the library and then loads the file (app/consapp/rnx2rtkp/
+              rnx2rtkp.c lines 118 to 124), so a run takes the options of one file only.
+  Command:    <bin>/rnx2rtkp -k testdata/reference/spp_raim_vel.conf -p 0 -sys G,R,E,J,C -o <out>/spp_raim_vel_fault.pos FAULT NAV
+  Stored:     testdata/reference/spp_raim_vel_fault.pos, 20 solution lines (28 lines with
+              the header).
+              SHA-256 f23d9a63be449143bee335eb6605572219409782eb574db2ec442f51d52f5c51
+  Not stored: <out>/spp_raim_vel_fault_events.pos (header lines only) and the trace (the
+              run writes none).
+  Difference to spp_raim_on_fault.pos: the first 132 characters of every solution line
+              (the 15 fields) are byte equal to the line of spp_raim_on_fault.pos, line by
+              line (checked: cut -c1-132 of the solution lines without CR, then cmp). The
+              header differs: the line "% program" says "RTKLIB ver.EX 2.5.1" (K12, section
+              9, run spp_vel_str1), the lines "% inp file" name the files as they were given,
+              and the column legend has the 9 names of the velocity columns at its end.
+  Fields:     24 fields in each solution line: the 15 fields and the 9 velocity columns, with
+              the templates, the units and the times of run spp_vel_str1 (section 9, the
+              list "The 15 fields of a solution line" and the list "Velocity columns").
+  Velocity 0: no line has vn=ve=vu=0, and no line has sdvn=0 (measured with awk on the
+              solution lines without CR).
+  Epochs 6 to 15 (00:02:30 to 00:07:00), the epochs of the RAIM trials of section 11:
+              pntpos calls estvel after raim_fde has kept a trial (src/pntpos.c lines 693
+              to 695, "if (stat) estvel(...)"). The kept trial is the one without G12:
+              raim_fde copies the vsat and the look angles of that trial to the records
+              (lines 523 to 528) and sets vsat[i]=0 for the record of G12 (line 534), and
+              resdop skips a record with !vsat[i] (line 565). So the velocity of these
+              epochs does not use G12. The 10 lines have a velocity (the 9 columns have
+              values), as the other 10 lines.
