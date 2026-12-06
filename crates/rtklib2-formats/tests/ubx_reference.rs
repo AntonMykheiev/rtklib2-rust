@@ -25,7 +25,7 @@ use rtklib2_core::Error;
 use rtklib2_core::ephemeris::{GroupDelay, Navigation, ura_index};
 use rtklib2_core::obs::ObsEpoch;
 use rtklib2_core::sat::System;
-use rtklib2_core::spp::{Solution, SppOptions};
+use rtklib2_core::spp::Solution;
 use rtklib2_core::time::Time;
 use rtklib2_formats::navmsg::NavEvent;
 use rtklib2_formats::rinex::{read_nav_file, read_obs_file};
@@ -603,15 +603,11 @@ fn check_spp_rules(results: &[Result<Solution, Error>], lines: &[PosLine], count
 }
 
 /// Runs one `Spp` over the epochs in order, with the options of run 3 of section 10 of
-/// `testdata/reference/commands.txt` (`rnx2rtkp -p 0 -sys G`, no `-k` file): the defaults
-/// of the library, which are the defaults of `prcopt_default` (`src/rtkcmn.c:204-212`),
-/// with the system GPS only (`app/consapp/rnx2rtkp/rnx2rtkp.c:141-154`). RAIM is not set:
-/// run 3 used no RAIM (the default is off), and a changed default fails the rule on the
-/// counts or the rule `Raim`.
+/// `testdata/reference/commands.txt` (`rnx2rtkp -p 0 -sys G`, no `-k` file), which are
+/// `convbin::gps_options`. A changed default fails the rule on the counts or the rule
+/// `Raim`.
 fn run_gps_spp(epochs: &[ObsEpoch], nav: &Navigation) -> Vec<Result<Solution, Error>> {
-    let mut options = SppOptions::default();
-    options.systems = vec![System::Gps];
-    convbin::run_spp(options, epochs, nav)
+    convbin::run_spp(convbin::gps_options(), epochs, nav)
 }
 
 /// Rules S0 to S3 (RR-29, comment 19323 and 19324, D13 to D15): the GPS single point

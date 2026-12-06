@@ -29,10 +29,12 @@
 //!   Later messages are decoded with the time of the last epoch. A decoder error counts in
 //!   `bad_messages`.
 //! * Every other frame is ignored.
+//! * A navigation result of a kind that this version does not know is ignored.
 //!
-//! The store keeps every record that it receives and never drops one: the group delay
-//! comes from the first record of a satellite that the store holds, so a drop would
-//! change a result. The store keeps every system, also when the options use GPS only.
+//! The store keeps every record that it receives, except a duplicate of a held record
+//! (the rule of [`Navigation::insert`]), and removes no record to save memory: the group
+//! delay comes from the first record of a satellite that the store holds, so a removal
+//! would change a result. The store keeps every system, also when the options use GPS only.
 //!
 //! The rules of the routing are those of the test oracle `decode_ubx_log` of the tests of
 //! `rtklib2-formats` (the input loop of the C program `convbin`), except the limit of the
@@ -46,10 +48,10 @@
 //! calls `rtkpos` (`src/rtksvr.c:727`). It writes a solution only when the status is not
 //! `SOLQ_NONE` (`src/rtksvr.c:730-738`). The store of the server keeps a current and a
 //! previous record of each satellite (`update_eph`, `src/rtksvr.c:188-199`) and copies
-//! the ionosphere parameters at each message (`update_ionutc`, `src/rtksvr.c:251`). The
-//! observations stay in the order of the receiver message. RAWX with week 0 gives no epoch
-//! (`src/rcv/ublox.c:403-406`); SFRBX goes to the decoder of its system
-//! (`src/rcv/ublox.c:1200-1217`).
+//! the ionosphere parameters at each message (`update_ionutc`, `src/rtksvr.c:251`).
+//! `update_obs` sorts the observations of each epoch by satellite (`sortobs`,
+//! `src/rtksvr.c:175`). RAWX with week 0 gives no epoch (`src/rcv/ublox.c:403-406`); SFRBX
+//! goes to the decoder of its system (`src/rcv/ublox.c:1200-1217`).
 //!
 //! Known differences from C `rtksvr`:
 //!
@@ -64,13 +66,19 @@
 //! * LD4 The group delay is the one of the first record received. C takes the one of the
 //!   current record (`gettgd`, `src/pntpos.c:89-92`).
 //! * LD5 There is no limit of `MAXOBS*2` observations (`src/rtksvr.c:715`).
-//! * LD6 There is an event for every epoch, also without a solution. C writes only
-//!   solutions (`src/rtksvr.c:730-738`).
+//! * LD6 There is an event for every epoch, also without a solution. C writes a solution
+//!   only when the status is not `SOLQ_NONE` (`src/rtksvr.c:730-738`), and a null
+//!   solution at most once a second when there is none (`src/rtksvr.c:744-748`).
 //! * LD7 The session does not set the computer clock (`timeset`, `src/rtksvr.c:733-734`).
+//! * LD8 The satellites stay in the order of the RAWX message. C sorts them
+//!   (`src/rtksvr.c:175`). The order can change the last bits of a solution and, with
+//!   RAIM, the trial that wins on an equal rms.
+//! * LD9 An epoch uses only the navigation data of the frames before it. C decodes all
+//!   bytes of one read first and then solves the epochs of that read
+//!   (`src/rtksvr.c:697`, `713-727`), so it also uses navigation data that came after
+//!   the epoch in the same read.
 //!
-//! Same as C `rtksvr`, different from `rnx2rtkp`: the inputs are not rounded, the
-//! satellites stay in message order (C post-processing sorts them, `sortobs`,
-//! `src/rtkcmn.c:3110`), and only the data received before an epoch is used.
+//! Same as C `rtksvr`, different from `rnx2rtkp`: the inputs are not rounded.
 //!
 //! An epoch that is earlier than the one before (a receiver reset) is solved as it comes,
 //! as C does (`src/rtksvr.c:715-727` has no time check).
@@ -114,7 +122,9 @@ pub const EARLY_SUBFRAME_LIMIT: usize = 1 << 8;
     reason = "an event is moved once to the caller; a Box would add one allocation per epoch"
 )]
 pub enum SessionEvent {
-    /// A new ephemeris record of this satellite went into the store.
+    /// The navigation decoder gave a new ephemeris record of this satellite. The store
+    /// adds it with the rule of [`Navigation::insert`] (GLONASS:
+    /// [`Navigation::insert_glonass`]): a duplicate of a held record is not added.
     Ephemeris {
         /// The satellite of the record.
         satellite: Satellite,
@@ -251,7 +261,7 @@ impl UbxSppSession {
     }
 
     /// Puts the result of a navigation decoder into the store (the one `match` on
-    /// [`NavEvent`] of the workspace outside the decoders).
+    /// [`NavEvent`] of the library outside the decoders).
     fn apply_nav_event(&mut self, event: NavEvent, out: &mut Vec<SessionEvent>) {
         match event {
             NavEvent::Ephemeris(ephemeris) => {
@@ -392,10 +402,11 @@ mod tests {
         vec![epoch_event(t1()), epoch_event(t1() + 1.0)]
     }
 
-    /// C1 and C2: the epochs follow the store, and the store holds the records given. Expected values: a second loop with a new `Spp`
-    /// and `Navigation::new` of the records given before each epoch (rule of
-    /// `Navigation::insert`, doc of `ephemeris.rs`: a chain of `insert` calls gives the
-    /// list of `new`), on the public files `07590920.05o` and `07590920.05n`.
+    /// C1 and C2: the epochs follow the store, and the store holds the records given.
+    /// Expected values: a second loop with a new `Spp` and `Navigation::new` of the records
+    /// given before each epoch (rule of `Navigation::insert`, doc of `ephemeris.rs`: a chain
+    /// of `insert` calls gives the list of `new`), on the public files `07590920.05o` and
+    /// `07590920.05n`.
     #[test]
     fn c1_c2_epochs_and_store_follow_the_records() {
         let obs = read_obs_file(testdata("07590920.05o")).unwrap();

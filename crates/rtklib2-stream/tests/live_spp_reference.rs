@@ -10,8 +10,9 @@
 //! has a line of its own. No type of this file derives `Debug`.
 //!
 //! The oracle is the chain of the tests of `rtklib2-formats`: `decode_ubx_log`, the store
-//! `Navigation::new` of all records of the log with the last Klobuchar values, and
-//! `run_spp` with the same options. The oracle is not the `.pos` file of `rnx2rtkp`: the
+//! `Navigation::new` of the Kepler records (`NavEvent::Ephemeris`) of the log with the last
+//! Klobuchar values and `Navigation::insert_glonass` of the GLONASS records, and `run_spp`
+//! with the same options. The oracle is not the `.pos` file of `rnx2rtkp`: the
 //! 2.11 files round their values. The link to the C program is the test `local_spp` of
 //! `tests/ubx_reference.rs` of `rtklib2-formats`.
 
@@ -39,10 +40,14 @@ use rtklib2_stream::session::{SessionEvent, SessionStats, UbxSppSession};
 /// `untested`; one constant for the rules C8 and L5). The two runs differ only in the
 /// start position of the iteration. The last step of the iteration is below 1e-4 m
 /// (`CONVERGENCE_LIMIT` of `spp.rs`). The step after it would be smaller by about the
-/// ratio of the residuals to the distance of a satellite, which is far below 0.01, so two
-/// runs that end near the same point differ by much less than 1e-6 m, plus the rounding of
-/// a coordinate of 6.4e6 m in f64 (about 1e-9 m). This is a sketch, not a proof; the rule
-/// C8 checks it on public data.
+/// ratio of the residuals to the distance of a satellite, which is far below 0.01. Each
+/// iteration also takes the elevation mask, the weights, the troposphere and the
+/// ionosphere at the current position (about 1e-4 of the troposphere delay per m of
+/// height), and these changes with the position set the size of the next step too, but
+/// they stay far below 0.01. So two runs that end near the same point differ by much less
+/// than 1e-6 m, plus the rounding of a coordinate of 6.4e6 m in f64 (about 1e-9 m). This is
+/// a sketch, not a proof. The rule C8 checks two starts only: (0, 0, 0) and the converged
+/// position of the epoch before, on public data.
 const LIVE_POSITION_BOUND: f64 = 1e-6;
 
 /// The piece sizes of the epic RR-13 for the byte stream: 1, 7, 10 * 10 and 1 << 12 bytes.
@@ -84,8 +89,9 @@ fn same_result(live: &Result<Solution, Error>, expected: &Result<Solution, Error
 /// with the full stored navigation file: a new `Spp` that solves only epoch k, and a new
 /// `Spp` that solves epoch k-1 and then epoch k, agree (`same_result`). This is the basis
 /// of L5: the session starts each epoch where the last epoch ended, the oracle run starts
-/// them in another way. The test proves the agreement within the bound for these files,
-/// not for every input.
+/// them in another way. Only a pair where both epochs give `Ok` counts, because after an
+/// epoch with an error the second `Spp` still starts at (0, 0, 0). The test proves the
+/// agreement within the bound for these files, not for every input.
 #[test]
 fn start_position_does_not_change_the_result() {
     let epochs = read_obs_file(common::testdata("rinex/07590920.05o"))
@@ -98,31 +104,27 @@ fn start_position_does_not_change_the_result() {
     for pair in epochs.windows(2) {
         let alone = Spp::new(SppOptions::default()).solve(&pair[1], &nav);
         let mut after_previous = Spp::new(SppOptions::default());
-        let _ = after_previous.solve(&pair[0], &nav);
+        let previous = after_previous.solve(&pair[0], &nav);
         let chained = after_previous.solve(&pair[1], &nav);
         same_result(&alone, &chained);
-        if alone.is_ok() {
+        if previous.is_ok() && alone.is_ok() {
             pairs_ok += 1;
         }
     }
-    assert!(pairs_ok >= 1, "C8 at least one pair of epochs gives Ok");
+    assert!(
+        pairs_ok >= 1,
+        "C8 at least one pair where both epochs give Ok"
+    );
 }
 
 /// What the local tests need, read once (premises L0).
 struct LocalLog {
     bytes: Vec<u8>,
     log: UbxLog,
-    /// The store of the oracle: all records of the log, the last Klobuchar values.
+    /// The store of the oracle: the Kepler records and the GLONASS records of the log, the
+    /// last Klobuchar values.
     full: Navigation,
     options: SppOptions,
-}
-
-/// The options of D14: the defaults of the library with GPS only, as `run_gps_spp` of
-/// `tests/ubx_reference.rs`.
-fn gps_options() -> SppOptions {
-    let mut options = SppOptions::default();
-    options.systems = vec![System::Gps];
-    options
 }
 
 /// Reads the log and runs the oracle (rule L0, and the set-up causes).
@@ -155,12 +157,15 @@ fn read_local_log() -> LocalLog {
             _ => None,
         })
         .collect();
-    let full = Navigation::new(records, log.last_klobuchar().copied());
+    let mut full = Navigation::new(records, log.last_klobuchar().copied());
+    for glonass in log.glonass_ephemerides() {
+        full.insert_glonass(glonass.clone());
+    }
     LocalLog {
         bytes,
         log,
         full,
-        options: gps_options(),
+        options: convbin::gps_options(),
     }
 }
 
@@ -259,8 +264,11 @@ fn epoch_events(events: &[SessionEvent]) -> Vec<(Time, &Result<Solution, Error>)
 ///
 /// * L1 the `Epoch` events come in the order and with the times of the epochs of the
 ///   oracle;
-/// * L2 after the log the store of the session equals the full store, and the numbers of
-///   `Ephemeris` and `Klobuchar` events equal those of the oracle;
+/// * L2 after the log the Kepler records (`ephemerides()`), the GLONASS records
+///   (`glonass_ephemerides()`) and the Klobuchar values of the store equal those of the
+///   full store, and the numbers of `Ephemeris` and `Klobuchar` events equal those of the
+///   oracle (L2C counts the `Ephemeris` events of the session, Kepler and GLONASS, against
+///   the events of the log that are not Klobuchar events);
 /// * L3 no waiting message was dropped (the log is within `EARLY_SUBFRAME_LIMIT`);
 /// * L4 the log has a complete epoch, and one where both runs give `Ok`;
 /// * L5 for each complete epoch the session and `run_spp` over the full store agree
@@ -296,6 +304,10 @@ fn local_live_spp() {
     assert!(
         run.navigation.klobuchar() == local.full.klobuchar(),
         "L2B the Klobuchar values differ from the oracle"
+    );
+    assert!(
+        run.navigation.glonass_ephemerides() == local.full.glonass_ephemerides(),
+        "L2E the GLONASS records of the store differ from the oracle"
     );
     let oracle_ephemeris = local
         .log
