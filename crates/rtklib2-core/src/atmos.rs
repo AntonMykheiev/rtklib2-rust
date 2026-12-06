@@ -250,8 +250,8 @@ const NMF_MIN_HEIGHT: f64 = -1000.0;
 /// Highest height for the NMF mapping (m). C: `20000.0`, `src/rtkcmn.c:3881`.
 const NMF_MAX_HEIGHT: f64 = 20000.0;
 
-/// Day of the year at which the seasonal term of the NMF is zero. C: `28.0`,
-/// `src/rtkcmn.c:3841`.
+/// Day of the year that is subtracted before the seasonal angle is made: on this day the
+/// angle is 0 and the cosine of the seasonal term is 1. C: `28.0`, `src/rtkcmn.c:3841`.
 const NMF_DOY_OFFSET: f64 = 28.0;
 
 /// Days per year of the NMF seasonal term. C: `365.25`, `src/rtkcmn.c:3841`.
@@ -427,8 +427,10 @@ fn mapf(el: f64, a: f64, b: f64, c: f64) -> f64 {
 /// [`Time::day_of_year`]. The dry value has the height correction with the ellipsoidal
 /// height, as C does (`src/rtkcmn.c:3850-3855`).
 ///
-/// Input that is not finite: a height of NaN or an elevation of NaN gives NaN (the
-/// comparisons are false as in C); the function does not panic.
+/// Input that is not finite: a height of `+inf` or `-inf` gives `(0.0, 0.0)` (guard). A
+/// NaN height gives a NaN dry value (the height correction) and a finite wet value
+/// (`src/rtkcmn.c:3853`); an elevation of NaN or `+inf` gives NaN for both values. The
+/// function does not panic.
 pub fn niell_mapping(time: Time, pos: &[f64; 3], elevation: f64) -> (f64, f64) {
     if pos[2] < NMF_MIN_HEIGHT || NMF_MAX_HEIGHT < pos[2] {
         return (0.0, 0.0);
@@ -778,5 +780,15 @@ mod tests {
         let edge = [35.0 * D2R, 140.0 * D2R, 20000.0];
         let (dry, wet) = niell_mapping(t, &edge, 75.0 * D2R);
         assert!(dry > 1.0 && wet > 1.0);
+        // NaN input, as the rustdoc says
+        let nan_height = [35.0 * D2R, 140.0 * D2R, f64::NAN];
+        let (dry, wet) = niell_mapping(t, &nan_height, 75.0 * D2R);
+        assert!(dry.is_nan() && wet.is_finite());
+        let (dry, wet) = niell_mapping(t, &pos, f64::NAN);
+        assert!(dry.is_nan() && wet.is_nan());
+        assert_eq!(
+            niell_mapping(t, &[0.0, 0.0, f64::INFINITY], 1.0),
+            (0.0, 0.0)
+        );
     }
 }
