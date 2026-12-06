@@ -38,6 +38,10 @@ use core::array;
 /// The threshold of the post-fit residual test (`valpos`, called with 4.0). C:
 /// `src/rtkpos.c:2121`.
 const POST_FIT_THRESHOLD: f64 = 4.0;
+/// The single point position is skipped when the variance of the first position state is
+/// not 0.0 and not above this value (a negative variance, or NaN, or between 0.0 and the
+/// value). C: `STD_PREC_VAR_THRESH`, `src/rtkpos.c:54`; the test is in 2373.
+const STD_PREC_VAR_THRESH: f64 = 0.0;
 /// The least number of double differences of an iteration. C: `nv<4`, `src/rtkpos.c:2096`.
 const MIN_DOUBLE_DIFFERENCES: usize = 4;
 /// The least number of satellites with a valid phase for a `Float` solution; below it the
@@ -219,7 +223,15 @@ pub(super) fn solve(
     obs.extend(records(&base, Receiver::Base));
 
     let previous = rtk.solution.time; // 2369
-    let mut failure = single_point(rtk, &rover, &base, &obs[..rover_count], nav);
+    // 2373: the position is skipped when the variance of the first position state is neither
+    // 0.0 nor above the threshold (negative or NaN); the time is the observation time (2382).
+    let variance = rtk.states.variance(StateKey::Position(0));
+    let mut failure = if variance == 0.0 || variance > STD_PREC_VAR_THRESH {
+        single_point(rtk, &rover, &base, &obs[..rover_count], nav)
+    } else {
+        rtk.solution.time = Some(rover.time);
+        None
+    };
     if let Some(error) = &failure {
         rtk.events.push(RtkEvent::PointPositionFailed {
             error: error.clone(),
@@ -264,7 +276,7 @@ pub(super) fn solve(
     }
 }
 
-/// The single point position of the rover, always (C `pntpos`, `src/rtkpos.c:2373-2374`,
+/// The single point position of the rover (C `pntpos`, `src/rtkpos.c:2374`,
 /// `src/pntpos.c:646-715`), and the writes that C makes into `rtk->sol` and `rtk->ssat`.
 /// Gives the error of the position, `None` when it is valid.
 fn single_point(
@@ -754,6 +766,24 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert!(matches!(events[0], RtkEvent::PointPositionFailed { .. }));
         assert_eq!(events[1], RtkEvent::NoBaseObservations);
+    }
+
+    /// 2373 and 2382: the single point position is skipped when the variance of position
+    /// state 0 is negative or NaN; then there is no `PointPositionFailed` event and the solution
+    /// time is the rover time. The input is that of the test of the empty base epoch (with
+    /// "always" the event would be there).
+    #[test]
+    fn a_negative_or_nan_position_variance_skips_the_single_point_position() {
+        for variance in [-1.0, f64::NAN] {
+            let mut rtk = Rtk::new(gps_only()).unwrap();
+            rtk.states.init(StateKey::Position(0), 1.0, variance);
+            let rover = epoch(start(), alloc::vec![record(sat(System::Gps, 3), 2.0e7)]);
+            let base = epoch(start(), alloc::vec![record(sat(System::Galileo, 5), 2.0e7)]);
+            let result = rtk.solve(&rover, &base, &BASE, &empty_nav());
+            assert_eq!(result, Err(Error::NoBaseObservations));
+            assert_eq!(rtk.events(), [RtkEvent::NoBaseObservations]);
+            assert_eq!(rtk.solution.time, Some(rover.time));
+        }
     }
 
     /// 2377-2380: without dynamics a failed single point position ends the call with its
