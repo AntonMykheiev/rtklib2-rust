@@ -351,8 +351,10 @@ pub struct Velocity {
     /// `src/pntpos.c:622-627` (xx, yy, zz, xy, yz, zx).
     pub covariance: [[f64; 3]; 3],
     /// Receiver clock drift (s/s): the fourth state `x[3]` of C (`src/pntpos.c:602`, in m/s)
-    /// divided by the speed of light. C does not output it.
-    pub clock_drift: f64,
+    /// divided by the speed of light. C does not output it. `None` for a velocity of the RTK
+    /// filter, which has no clock drift state (C `relpos` writes only `rr[3..5]` and `qv`,
+    /// `src/rtkpos.c:2201-2209`).
+    pub clock_drift: Option<f64>,
 }
 
 /// A position solution of one epoch.
@@ -688,8 +690,10 @@ fn pseudorange_variance(elevation: f64, system: System) -> f64 {
 
 /// Tests if the satellite is excluded by its health or the variance of its ephemeris.
 ///
-/// C: `satexclude`, `src/rtkcmn.c:531` (the part without the lists of the options; the
-/// systems are chosen by [`SppOptions::systems`]). QZSS ignores the bit 0 of the health
+/// C: `satexclude`, `src/rtkcmn.c:531`, without the system test (540) and without the lists
+/// of the options. The caller chooses the systems: SPP uses only the records of
+/// [`SppOptions::systems`]; the RTK engine drops the records outside `RtkOptions::systems`
+/// before the residuals (C `src/postpos.c:457-460`). QZSS ignores the bit 0 of the health
 /// (542). GLONASS is unhealthy when `(svh & 9) != 0 || (svh & 6) == 4` (543-547); every
 /// other system when the health is not 0 (548-551). A variance above 300^2 excludes (552).
 pub(crate) fn is_excluded(system: System, state: &SatState) -> bool {
@@ -983,7 +987,7 @@ fn estimate_velocity(
                     [q[n], q[n + 1], q[2 * n + 1]],
                     [q[2 * n], q[2 * n + 1], q[2 * n + 2]],
                 ],
-                clock_drift: x[3] / CLIGHT,
+                clock_drift: Some(x[3] / CLIGHT),
             });
         }
     }
@@ -1422,6 +1426,12 @@ impl Spp {
                 // C sets the position before it validates the solution (`src/pntpos.c:450`).
                 *position = [x[0], x[1], x[2]];
                 let gdop = dops(&azels, elevation_mask).map(|d| d.gdop);
+                let geometry_ok = matches!(gdop, Some(g) if g > 0.0 && g <= MAX_GDOP);
+                // Without `kept` nothing reads the `Solution` on this path, so the test comes
+                // first and nothing is built (before RR-64 the test came first).
+                if kept.is_none() && !geometry_ok {
+                    return Err(Error::BadGeometry { gdop });
+                }
                 let time_offsets = OFFSET_SYSTEMS
                     .iter()
                     .enumerate()
@@ -1453,9 +1463,8 @@ impl Spp {
                 if let Some(kept) = kept.as_deref_mut() {
                     kept.estimate = Some(solution.clone());
                 }
-                match gdop {
-                    Some(g) if g > 0.0 && g <= MAX_GDOP => {}
-                    _ => return Err(Error::BadGeometry { gdop }),
+                if !geometry_ok {
+                    return Err(Error::BadGeometry { gdop });
                 }
                 let residuals = rows.iter().map(|row| row.v).collect();
                 let used = rows
@@ -3227,7 +3236,8 @@ mod tests {
             let error = got - want;
             assert!(error.abs() <= VELOCITY_RULE_BOUND, "axis {axis}: {error}");
         }
-        let drift_error = (velocity.clock_drift - RECEIVER_DRIFT) * CLIGHT;
+        let drift = velocity.clock_drift.expect("a clock drift");
+        let drift_error = (drift - RECEIVER_DRIFT) * CLIGHT;
         assert!(
             drift_error.abs() <= VELOCITY_RULE_BOUND,
             "drift: {drift_error}"
@@ -3478,7 +3488,7 @@ mod tests {
         solution.velocity = Some(Velocity {
             ecef: [1.0, 2.0, 3.0],
             covariance: [[9.0, 0.5, 0.125], [0.5, 4.0, 0.25], [0.125, 0.25, 1.0]],
-            clock_drift: 0.0,
+            clock_drift: None,
         });
         assert_eq!(solution.velocity_enu(), Some([2.0, 3.0, 1.0]));
         let d = solution.velocity_enu_deviations().unwrap();

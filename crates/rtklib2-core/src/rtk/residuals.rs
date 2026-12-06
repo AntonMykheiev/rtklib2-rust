@@ -326,8 +326,10 @@ pub(crate) struct VarianceTerms {
 ///   options are above 0, and NaN when one of them is 0 (`inf*0` is NaN, and the NaN is in
 ///   the sum of line 434).
 /// * Code with `ef = 0`, and phase with `ef = 0` and `e0 > 0`: `fact` is 0, so `a` and `b`
-///   are 0 and the variance is `2.0*(c*c)+d*d`; the SNR term (line 436, `e=fact*err[6]`) is
-///   0 too, so it adds 0.0. Code with `ef > 0` and `e0 = 0` is not affected: code does not
+///   are 0 and the variance is `2.0*(c*c)+d*d` when the sine of the elevation is not 0 (at
+///   the elevation 0, `b*b/sinel/sinel` is `0/0`, NaN). The SNR term (line 436,
+///   `e=fact*err[6]`) is 0 too, so it adds 0.0 only while the sum of the two power terms is
+///   finite (`0*inf` is NaN). Code with `ef > 0` and `e0 = 0` is not affected: code does not
 ///   divide (line 413).
 /// * An `snr_error` of 0 skips the SNR term (line 435, `err[6]>0`).
 ///
@@ -348,8 +350,6 @@ pub(crate) fn measurement_variance(options: &RtkOptions, terms: &VarianceTerms) 
     let b = fact * options.phase_error_elevation;
     let c = options.phase_error_baseline * terms.baseline / BASELINE_UNIT;
     let d = CLIGHT * options.clock_stability * terms.dt;
-    // Seam S4-8 (RR-70): the ionosphere-free factor `SQR(3.0)` of line 445 multiplies `var`
-    // at the end of this function.
     let mut var = DIFFERENCE_FACTOR * (a * a + b * b / sinel / sinel + c * c) + d * d;
     if options.snr_error > 0.0 {
         let e = fact * options.snr_error;
@@ -361,6 +361,8 @@ pub(crate) fn measurement_variance(options: &RtkOptions, terms: &VarianceTerms) 
         };
         var += e * e * (term(terms.snr_rover) + term(terms.snr_base));
     }
+    // Seam S4-8 (RR-70): with the ionosphere-free combination C multiplies `var` by
+    // `SQR(3.0)` here (line 445).
     var
 }
 
@@ -519,11 +521,11 @@ pub(crate) fn double_differences(
     // C `NF(opt)` (`src/rtkpos.c:79`, line 1221). Seam S4-8 (RR-70): with the
     // ionosphere-free combination it is 1.
     let slots = used_frequencies(options);
-    let position = position(input.states);
+    let rover_position = position(input.states);
     let mut diff = [0.0; 3];
     for (out, (x, rb)) in diff
         .iter_mut()
-        .zip(position.iter().zip(input.base_position))
+        .zip(rover_position.iter().zip(input.base_position))
     {
         *out = x - rb; // `baseline`, 449-454
     }
@@ -1771,6 +1773,21 @@ mod tests {
             [0.5, 0.125 + 0.01, 45000.0, 11250.0]
         );
         assert_eq!(out.satellite_variances, [0.5, 0.125, 45000.0, 11250.0]);
+    }
+
+    /// B1, C 1394: the half-cycle bit only in slot 1 of the rover record of the other satellite
+    /// (G01, the second satellite j) adds 0.01 to the slot-1 phase `Rj` only (0.125 + 0.01);
+    /// `Ri` and the rows of slot 0 and of both code rows stay.
+    #[test]
+    fn a_half_cycle_flag_in_slot_1_of_the_second_satellite_changes_rj_only() {
+        let mut case = two_frequencies(&[(g(1), 30.0), (g(2), 60.0)]);
+        case.records[0].lli[1] = 0x02;
+        let out = case.run(true);
+        assert_eq!(
+            out.satellite_variances,
+            [0.5, 0.125 + 0.01, 45000.0, 11250.0]
+        );
+        assert_eq!(out.reference_variances, [0.5, 0.125, 45000.0, 11250.0]);
     }
 
     /// B1, C 1263-1264: a slip bit only in slot 1 of G02 (80 degrees, the highest) changes

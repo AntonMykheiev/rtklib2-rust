@@ -21,8 +21,10 @@
 //! 0x40 or 0x80 of a rover or base record into the saved rover LLI at the bits 7-6, and only
 //! by this OR. `setbitu` (715-716) writes only the low 2 bits of its data
 //! (`src/rtkcmn.c:869-876`), so these two lines save `LLI&3`; the bits 0x40 and 0x80 enter
-//! the saved rover field only by the OR of 719. RINEX input is equal: the C reader keeps only
-//! the bits 0 and 1 (`src/rinex.c:834`).
+//! the saved rover field only by the OR of 719. The line 698 is the branch of a forward run
+//! (`tt>=0.0`, 693); in a backward run (700) `slip` is `LLI`, the saved 2-bit value (705),
+//! so the bits 0x40 and 0x80 enter the saved rover field only in a forward run. RINEX input
+//! is equal: the C reader keeps only the bits 0 and 1 (`src/rinex.c:834`).
 //!
 //! A threshold of the option that is `Some(0.0)` turns the test off, as the C value 0 does
 //! (`thresslip==0`, `src/rtkpos.c:733`; `thresdop<=0`, `src/rtkpos.c:762`).
