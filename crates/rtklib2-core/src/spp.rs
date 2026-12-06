@@ -517,7 +517,7 @@ struct SatData {
     doppler: Option<f64>,
 }
 
-/// One row of the least squares problem, from [`rescode`].
+/// One row of the least squares problem, from [`rescode_with_looks`].
 struct Row {
     /// Residual (m).
     v: f64,
@@ -580,8 +580,9 @@ pub(crate) struct SppForRtk {
 /// Known difference K13: when a kept RAIM trial has two records of one satellite side by
 /// side, `rescode` never writes the slot of the second one (`src/pntpos.c:300-305`; `:294`
 /// clears only the record that the loop reaches), and C still copies that slot
-/// (`src/pntpos.c:523-528`): it holds the value of an earlier trial or memory that was
-/// never set (`:486`, `:487`). Here that record gives `None`, `false` and 0.0, and so does
+/// (`src/pntpos.c:523-528`): the angles hold 0 (`azel_e=zeros`, `:486`) or the value of an
+/// earlier trial; `vsat` and `resp` hold the value of an earlier trial or memory that was
+/// never set (`:487`). Here that record gives `None`, `false` and 0.0, and so does
 /// the second record of such a pair when no trial is kept.
 #[allow(dead_code)] // the RTK engine of RR-66 to RR-68 reads it
 pub(crate) struct RecordForRtk {
@@ -3522,6 +3523,7 @@ mod tests {
         let out = spp.solve_for_rtk(receiver(), &empty, &nav);
         assert_eq!(out.result, Err(Error::NoObservations));
         assert!(out.records.is_empty());
+        assert_eq!(out.time, epoch_time());
     }
 
     /// Records below the mask have angles and are not used (`:311`); an unhealthy record
@@ -3697,9 +3699,7 @@ mod tests {
     /// antipode, elevation below 0).
     #[test]
     fn the_record_of_the_last_kept_trial_keeps_the_angles_of_the_earlier_one() {
-        let mut sats = synthetic(&RAIM_PLAN);
-        with_model_atmosphere(&mut sats);
-        add_error(&mut sats[4], 4.0);
+        let sats = two_kept_records();
         let rs = sats[4].state.unwrap().position;
         // Premise: the trial 0 fails; the trials 1 and 2 are kept (rms below 100 m, the second
         // not above the first) and the trial 4 (about 0) is the last one that is kept.

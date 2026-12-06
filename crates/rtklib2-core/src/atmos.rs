@@ -250,8 +250,10 @@ const NMF_MIN_HEIGHT: f64 = -1000.0;
 /// Highest height for the NMF mapping (m). C: `20000.0`, `src/rtkcmn.c:3881`.
 const NMF_MAX_HEIGHT: f64 = 20000.0;
 
-/// Day of the year that is subtracted before the seasonal angle is made: on this day the
-/// angle is 0 and the cosine of the seasonal term is 1. C: `28.0`, `src/rtkcmn.c:3841`.
+/// Day of the year that is subtracted before the seasonal angle is made: for a northern
+/// latitude the angle is 0 and the cosine of the seasonal term is 1 on this day. A southern
+/// latitude adds half a year ([`NMF_SOUTH_SHIFT`]), so on this day the angle is pi and the
+/// cosine is -1. C: `28.0`, `src/rtkcmn.c:3841`, `3843`.
 const NMF_DOY_OFFSET: f64 = 28.0;
 
 /// Days per year of the NMF seasonal term. C: `365.25`, `src/rtkcmn.c:3841`.
