@@ -24,7 +24,7 @@ use super::tests::ver_decoded;
 use super::*;
 use crate::config_model::tests::loaded;
 use crate::config_model::{Confirm, ItemStatus, confirm_text, reset_name};
-use crate::live_spp::tests::{ecef, failed, solved, update};
+use crate::live_spp::tests::{ecef, failed, solved, solved_with_offsets, update};
 use crate::live_spp::{SppRun, StoreSummary};
 use crate::message::Decoded;
 use crate::panels::config::show as show_config;
@@ -647,6 +647,21 @@ fn spp_solution(at: Instant, store: StoreSummary) -> Event {
     Event::Spp(update)
 }
 
+/// A store with the largest count of each listed system (the PRN ranges of
+/// `crates/rtklib2-core/src/sat.rs`; NavIC and SBAS give no live record).
+fn five_system_store() -> StoreSummary {
+    StoreSummary {
+        systems: vec![
+            (System::Gps, 32),
+            (System::Glonass, 27),
+            (System::Galileo, 36),
+            (System::Qzss, 10),
+            (System::BeiDou, 50),
+        ],
+        klobuchar: true,
+    }
+}
+
 fn gps_store() -> StoreSummary {
     StoreSummary {
         systems: vec![(System::Gps, 9)],
@@ -803,4 +818,60 @@ fn the_rtklib2_view_draws_stale_values() {
     let drawn = draw_spp(&mut app);
     assert!(drawn.has("N 1.106 m"));
     assert!(drawn.has("rtklib2 minus receiver"));
+}
+
+// D9: the longest texts of the view: the option text of five systems, the store of five
+// systems and an error text.
+#[test]
+fn the_rtklib2_view_draws_the_longest_texts() {
+    let mut app = spp_app(true, true);
+    let mut event = update(
+        1,
+        vec![failed(
+            1.0,
+            rtklib2_core::Error::TooFewSatellites { used: 3 },
+        )],
+        Instant::now(),
+    );
+    event.store = five_system_store();
+    app.model.apply(Event::Spp(event));
+    let drawn = draw_spp(&mut app);
+    assert!(drawn.has("GPS, GLONASS, Galileo, QZSS, BeiDou, elevation mask 15 deg, RAIM off"));
+    assert!(drawn.has("ephemerides: GPS 32, GLONASS 27, Galileo 36, QZSS 10, BeiDou 50"));
+    assert!(drawn.has("Klobuchar: yes"));
+    assert!(drawn.has("No solution: too few satellites: 3 used"));
+}
+
+// D10: the row "other systems" of a solution. The option text also holds the same names,
+// so the whole galley (name and value, each followed by a newline) shows the row.
+#[test]
+fn the_rtklib2_view_draws_the_other_systems_of_a_solution() {
+    let mut app = spp_app(true, true);
+    let order = [
+        System::Glonass,
+        System::Galileo,
+        System::BeiDou,
+        System::Qzss,
+    ];
+    let mut event = update(
+        1,
+        vec![solved_with_offsets(1.0, ecef(1e-5, 0.0, 10.0), &order)],
+        Instant::now(),
+    );
+    event.store = five_system_store();
+    app.model.apply(Event::Spp(event));
+    let drawn = draw_spp(&mut app);
+    assert!(drawn.has("Solution"));
+    assert!(drawn.has("\nother systems\n"));
+    assert!(drawn.has("\nGLONASS, Galileo, QZSS, BeiDou\n"));
+}
+
+// D11: a solution that used no other system.
+#[test]
+fn the_rtklib2_view_draws_a_solution_with_no_other_system() {
+    let mut app = spp_app(true, true);
+    app.model.apply(spp_solution(Instant::now(), gps_store()));
+    let drawn = draw_spp(&mut app);
+    assert!(drawn.has("\nother systems\n"));
+    assert!(drawn.has("\nnone\n"));
 }
