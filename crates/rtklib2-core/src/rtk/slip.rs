@@ -18,10 +18,11 @@
 //! `LLI_HALFS` (0x80) (`src/rtklib.h:530-532`), in these places of `detslp_ll`: the skip
 //! test `obs[i].LLI[f]==0` (`src/rtkpos.c:684`), the value printed in the messages (696
 //! and 711), `slip=obs[i].LLI[f]` (698) and the OR into `slip[f]` (719). So C puts a bit
-//! 0x40 or 0x80 of a rover or base record into the saved rover LLI at the bits 7-6, since
-//! 719 ORs the whole byte. `setbitu` (715-716) writes only the low 2 bits of its data
-//! (`src/rtkcmn.c:869-876`), so the saved LLI of each receiver is `LLI&3` in C too. RINEX
-//! input is equal: the C reader keeps only the bits 0 and 1 (`src/rinex.c:834`).
+//! 0x40 or 0x80 of a rover or base record into the saved rover LLI at the bits 7-6, and only
+//! by this OR. `setbitu` (715-716) writes only the low 2 bits of its data
+//! (`src/rtkcmn.c:869-876`), so these two lines save `LLI&3`; the bits 0x40 and 0x80 enter
+//! the saved rover field only by the OR of 719. RINEX input is equal: the C reader keeps only
+//! the bits 0 and 1 (`src/rinex.c:834`).
 //!
 //! A threshold of the option that is `Some(0.0)` turns the test off, as the C value 0 does
 //! (`thresslip==0`, `src/rtkpos.c:733`; `thresdop<=0`, `src/rtkpos.c:762`).
@@ -832,8 +833,9 @@ mod tests {
         assert_eq!(events.len(), 1);
     }
 
-    /// 776: the Doppler `D` is a C `float` (`src/rtklib.h:596`) and enters as `-D` in `dpt`: the values 0.1 and 0.5 of `f32` give the
-    /// differences 0.1f32, 0.1f32 and 0.5, and the mean is not the mean of the `f64` 0.1.
+    /// 776: the Doppler `D` is a C `float` (`src/rtklib.h:596`) and enters as `-D` in `dpt`:
+    /// the values 0.1 and 0.5 of `f32` give the differences 0.1f32, 0.1f32 and 0.5, and the
+    /// mean is not the mean of the `f64` 0.1.
     #[test]
     fn the_doppler_enters_as_a_float() {
         let options = RtkOptions {
@@ -907,7 +909,7 @@ mod tests {
     }
 
     /// 684-687 for the base: the skip reads `pt[1]`. The base time of the saved phase is 0.01 s
-    /// before the record, the rover time is 100 s before: the base record is skipped. A rover
+    /// before the record, the rover time is 100.01 s before: the base record is skipped. A rover
     /// field in the code would not skip it and give a slip.
     #[test]
     fn the_time_skip_of_the_loss_of_lock_test_reads_the_base_time() {
@@ -926,7 +928,7 @@ mod tests {
     }
 
     /// 684-687 for the base, the other way: the rover time is 0.01 s before the record, the
-    /// base time is 100 s before: the base record is not skipped; its LLI is saved in the base
+    /// base time is 100.01 s before: the base record is not skipped; its LLI is saved in the base
     /// field (bits 5-4).
     #[test]
     fn a_rover_time_within_the_tolerance_does_not_skip_a_base_record() {

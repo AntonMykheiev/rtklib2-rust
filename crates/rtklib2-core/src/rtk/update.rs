@@ -20,7 +20,7 @@
 //!
 //! These are no known differences: the results are equal to C. The reasons:
 //!
-//! * C loops over all satellites (844-858). The port loops over the existing tracks
+//! * C loops over all satellites (842-858). The port loops over the existing tracks
 //!   ([`Tracks`]). A held bias always has a track, because a bias starts only in
 //!   `update_biases` for a common satellite and its track is made first. A satellite
 //!   without a track has the counters that `Tracks::track_mut` gives when the track is
@@ -272,7 +272,7 @@ pub(super) fn update_position(
 ///
 /// For every common satellite the slip bits 0-1 are cleared (813-816) and the detectors run
 /// (819-838). Then, for each frequency: the outage counter of every satellite grows and a
-/// held bias is removed above `max_outage` (event `OutageReset`, 844-858); the process noise
+/// held bias is removed above `max_outage` (event `OutageReset`, 842-858); the process noise
 /// is added to the bias of every common satellite and the bias is reset after a slip or two
 /// rejected double differences (861-876); an approximate bias from phase minus code is
 /// estimated for each common satellite (880-905); the held biases are moved by the mean
@@ -602,7 +602,8 @@ mod tests {
     /// 537-541, 550: with `var<thresar[1]` the acceleration term `a=SQR(tt)/2` is used;
     /// `x'=((1*x)+tt*v)+a*acc`. Position 4e6, velocity 1, acceleration 0.5 and `tt=30` give
     /// 4000000+30+450*0.5 = 4000255; with `var` equal to the limit (0.25) the term is not
-    /// used (`<`): 4000030; with `tt=-30` the term is -450 and `F[i,i+3]` is -30: 4000000 - 30 - 225 = 3999745.
+    /// used (`<`): 4000030; with `tt=-30` the term is -450 and `F[i,i+3]` is -30:
+    /// 4000000 - 30 - 225 = 3999745.
     #[test]
     fn the_acceleration_term_follows_the_limit_and_the_sign_of_tt() {
         let options = no_noise();
@@ -700,7 +701,8 @@ mod tests {
             (0.25, -30.0, Some(-450.0)),
         ] {
             let (mut states, keys) = dense_states();
-            // the diagonal of the three position states: the mean is 0.1333, above 0.1 and below 0.25
+            // the diagonal of the three position states: the mean is 0.1333, above 0.1
+            // and below 0.25
             for i in 0..3 {
                 let variance = 0.2_f64 * (i + 1) as f64 / 3.0;
                 states.set_covariance(pos(i), pos(i), variance);
@@ -819,7 +821,8 @@ mod tests {
     /// and goes on into the transition (the block of 496 does not return). Position
     /// variance 900, velocity variance 100: `var=900` is not above `VAR_POS` and not below
     /// 0.25, so there is no acceleration term. By hand: `x'=x+30*v` (4000030, 3000060,
-    /// 2000090), `v'=v+30*acc` (row 3 of `F` has `tt` in the column 6), `P[0,0]=900+30*(30*100)=90900`, `P[0,3]=30*100=3000`,
+    /// 2000090), `v'=v+30*acc` (row 3 of `F` has `tt` in the column 6),
+    /// `P[0,0]=900+30*(30*100)=90900`, `P[0,3]=30*100=3000`,
     /// `P[3,3]=100+30*(30*100)=90100`; the acceleration states keep 1E-6 and 100 (the noise
     /// is 0 here).
     #[test]
@@ -1011,7 +1014,7 @@ mod tests {
         assert!(!s.states.contains(s.key(0, 1)));
     }
 
-    /// 844-858: a satellite that is not common for `max_outage+1` calls loses its bias: the
+    /// 842-858: a satellite that is not common for `max_outage+1` calls loses its bias: the
     /// state is removed, one `OutageReset` with the count `max_outage+1` is pushed for each
     /// frequency, the counter is 0 and `lock` is `-minlock`. Before that the bias stays.
     #[test]
@@ -1043,7 +1046,7 @@ mod tests {
         assert_eq!(s.events, [reset(0), reset(1)]);
     }
 
-    /// 844-858: a satellite that has no track is made as C has it: after `N` calls its
+    /// 842-858: a satellite that has no track is made as C has it: after `N` calls its
     /// counter is `N` before the call (`N+1` after it), and `lock` is `-minlock` when the
     /// counter is above `max_outage`.
     #[test]
