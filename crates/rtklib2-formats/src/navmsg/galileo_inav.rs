@@ -2,7 +2,7 @@
 
 //! Decoder of the Galileo I/NAV pages.
 //!
-//! [`GalileoInav`] keeps the words 1 to 6 of every Galileo satellite. [`GalileoInav::push`]
+//! [`GalileoInav`] keeps the word types 0 to 6 of every Galileo satellite. [`GalileoInav::push`]
 //! takes the eight data words of one page (the even and the odd part) as a receiver
 //! delivers them and gives a [`NavEvent::Ephemeris`] when the word type 5 completes a new
 //! ephemeris. The pages of E1-B and of E5b-I are the same data, and the decoder does not
@@ -142,7 +142,8 @@ const CRC_BUFFER_BYTES: usize = 26;
 const CRC_PAD_BITS: usize = 4;
 
 /// Number of bytes of the even part that go to the CRC buffer (C: `i<15`,
-/// `src/rcv/ublox.c:955`). The bits 114 to 119 of the buffer are overwritten by the next copy.
+/// `src/rcv/ublox.c:955`). The bits 118 to 123 of the buffer (the page bits 114 to 119) are
+/// overwritten by the next copy.
 const CRC_EVEN_BYTES: usize = 15;
 
 /// Bit position in the CRC buffer where the copy of the odd part starts (C: `j=118`,
@@ -165,6 +166,10 @@ const WORD_TYPE_BITS: usize = 6;
 
 /// The largest word type that is kept (C: `type>6`, `src/rcv/ublox.c:963`).
 const MAX_WORD_TYPE: u32 = 6;
+
+/// The word type that slot 6 must hold when a record is made: the GST-UTC conversion word
+/// (C: `getbitu(buff,i,6)!=6`, `src/rcvraw.c:362`).
+const UTC_WORD_TYPE: u32 = 6;
 
 /// The word type that completes an ephemeris (C: `type!=5`, `src/rcv/ublox.c:972`).
 const EPHEMERIS_WORD_TYPE: u32 = 5;
@@ -302,7 +307,7 @@ fn decode_ephemeris(words: &Words) -> Option<Ephemeris> {
     let satellite = Satellite::new(System::Galileo, u8::try_from(svid).ok()?).ok()?;
 
     // The word 6 must have been stored once (`src/rcvraw.c:362`).
-    if get_bitu(words, 6 * SLOT_BITS, WORD_TYPE_BITS)? != MAX_WORD_TYPE {
+    if get_bitu(words, 6 * SLOT_BITS, WORD_TYPE_BITS)? != UTC_WORD_TYPE {
         return None;
     }
 
@@ -727,7 +732,7 @@ pub(crate) mod tests {
             e1b_hs: 1,
             e5b_dvs: 0,
             e1b_dvs: 1,
-            wn: 5,
+            wn: 100,
             tow: 1 << 12 | 1 << 9,
             utc: [3, 4, 5, 6, 7, 8, 1, 9],
         }
