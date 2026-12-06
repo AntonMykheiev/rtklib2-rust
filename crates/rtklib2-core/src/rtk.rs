@@ -153,85 +153,110 @@ pub enum ResidualKind {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct RtkOptions {
-    /// Kinematic or static. C: `pos1-posmode`, default kinematic (`src/rtkcmn.c:205`).
+    /// Kinematic or static.
+    /// C: option `pos1-posmode` (`src/options.c:68`), default kinematic (`src/rtkcmn.c:205`).
     pub mode: RtkMode,
-    /// Number of frequencies, 1 to 4. C: `pos1-frequency`, default 2 (`src/rtkcmn.c:206`).
+    /// Number of frequencies, 1 to 4.
+    /// C: option `pos1-frequency` (`src/options.c:69`), default 2 (`src/rtkcmn.c:206`).
     pub frequencies: usize,
-    /// The systems used. C: `pos1-navsys`, default GPS, GLONASS, Galileo, BeiDou
-    /// (`src/rtkcmn.c:206`), as [`SppOptions::systems`].
+    /// The systems used. The default is the one of [`SppOptions::systems`].
+    /// C: option `pos1-navsys` (`src/options.c:90`), default GPS, GLONASS, Galileo, BeiDou (`src/rtkcmn.c:206`).
     pub systems: Vec<System>,
-    /// Elevation mask (rad). C: `pos1-elmask` (deg), default 15 degrees (`src/rtkcmn.c:207`),
-    /// as [`SppOptions::elevation_mask`].
+    /// Elevation mask (rad; the C option is in degrees). The default is the one of [`SppOptions::elevation_mask`].
+    /// C: option `pos1-elmask` (`src/options.c:71`), default 15 degrees (`src/rtkcmn.c:207`).
     pub elevation_mask: f64,
-    /// Estimate velocity and acceleration of the rover. C: `pos1-dynamics`, default on
-    /// (`src/rtkcmn.c:210`).
+    /// Estimate velocity and acceleration of the rover.
+    /// C: option `pos1-dynamics` (`src/options.c:78`), default on (`src/rtkcmn.c:210`).
     pub dynamics: bool,
-    /// The ionosphere. C: `pos1-ionoopt`, default broadcast model = `Off` (`src/rtkcmn.c:210`).
+    /// The ionosphere. C off and broadcast model (the default) are both `Off`.
+    /// C: option `pos1-ionoopt` (`src/options.c:80`), default broadcast model (`src/rtkcmn.c:210`).
     pub ionosphere: RtkIonosphere,
-    /// The troposphere. C: `pos1-tropopt`, default Saastamoinen = `Model` (`src/rtkcmn.c:210`).
+    /// The troposphere. C off and Saastamoinen (the default) are both `Model`.
+    /// C: option `pos1-tropopt` (`src/options.c:81`), default Saastamoinen (`src/rtkcmn.c:210`).
     pub troposphere: RtkTroposphere,
-    /// RAIM of the rover single point position. C: `pos1-posopt5` (`posopt[4]`), default off
-    /// (not set in `src/rtkcmn.c:204-226`).
+    /// RAIM of the single point position of the rover.
+    /// C: option `pos1-posopt5` (`posopt[4]`, `src/options.c:87`), default off (not set in `prcopt_default`, `src/rtkcmn.c:204-226`).
     pub raim: bool,
-    /// Epochs without a satellite before its bias is reset. C: `pos2-aroutcnt`, default 20 (209).
+    /// Epochs without a satellite before its phase bias is reset (C `maxout`).
+    /// C: option `pos2-aroutcnt` (`src/options.c:113`), default 20 (`src/rtkcmn.c:209`).
     pub max_outage: u32,
-    /// Start of the lock count (0 minus this) of a new bias. C: `pos2-arlockcnt`, default 0 (209).
+    /// Lock count of a new or reset phase bias is the negative of this (C `minlock`).
+    /// C: option `pos2-arlockcnt` (`src/options.c:105`), default 0 (`src/rtkcmn.c:209`).
     pub min_lock: i32,
-    /// Largest age of the base observations (s). C: `pos2-maxage`, default 30 (220).
+    /// Largest age of the base observations (s) (C `maxtdiff`).
+    /// C: option `pos2-maxage` (`src/options.c:114`), default 30 (`src/rtkcmn.c:220`).
     pub max_age: f64,
-    /// Threshold of the geometry-free phase jump (m); `None` turns the test off. C:
-    /// `pos2-slipthres` (`thresslip`), default 0.05, 0 is off (`src/rtkcmn.c:219`).
+    /// Threshold of the geometry-free phase jump (m). `None` turns the test off (the C value 0).
+    /// C: option `pos2-slipthres` (`src/options.c:116`), default 0.05 (`src/rtkcmn.c:219`).
     pub slip_threshold_gf: Option<f64>,
-    /// Threshold of the Doppler slip test (m); `None` turns the test off. C:
-    /// `pos2-dopthres` (`thresdop`), default 0 which is off (`src/rtkcmn.c:219`).
+    /// Threshold of the Doppler slip test (m). `None` turns the test off (the C value 0).
+    /// C: option `pos2-dopthres` (`src/options.c:117`), default off (0) (`src/rtkcmn.c:219`).
     pub slip_threshold_doppler: Option<f64>,
-    /// Innovation limit of a phase double difference (m). C: `pos2-rejphase`, default 5 (221).
+    /// Innovation limit of a phase double difference (m) (C `maxinno[0]`).
+    /// C: option `pos2-rejphase` (`src/options.c:119`), default 5 (`src/rtkcmn.c:221`).
     pub max_innovation_phase: f64,
-    /// Innovation limit of a code double difference (m). C: `pos2-rejcode`, default 30 (221).
+    /// Innovation limit of a code double difference (m) (C `maxinno[1]`).
+    /// C: option `pos2-rejcode` (`src/options.c:120`), default 30 (`src/rtkcmn.c:221`).
     pub max_innovation_code: f64,
-    /// Number of filter iterations. C: `pos2-niter`, default 1 (`src/rtkcmn.c:211`).
+    /// Number of filter iterations, at least 1.
+    /// C: option `pos2-niter` (`src/options.c:121`), default 1 (`src/rtkcmn.c:211`).
     pub iterations: u32,
-    /// Give the single point solution when the relative solution fails. C: `out-outsingle`,
-    /// default off (not set in `src/rtkcmn.c:204-226`).
+    /// Give the single point solution when the relative solution fails.
+    /// C: option `out-outsingle` (`src/options.c:134`), default off (not set in `prcopt_default`, `src/rtkcmn.c:204-226`).
     pub output_single: bool,
-    /// Interpolate the base observations to the rover time. C: `misc-timeinterp`, default off (211).
+    /// Interpolate the base observations to the rover time (C `intpref`).
+    /// C: option `misc-timeinterp` (`src/options.c:184`), default off (`src/rtkcmn.c:211`).
     pub interpolate_base: bool,
-    /// The baseline length constraint. C: `pos2-baselen`, `pos2-basesig`, default 0 = `None`
-    /// (`src/rtkcmn.c:222`).
+    /// The baseline length constraint, length (m) and standard deviation (m). `None` is C 0.
+    /// C: options `pos2-baselen` and `pos2-basesig` (`src/options.c:122-123`), default none (0) (`src/rtkcmn.c:222`).
     pub baseline: Option<BaselineConstraint>,
-    /// Code to phase error ratio of each frequency. C: `stats-eratio1`, `-eratio2`,
-    /// `-eratio5`, `-eratio6` (`eratio`), default 300 each (`src/rtkcmn.c:213`).
+    /// Code to phase error ratio of each frequency (C `eratio`); the keys are `stats-eratio1`, `-eratio2`, `-eratio5`, `-eratio6` (lines 142 to 145).
+    /// C: option `stats-eratio1` (`src/options.c:142`), default 300 each (`src/rtkcmn.c:213`).
     pub error_ratio: [f64; 4],
-    /// Phase error, constant part (m). C: `stats-errphase`, default 0.003 (214).
+    /// Phase error, constant part (m) (C `err[1]`).
+    /// C: option `stats-errphase` (`src/options.c:146`), default 0.003 (`src/rtkcmn.c:214`).
     pub phase_error: f64,
-    /// Phase error, elevation part (m). C: `stats-errphaseel`, default 0.003 (214).
+    /// Phase error, elevation part (m) (C `err[2]`).
+    /// C: option `stats-errphaseel` (`src/options.c:147`), default 0.003 (`src/rtkcmn.c:214`).
     pub phase_error_elevation: f64,
-    /// Phase error, baseline part (m per 10 km). C: `stats-errphasebl`, default 0 (214).
+    /// Phase error, baseline part (m per 10 km) (C `err[3]`).
+    /// C: option `stats-errphasebl` (`src/options.c:148`), default 0 (`src/rtkcmn.c:214`).
     pub phase_error_baseline: f64,
-    /// SNR above which the SNR error term is 0 (dB-Hz). C: `stats-snrmax`, default 52 (214).
+    /// SNR above which the SNR error term is 0 (dB-Hz) (C `err[5]`).
+    /// C: option `stats-snrmax` (`src/options.c:150`), default 52 (`src/rtkcmn.c:214`).
     pub snr_max: f64,
-    /// Factor of the SNR error term (m). C: `stats-errsnr`, default 0 (214).
+    /// Factor of the SNR error term (m) (C `err[6]`).
+    /// C: option `stats-errsnr` (`src/options.c:151`), default 0 (`src/rtkcmn.c:214`).
     pub snr_error: f64,
-    /// Stability of the satellite clock (s/s). C: `stats-clkstab`, default 5e-12 (217).
+    /// Stability of the satellite clock (s/s) (C `sclkstab`).
+    /// C: option `stats-clkstab` (`src/options.c:162`), default 5e-12 (`src/rtkcmn.c:217`).
     pub clock_stability: f64,
-    /// Initial standard deviation of a phase bias (m). C: `stats-stdbias`, default 30 (215).
+    /// Initial standard deviation of a phase bias (m) (C `std[0]`).
+    /// C: option `stats-stdbias` (`src/options.c:153`), default 30 (`src/rtkcmn.c:215`).
     pub bias_std: f64,
-    /// Initial standard deviation of an ionosphere delay (m). C: `stats-stdiono`, default 0.03 (215).
+    /// Initial standard deviation of an ionosphere delay (m) (C `std[1]`).
+    /// C: option `stats-stdiono` (`src/options.c:154`), default 0.03 (`src/rtkcmn.c:215`).
     pub ionosphere_std: f64,
-    /// Initial standard deviation of a troposphere delay (m). C: `stats-stdtrop`, default 0.3 (215).
+    /// Initial standard deviation of a troposphere delay (m) (C `std[2]`).
+    /// C: option `stats-stdtrop` (`src/options.c:155`), default 0.3 (`src/rtkcmn.c:215`).
     pub troposphere_std: f64,
-    /// Process noise of a phase bias (m). C: `stats-prnbias`, default 1e-4 (216).
+    /// Process noise of a phase bias (m) (C `prn[0]`).
+    /// C: option `stats-prnbias` (`src/options.c:158`), default 1e-4 (`src/rtkcmn.c:216`).
     pub bias_noise: f64,
-    /// Process noise of an ionosphere delay (m). C: `stats-prniono`, default 1e-3 (216).
+    /// Process noise of an ionosphere delay (m) (C `prn[1]`).
+    /// C: option `stats-prniono` (`src/options.c:159`), default 1e-3 (`src/rtkcmn.c:216`).
     pub ionosphere_noise: f64,
-    /// Process noise of a troposphere delay (m). C: `stats-prntrop`, default 1e-4 (216).
+    /// Process noise of a troposphere delay (m) (C `prn[2]`).
+    /// C: option `stats-prntrop` (`src/options.c:160`), default 1e-4 (`src/rtkcmn.c:216`).
     pub troposphere_noise: f64,
-    /// Horizontal acceleration noise (m/s^2). C: `stats-prnaccelh`, default 0.1 (216).
+    /// Horizontal acceleration noise (m/s^2) (C `prn[3]`).
+    /// C: option `stats-prnaccelh` (`src/options.c:156`), default 0.1 (`src/rtkcmn.c:216`).
     pub acceleration_noise_horizontal: f64,
-    /// Vertical acceleration noise (m/s^2). C: `stats-prnaccelv`, default 0.01 (216).
+    /// Vertical acceleration noise (m/s^2) (C `prn[4]`).
+    /// C: option `stats-prnaccelv` (`src/options.c:157`), default 0.01 (`src/rtkcmn.c:216`).
     pub acceleration_noise_vertical: f64,
-    /// Position variance below which the time update has the acceleration term (m^2). C:
-    /// `pos2-arthres1` (`thresar[1]`), default 0.25 (218; the test is `src/rtkpos.c:537`).
+    /// Position variance below which the time update has the acceleration term (m^2) (C `thresar[1]`; the test is `src/rtkpos.c:537`).
+    /// C: option `pos2-arthres1` (`src/options.c:99`), default 0.25 (`src/rtkcmn.c:218`).
     pub acceleration_variance_limit: f64,
 }
 
@@ -461,27 +486,27 @@ pub enum RtkEvent {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrequencyStatus {
-    /// Code residual (m), C `resp` (`$SAT` field 7); `None` where C has 0.
+    /// Code residual (m), C `resp` (`$SAT`, `src/rtkpos.c:314`); `None` where C has 0.
     pub code_residual: Option<f64>,
-    /// Phase residual (m), C `resc` (`$SAT` field 8); `None` where C has 0.
+    /// Phase residual (m), C `resc` (`$SAT`, `src/rtkpos.c:314`); `None` where C has 0.
     pub phase_residual: Option<f64>,
-    /// The satellite was used in the last update. C: `vsat` (`$SAT` field 9).
+    /// The satellite was used in the last update. C: `vsat` (`$SAT`, `src/rtkpos.c:314`).
     pub valid: bool,
-    /// SNR of the rover (dB-Hz). C: `snr_rover` (`$SAT` field 10); `None` where C has 0.
+    /// SNR of the rover (dB-Hz). C: `snr_rover` (`$SAT`, `src/rtkpos.c:314`, printed with `%.0f`); `None` where C has 0.
     pub snr_rover: Option<f64>,
-    /// Cycle slip bits (C `slip`, `$SAT` field 12).
+    /// Cycle slip bits (C `slip`; `$SAT` prints `slip&(LLI_SLIP|LLI_HALFC)`, `src/rtkpos.c:315`).
     pub slip: u8,
-    /// Lock count of the phase. C: `lock` (`$SAT` field 13).
+    /// Lock count of the phase. C: `lock` (`$SAT`, `src/rtkpos.c:315`).
     pub lock: i32,
-    /// Epochs without observation. C: `outc` (`$SAT` field 14).
+    /// Epochs without observation. C: `outc` (`$SAT`, `src/rtkpos.c:315`).
     pub outage: u32,
-    /// Number of cycle slips. C: `slipc` (`$SAT` field 15).
+    /// Number of cycle slips. C: `slipc` (`$SAT`, `src/rtkpos.c:316`).
     pub slip_count: u32,
-    /// Number of rejected double differences. C: `rejc` (`$SAT` field 16).
+    /// Number of rejected double differences. C: `rejc` (`$SAT`, `src/rtkpos.c:316`).
     pub reject_count: u32,
-    /// Phase bias state. C: `x[IB]` (`$SAT` field 17); `None` where C prints 0.
+    /// Phase bias state. C: `x[IB]` (`$SAT`, `src/rtkpos.c:316`); `None` where C prints 0.
     pub bias: Option<f64>,
-    /// Variance of the phase bias. C: `P[IB,IB]` (`$SAT` field 18); `None` where C prints 0.
+    /// Variance of the phase bias. C: `P[IB,IB]` (`$SAT`, `src/rtkpos.c:317`); `None` where C prints 0.
     pub bias_variance: Option<f64>,
 }
 
@@ -494,13 +519,13 @@ pub struct SatelliteStatus {
     pub satellite: Satellite,
     /// The satellite was used by the single point position. C: `vs`.
     pub spp_valid: bool,
-    /// Azimuth (rad). C: `azel[0]` (`$SAT` field 5, `$ION` field 5); `None` when unknown.
+    /// Azimuth (rad). C: `azel[0]` (`$SAT` `src/rtkpos.c:313`, `$ION` `src/rtkpos.c:281`); `None` when unknown.
     pub azimuth: Option<f64>,
-    /// Elevation (rad). C: `azel[1]` (`$SAT` field 6, `$ION` field 6); `None` when unknown.
+    /// Elevation (rad). C: `azel[1]` (`$SAT` `src/rtkpos.c:313`, `$ION` `src/rtkpos.c:281`); `None` when unknown.
     pub elevation: Option<f64>,
     /// One entry for each frequency.
     pub frequencies: Vec<FrequencyStatus>,
-    /// Ionosphere delay state (m). C: `x[II]` (`$ION` field 7); `None` without the state.
+    /// Ionosphere delay state (m). C: `x[II]` (`$ION`, `src/rtkpos.c:282`); `None` without the state.
     pub ionosphere: Option<f64>,
 }
 
@@ -509,14 +534,14 @@ pub struct SatelliteStatus {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct RtkStates {
-    /// Position (ECEF, m). C: `x[0..2]` (`$POS`); `None` before the first update.
+    /// Position (ECEF, m). C: `x[0..2]` (`$POS`, `src/rtkpos.c:240`); `None` before the first update.
     pub position: Option<[f64; 3]>,
-    /// Velocity (ECEF, m/s). C: `x[3..5]` (`$VELACC`); `None` without dynamics.
+    /// Velocity (ECEF, m/s). C: `x[3..5]` (`$VELACC`, `src/rtkpos.c:251`); `None` without dynamics.
     pub velocity: Option<[f64; 3]>,
-    /// Acceleration (ECEF, m/s^2). C: `x[6..8]` (`$VELACC`); `None` without dynamics.
+    /// Acceleration (ECEF, m/s^2). C: `x[6..8]` (`$VELACC`, `src/rtkpos.c:252`); `None` without dynamics.
     pub acceleration: Option<[f64; 3]>,
     /// Zenith wet delay and the two gradients (m) of the rover and of the base, in this
-    /// order. C: `x[IT]` (`$TROP`); `None` without the state.
+    /// order. C: `x[IT]` (`$TROP`, `src/rtkpos.c:291`); `None` without the state.
     pub troposphere: [Option<[f64; 3]>; 2],
 }
 
@@ -596,55 +621,195 @@ mod tests {
         assert_eq!(o.validate(), Err(Error::InvalidOptions));
     }
 
-    /// Rule 2: 1 to 4 frequencies (0 and 5 are the edges) and at least one iteration.
+    /// Rule 2: zero frequencies.
     #[test]
-    fn validate_rejects_a_bad_count() {
+    fn validate_rejects_zero_frequencies() {
         rejects(|o| o.frequencies = 0);
+    }
+
+    /// Rule 2: five frequencies.
+    #[test]
+    fn validate_rejects_five_frequencies() {
         rejects(|o| o.frequencies = 5);
+    }
+
+    /// Rule 2: zero iterations.
+    #[test]
+    fn validate_rejects_zero_iterations() {
         rejects(|o| o.iterations = 0);
     }
 
-    /// Rule 2: a number that is not finite, in a field that may be negative or not.
+    /// Rule 2: a nan elevation mask.
     #[test]
-    fn validate_rejects_a_number_that_is_not_finite() {
+    fn validate_rejects_a_nan_elevation_mask() {
         rejects(|o| o.elevation_mask = f64::NAN);
+    }
+
+    /// Rule 2: an infinite snr max.
+    #[test]
+    fn validate_rejects_an_infinite_snr_max() {
         rejects(|o| o.snr_max = f64::INFINITY);
+    }
+
+    /// Rule 2: a nan max age.
+    #[test]
+    fn validate_rejects_a_nan_max_age() {
         rejects(|o| o.max_age = f64::NAN);
+    }
+
+    /// Rule 2: an infinite bias std.
+    #[test]
+    fn validate_rejects_an_infinite_bias_std() {
         rejects(|o| o.bias_std = f64::INFINITY);
+    }
+
+    /// Rule 2: a nan error ratio.
+    #[test]
+    fn validate_rejects_a_nan_error_ratio() {
         rejects(|o| o.error_ratio[3] = f64::NAN);
+    }
+
+    /// Rule 2: a nan gf threshold.
+    #[test]
+    fn validate_rejects_a_nan_gf_threshold() {
         rejects(|o| o.slip_threshold_gf = Some(f64::NAN));
+    }
+
+    /// Rule 2: an infinite baseline length.
+    #[test]
+    fn validate_rejects_an_infinite_baseline_length() {
         rejects(|o| o.baseline = Some(BaselineConstraint::new(f64::INFINITY, 1.0)));
     }
 
-    /// Rule 2: a standard deviation, a noise, a ratio, a limit or a threshold below 0.
+    /// Rule 2: a negative bias std.
     #[test]
-    fn validate_rejects_a_negative_number() {
-        let negative: [fn(&mut RtkOptions); 22] = [
-            |o| o.bias_std = -1.0,
-            |o| o.ionosphere_std = -1.0,
-            |o| o.troposphere_std = -1.0,
-            |o| o.bias_noise = -1e-4,
-            |o| o.ionosphere_noise = -1e-4,
-            |o| o.troposphere_noise = -1e-4,
-            |o| o.acceleration_noise_horizontal = -0.1,
-            |o| o.acceleration_noise_vertical = -0.1,
-            |o| o.error_ratio[2] = -300.0,
-            |o| o.acceleration_variance_limit = -0.25,
-            |o| o.max_age = -30.0,
-            |o| o.max_innovation_phase = -5.0,
-            |o| o.max_innovation_code = -30.0,
-            |o| o.phase_error = -0.003,
-            |o| o.phase_error_elevation = -0.003,
-            |o| o.phase_error_baseline = -1.0,
-            |o| o.snr_error = -1.0,
-            |o| o.clock_stability = -5e-12,
-            |o| o.slip_threshold_gf = Some(-0.05),
-            |o| o.slip_threshold_doppler = Some(-1.0),
-            |o| o.baseline = Some(BaselineConstraint::new(-1.0, 1.0)),
-            |o| o.baseline = Some(BaselineConstraint::new(1.0, -1.0)),
-        ];
-        for change in negative {
-            rejects(change);
-        }
+    fn validate_rejects_a_negative_bias_std() {
+        rejects(|o| o.bias_std = -1.0);
+    }
+
+    /// Rule 2: a negative ionosphere std.
+    #[test]
+    fn validate_rejects_a_negative_ionosphere_std() {
+        rejects(|o| o.ionosphere_std = -1.0);
+    }
+
+    /// Rule 2: a negative troposphere std.
+    #[test]
+    fn validate_rejects_a_negative_troposphere_std() {
+        rejects(|o| o.troposphere_std = -1.0);
+    }
+
+    /// Rule 2: a negative bias noise.
+    #[test]
+    fn validate_rejects_a_negative_bias_noise() {
+        rejects(|o| o.bias_noise = -1e-4);
+    }
+
+    /// Rule 2: a negative ionosphere noise.
+    #[test]
+    fn validate_rejects_a_negative_ionosphere_noise() {
+        rejects(|o| o.ionosphere_noise = -1e-4);
+    }
+
+    /// Rule 2: a negative troposphere noise.
+    #[test]
+    fn validate_rejects_a_negative_troposphere_noise() {
+        rejects(|o| o.troposphere_noise = -1e-4);
+    }
+
+    /// Rule 2: a negative horizontal acceleration noise.
+    #[test]
+    fn validate_rejects_a_negative_horizontal_acceleration_noise() {
+        rejects(|o| o.acceleration_noise_horizontal = -0.1);
+    }
+
+    /// Rule 2: a negative vertical acceleration noise.
+    #[test]
+    fn validate_rejects_a_negative_vertical_acceleration_noise() {
+        rejects(|o| o.acceleration_noise_vertical = -0.1);
+    }
+
+    /// Rule 2: a negative error ratio.
+    #[test]
+    fn validate_rejects_a_negative_error_ratio() {
+        rejects(|o| o.error_ratio[2] = -300.0);
+    }
+
+    /// Rule 2: a negative acceleration variance limit.
+    #[test]
+    fn validate_rejects_a_negative_acceleration_variance_limit() {
+        rejects(|o| o.acceleration_variance_limit = -0.25);
+    }
+
+    /// Rule 2: a negative max age.
+    #[test]
+    fn validate_rejects_a_negative_max_age() {
+        rejects(|o| o.max_age = -30.0);
+    }
+
+    /// Rule 2: a negative phase innovation limit.
+    #[test]
+    fn validate_rejects_a_negative_phase_innovation_limit() {
+        rejects(|o| o.max_innovation_phase = -5.0);
+    }
+
+    /// Rule 2: a negative code innovation limit.
+    #[test]
+    fn validate_rejects_a_negative_code_innovation_limit() {
+        rejects(|o| o.max_innovation_code = -30.0);
+    }
+
+    /// Rule 2: a negative phase error.
+    #[test]
+    fn validate_rejects_a_negative_phase_error() {
+        rejects(|o| o.phase_error = -0.003);
+    }
+
+    /// Rule 2: a negative phase error elevation.
+    #[test]
+    fn validate_rejects_a_negative_phase_error_elevation() {
+        rejects(|o| o.phase_error_elevation = -0.003);
+    }
+
+    /// Rule 2: a negative phase error baseline.
+    #[test]
+    fn validate_rejects_a_negative_phase_error_baseline() {
+        rejects(|o| o.phase_error_baseline = -1.0);
+    }
+
+    /// Rule 2: a negative snr error.
+    #[test]
+    fn validate_rejects_a_negative_snr_error() {
+        rejects(|o| o.snr_error = -1.0);
+    }
+
+    /// Rule 2: a negative clock stability.
+    #[test]
+    fn validate_rejects_a_negative_clock_stability() {
+        rejects(|o| o.clock_stability = -5e-12);
+    }
+
+    /// Rule 2: a negative gf threshold.
+    #[test]
+    fn validate_rejects_a_negative_gf_threshold() {
+        rejects(|o| o.slip_threshold_gf = Some(-0.05));
+    }
+
+    /// Rule 2: a negative doppler threshold.
+    #[test]
+    fn validate_rejects_a_negative_doppler_threshold() {
+        rejects(|o| o.slip_threshold_doppler = Some(-1.0));
+    }
+
+    /// Rule 2: a negative baseline length.
+    #[test]
+    fn validate_rejects_a_negative_baseline_length() {
+        rejects(|o| o.baseline = Some(BaselineConstraint::new(-1.0, 1.0)));
+    }
+
+    /// Rule 2: a negative baseline sigma.
+    #[test]
+    fn validate_rejects_a_negative_baseline_sigma() {
+        rejects(|o| o.baseline = Some(BaselineConstraint::new(1.0, -1.0)));
     }
 }
