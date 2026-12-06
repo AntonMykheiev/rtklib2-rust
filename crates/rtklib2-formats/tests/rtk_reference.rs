@@ -673,7 +673,16 @@ fn rtk_gps_niter_agrees_with_the_c_program() {
 }
 
 /// Rule R9 (RR-80), the form of test A for the run `gps_iono` (kinematic, no dynamics,
-/// `pos1-ionoopt` `est-stec`: `RtkIonosphere::Estimate`).
+/// `pos1-ionoopt` `est-stec`: `RtkIonosphere::Estimate`): 115 `Ok` epochs (Q2) and 5 `Err`
+/// epochs of C; 2 outage resets (filter A). The rules and the information are those of
+/// [`check_pair_run`]. Source: the stored `rtk_gps_iono.pos` (115 lines), its trace extract
+/// (5 "point pos error") and its option file (`commands.txt`, section 14, lines 1878-1898).
+/// The six deviations are a rule, within `RTK_KINEMATIC_DEVIATION_BOUND`: outcome G1 of the
+/// one-unit gate (rule G of RR-70, applied by RR-80). D, the largest of the six deviation
+/// differences, is 8.460e-5 in the debug build, 4.999e-5 in the release build, 8.859e-5 in the
+/// debug build with the probe (each diagonal value of `R` times `1 + 2^-52`) and 8.791e-5 in the
+/// release build with the probe (macOS ARM64); D is not above half the bound (5.0e-4) in any of
+/// the four builds.
 #[test]
 fn rtk_gps_iono_agrees_with_the_c_program() {
     check_pair_run("gps_iono", RTK_KINEMATIC_DEVIATION_BOUND);
