@@ -23,20 +23,24 @@
 //! The store keeps only the states in use, with a dense covariance of these states; C keeps
 //! a dense matrix of all possible states (425 x 425 values, 1.44 MB, for two frequencies with
 //! dynamics). With `n` states in use and `m` double differences, the measurement update
-//! (`filter::update`) frees each buffer when its last reader is done. This is a count from
-//! the code, not a measured value. The buffers alive at the same time are, in `f64` values:
+//! (`filter::update`) makes each of its buffers with the capacity of its length and frees
+//! each buffer when its last reader is done. The count below is from the code, not a
+//! measured value; the unit test `rtk::filter::tests::the_buffers_have_the_exact_capacity`
+//! checks that a buffer has the capacity of its length. The buffers alive at the same time
+//! are, in `f64` values:
 //!
 //! * `P`, `H`, `F`, `x`, `Q` and its inverse (at the inversion): `n^2 + 2nm + 2m^2 + n`;
 //! * `P`, `H`, `F`, the inverse, `K` and `x` (after `K`): `n^2 + 3nm + m^2 + n`;
 //! * `P`, `H`, `K`, the new `x` and `I - K H'`: `2n^2 + 2nm + n`;
 //! * `P`, `I - K H'`, the new `P` and the new `x`: `3n^2 + n`.
 //!
-//! One update needs `8 * max` of these four numbers in bytes. It does not count the store
-//! itself, the caller's rows and `R`, the key list, or the work memory of `nalgebra` in the
-//! inversion. GPS only with 10 satellites, L1 and L2, with dynamics (n = 29, m = 36): the
-//! first number is the largest, 5550 values, 44400 bytes (about 44 KB). 40 satellites of
-//! four systems (n = 89, m = 144): the first is again the largest, 75114 values, 600912
-//! bytes (about 600 KB).
+//! These buffers take `8 * max` of these four numbers in bytes. The count leaves out: the
+//! store, the caller's rows and `R`, the list of the keys, the work memory of the inversion
+//! inside `geometry::invert` (a copy of `Q` and the inverse matrix of `nalgebra`, each
+//! `m x m`, and the pivot list of the LU), and the overhead of the allocator. GPS only with
+//! 10 satellites, L1 and L2, with dynamics (n = 29, m = 36): the first number is the
+//! largest, 5550 values, 44400 bytes. 40 satellites of four systems (n = 89, m = 144): the
+//! first is again the largest, 75114 values, 600912 bytes.
 //!
 //! # Known differences from C
 //!
@@ -256,17 +260,19 @@ pub struct RtkOptions {
     /// Initial standard deviation of a troposphere delay (m) (C `std[2]`).
     /// C: option `stats-stdtrop` (`src/options.c:155`), default 0.3 (`src/rtkcmn.c:215`).
     pub troposphere_std: f64,
-    /// Process noise of a phase bias (cycles per square root of s; m with `IonoFree`): the
+    /// Process noise of a phase bias (cycles per square root of s; m per square root of s with `IonoFree`): the
     /// variance grows by its square times the time step (C `prn[0]`, `src/rtkpos.c:862`).
     /// C: option `stats-prnbias` (`src/options.c:158`), default 1e-4 (`src/rtkcmn.c:216`).
     pub bias_noise: f64,
-    /// Process noise of an ionosphere delay (m per 10 km of baseline length): the variance
+    /// Process noise of an ionosphere delay (m per square root of s per 10 km of baseline
+    /// length): the variance
     /// grows by `(noise * bl/1E4 * cos(elevation))^2` times the time step (C `prn[1]`,
     /// `src/rtkpos.c:596`).
     /// C: option `stats-prniono` (`src/options.c:159`), default 1e-3 (`src/rtkcmn.c:216`).
     pub ionosphere_noise: f64,
     /// Process noise of a troposphere delay (m per square root of s): the variance grows by its
-    /// square times the time step (C `prn[2]`, `src/rtkpos.c:619`).
+    /// square times the time step (C `prn[2]`, `src/rtkpos.c:619`). C also uses it for the two
+    /// gradients, as `(0.3 * noise)^2` times the time step (`src/rtkpos.c:623`).
     /// C: option `stats-prntrop` (`src/options.c:160`), default 1e-4 (`src/rtkcmn.c:216`).
     pub troposphere_noise: f64,
     /// Horizontal acceleration noise ((m/s^2) per square root of s): the variance of the
@@ -283,8 +289,8 @@ pub struct RtkOptions {
 }
 
 impl Default for RtkOptions {
-    /// The C defaults (`prcopt_default`, `src/rtkcmn.c:204-226`). The systems and the
-    /// elevation mask come from [`SppOptions::default`].
+    /// The C defaults (`prcopt_default`, `src/rtkcmn.c:204-226`). The systems, the
+    /// elevation mask and `raim` come from [`SppOptions::default`].
     fn default() -> RtkOptions {
         let spp = SppOptions::default();
         RtkOptions {
@@ -556,8 +562,9 @@ pub struct SatelliteStatus {
     pub elevation: Option<f64>,
     /// One entry for each frequency.
     pub frequencies: Vec<FrequencyStatus>,
-    /// Ionosphere delay state (m, at the frequency L1: C scales it by `(FREQL1/freq)^2`,
-    /// `src/rtkpos.c:1294-1303`). C: `x[II]` (`$ION`, `src/rtkpos.c:282`); `None` without the state.
+    /// Vertical ionosphere delay state (m, at the frequency L1). C maps it to each satellite
+    /// with `ionmapf` (`src/rtkpos.c:1243`) and scales it by `(FREQL1/freq)^2`
+    /// (`src/rtkpos.c:1296`). C: `x[II]` (`$ION`, `src/rtkpos.c:282`); `None` without the state.
     pub ionosphere: Option<f64>,
 }
 
@@ -573,8 +580,9 @@ pub struct RtkStates {
     /// Acceleration (ECEF, m/s^2). C: `x[6..8]` (`$VELACC`, `src/rtkpos.c:252`); `None` without dynamics.
     pub acceleration: Option<[f64; 3]>,
     /// Troposphere states of the rover and of the base, in this order: the zenith wet delay
-    /// (m), then the two gradients (north, east; C `grad_n` and `grad_e` scale a mapping
-    /// value and have no unit, `src/rtkpos.c:1172-1174`). C: `x[IT]` to `x[IT+2]`; `$TROP`
+    /// (m), then the two gradients (north, east; C states `Gn` and `Ge`, the comment of
+    /// `src/rtkpos.c:1170`, stored in `x[i+1]` and `x[i+2]`, line 1174; they have no unit, and
+    /// `grad_n` and `grad_e` of lines 1172-1173 are their coefficients). C: `x[IT]` to `x[IT+2]`; `$TROP`
     /// prints only the zenith wet delay (`src/rtkpos.c:291`), so the gradients have no
     /// `rtkoutstat` source. `None` without the state.
     pub troposphere: [Option<[f64; 3]>; 2],
