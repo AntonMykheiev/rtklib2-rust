@@ -1173,7 +1173,7 @@ pub(crate) mod tests {
     /// The words of the D2 pages 1 to 10 of the record A, for the tests of the UBX dispatch.
     pub(crate) fn d2_sample() -> [[u32; 10]; 10] {
         let rows = d2_rows(&d2_raw(Variant::A));
-        std::array::from_fn(|row| rows.words(row))
+        core::array::from_fn(|row| rows.words(row))
     }
 
     fn sat(prn: u8) -> Satellite {
@@ -1348,7 +1348,7 @@ pub(crate) mod tests {
                 for width in &put.widths {
                     shift -= width;
                     let part = (bits >> shift) & ((1_u64 << width) - 1);
-                    if std::ptr::eq(put, a) {
+                    if core::ptr::eq(put, a) {
                         assert_ne!(part, 0, "a zero part in A");
                     }
                     assert!(!seen.contains(&(*width, part)), "equal parts");

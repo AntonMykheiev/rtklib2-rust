@@ -203,8 +203,8 @@ impl SfrbxDecoder {
     /// page does not use it: the times of its record come from the GST week of the page. A
     /// BeiDou subframe does not use it either: the BeiDou week has 13 bits.
     ///
-    /// Gives `Ok(None)` for a system other than GPS, QZSS, GLONASS, Galileo and BeiDou, for a satellite
-    /// that the library has no number for (for example GLONASS `svId` 255), and when the
+    /// Gives `Ok(None)` for a system other than GPS, QZSS, GLONASS, Galileo and BeiDou, for a
+    /// satellite that the library has no number for (for example GLONASS `svId` 255), and when the
     /// subframe, string or page gives no new result. This includes a GLONASS string with a
     /// wrong Hamming code or a string number outside 1 to 15 (`src/rcv/ublox.c:1127-1135`,
     /// where C returns -1; KG2 of [`navmsg::glonass`](crate::navmsg::glonass)), a Galileo
