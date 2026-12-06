@@ -10,7 +10,6 @@ use crate::coord::{dot2, ecef_to_enu, norm, sum_products};
 use crate::math;
 use alloc::vec::Vec;
 use core::f64::consts::{FRAC_PI_2, TAU};
-use nalgebra::DMatrix;
 
 /// Smallest horizontal length squared of the unit vector for which the azimuth is
 /// computed (otherwise the azimuth is 0). C: `1E-12`, `src/rtkcmn.c:3624`.
@@ -98,35 +97,138 @@ pub(crate) fn sqrt_or_zero(x: f64) -> f64 {
 }
 
 /// Inverse of a square matrix of `n` rows (`m` holds the rows one after the other), or
-/// `None` when it cannot be inverted (a zero pivot) or when `m` does not have `n * n`
-/// values. The inverse has the same layout.
+/// `None` when it cannot be inverted or when `m` does not have `n * n` values. The
+/// inverse has the same layout.
 ///
-/// It replaces C `matinv`, `src/rtkcmn.c:1386` (LU decomposition `ludcmp`, line 1336,
-/// and back-substitution `lubksb`, line 1371). The decomposition is the LU
-/// decomposition with partial pivoting of the crate `nalgebra`; the last bits of
-/// the result can differ from C. The values of the result can be NaN or infinite when
-/// the input is: the caller tests them.
+/// This is C `matinv`, `src/rtkcmn.c:1386-1400`, the build without LAPACK: the LU
+/// decomposition with scaled partial pivoting `ludcmp` (line 1336) and the
+/// back-substitution `lubksb` (line 1371), with the same order of every operation. Only
+/// `+ - * /` and the absolute value are used, so the bits are the same on every target.
+/// The work arrays are column-major as in C; the layout of `m` and of the result is by
+/// rows. `None` where C returns -1: a row without a value above 0 in absolute value
+/// (line 1344) or a zero pivot (line 1362). A value that is NaN or infinite in the
+/// input gives values that are not finite, or `None`; the caller tests them.
 pub(crate) fn invert(n: usize, m: &[f64]) -> Option<Vec<f64>> {
     if m.len() != n * n {
         return None;
     }
-    let inverse = DMatrix::from_row_slice(n, n, m).lu().try_inverse()?;
-    let mut out = Vec::with_capacity(n * n);
+    // `a[i + j * n]` is the value of row i and column j, as `A[i+j*n]` in C.
+    let mut a = alloc::vec![0.0; n * n];
     for i in 0..n {
         for j in 0..n {
-            out.push(inverse[(i, j)]);
+            a[i + j * n] = m[i * n + j];
+        }
+    }
+    let indx = lu_decompose(&mut a, n)?;
+    let mut inverse = alloc::vec![0.0; n * n];
+    for j in 0..n {
+        inverse[j + j * n] = 1.0;
+        lu_back_substitute(&a, n, &indx, &mut inverse[j * n..(j + 1) * n]);
+    }
+    let mut out = alloc::vec![0.0; n * n];
+    for i in 0..n {
+        for j in 0..n {
+            out[i * n + j] = inverse[i + j * n];
         }
     }
     Some(out)
 }
 
+/// LU decomposition in place of the column-major matrix `a` (`n` rows); gives the row
+/// exchanges. C: `ludcmp`, `src/rtkcmn.c:1336-1369`. The sign `d` of C has no reader here.
+fn lu_decompose(a: &mut [f64], n: usize) -> Option<Vec<usize>> {
+    let mut vv = alloc::vec![0.0; n];
+    let mut indx = alloc::vec![0usize; n];
+    for i in 0..n {
+        let mut big = 0.0;
+        for j in 0..n {
+            let tmp = a[i + j * n].abs();
+            if tmp > big {
+                big = tmp;
+            }
+        }
+        if big > 0.0 {
+            vv[i] = 1.0 / big;
+        } else {
+            return None;
+        }
+    }
+    // As in C, `imax` is not reset for a column.
+    let mut imax = 0;
+    for j in 0..n {
+        for i in 0..j {
+            let mut s = a[i + j * n];
+            for k in 0..i {
+                s -= a[i + k * n] * a[k + j * n];
+            }
+            a[i + j * n] = s;
+        }
+        let mut big = 0.0;
+        for i in j..n {
+            let mut s = a[i + j * n];
+            for k in 0..j {
+                s -= a[i + k * n] * a[k + j * n];
+            }
+            a[i + j * n] = s;
+            let tmp = vv[i] * s.abs();
+            if tmp >= big {
+                big = tmp;
+                imax = i;
+            }
+        }
+        if j != imax {
+            for k in 0..n {
+                a.swap(imax + k * n, j + k * n);
+            }
+            vv[imax] = vv[j];
+        }
+        indx[j] = imax;
+        if a[j + j * n] == 0.0 {
+            return None;
+        }
+        if j != n - 1 {
+            let tmp = 1.0 / a[j + j * n];
+            for i in j + 1..n {
+                a[i + j * n] *= tmp;
+            }
+        }
+    }
+    Some(indx)
+}
+
+/// Back-substitution for the right-hand side `b`, in place. C: `lubksb`,
+/// `src/rtkcmn.c:1371-1384`.
+fn lu_back_substitute(a: &[f64], n: usize, indx: &[usize], b: &mut [f64]) {
+    // `first` is `ii` of C: the first row with a value that is not zero.
+    let mut first: Option<usize> = None;
+    for i in 0..n {
+        let ip = indx[i];
+        let mut s = b[ip];
+        b[ip] = b[i];
+        if let Some(ii) = first {
+            for j in ii..i {
+                s -= a[i + j * n] * b[j];
+            }
+        } else if s != 0.0 {
+            first = Some(i);
+        }
+        b[i] = s;
+    }
+    for i in (0..n).rev() {
+        let mut s = b[i];
+        for j in i + 1..n {
+            s -= a[i + j * n] * b[j];
+        }
+        b[i] = s / a[i + i * n];
+    }
+}
+
 /// [`invert`], and `None` also when a value of the inverse is not finite.
 ///
-/// This is the rule of known difference K11 for every caller that inverts with LU of
-/// `nalgebra` in place of C `matinv` (`src/rtkcmn.c:1386`): C does not test the values, and
-/// a NaN or infinity would spread through the later sums. Callers: the least squares of
-/// the single point position (`spp`) and the measurement update of the RTK filter
-/// (`rtk::filter`).
+/// This is the rule of known difference K11 for every caller: C `matinv`
+/// (`src/rtkcmn.c:1386`) does not test the values, and a NaN or infinity would spread
+/// through the later sums. Callers: the least squares of the single point position
+/// (`spp`) and the measurement update of the RTK filter (`rtk::filter`).
 pub(crate) fn invert_finite(n: usize, m: &[f64]) -> Option<Vec<f64>> {
     invert(n, m).filter(|inverse| inverse.iter().all(|value| value.is_finite()))
 }
@@ -139,9 +241,8 @@ pub(crate) fn invert_finite(n: usize, m: &[f64]) -> Option<Vec<f64>> {
 /// 4 used satellites, and a matrix that cannot be inverted. As in C, a value whose
 /// sum is negative or NaN is 0.0 (macro `SQRT`, `src/rtkcmn.c:3640`).
 ///
-/// C stops after `MAXSAT` satellites; this function has no limit. The inverse is
-/// computed by the LU decomposition of `nalgebra` in place of C `matinv`, see
-/// `invert`; the last bits can differ from C.
+/// C stops after `MAXSAT` satellites; this function has no limit. The inverse is C
+/// `matinv`, see `invert`.
 ///
 /// ```
 /// use rtklib2_core::geometry::dops;
@@ -500,5 +601,45 @@ mod tests {
         let inverse = invert(n, &identity).unwrap();
         assert_eq!(inverse.len(), 1296);
         assert_eq!(inverse.capacity(), 1296);
+    }
+
+    /// Upstream `utest4` of `test/utest/t_matrix.c:118-130`: invert `B`, compare with `invB`
+    /// within 1e-9; invert again, compare with `B`. The arrays of C are column-major; here
+    /// they are written by rows.
+    #[test]
+    fn invert_agrees_with_the_upstream_test_of_matinv() {
+        let b = [
+            0.813166497303758,
+            0.00986130066092356,
+            0.13889088195695,
+            0.202765218560273,
+        ];
+        let inv_b = [
+            1.24006142464565,
+            -0.0603092514252338,
+            -0.849421938204008,
+            4.97312316323555,
+        ];
+        let first = invert(2, &b).unwrap();
+        for (got, want) in first.iter().zip(&inv_b) {
+            assert!((got - want).abs() < 1e-9, "{got} {want}");
+        }
+        let second = invert(2, &first).unwrap();
+        for (got, want) in second.iter().zip(&b) {
+            assert!((got - want).abs() < 1e-9, "{got} {want}");
+        }
+    }
+
+    /// Pivot rule of `ludcmp`, `src/rtkcmn.c:1343-1361`. For the rows [2, 1000] and [1, 1]
+    /// the scale values are vv = [1e-3, 1]. Column 0: 1e-3 * 2 = 2e-3 is below 1 * 1, so row 1
+    /// is the pivot (plain partial pivoting would take row 0). The inverse is
+    /// [[-1/998, 1 + 2/998], [1/998, -2/998]]; the bits are compared with `==`.
+    #[test]
+    fn invert_takes_the_pivot_of_the_scaled_rows() {
+        let inverse = invert(2, &[2.0, 1000.0, 1.0, 1.0]).unwrap();
+        assert_eq!(
+            inverse,
+            [-(1.0 / 998.0), 1.0 + 2.0 / 998.0, 1.0 / 998.0, -2.0 / 998.0]
+        );
     }
 }

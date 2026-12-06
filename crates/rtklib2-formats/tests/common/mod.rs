@@ -612,16 +612,18 @@ impl Largest {
     }
 }
 
-/// The asserts for one solution and its line of the `.pos` file: the same week, time, position,
-/// Q, ns, deviations, and `age` and `ratio` as in the file, within the bounds above (R16).
-/// `context` is written before `epoch` in each message; the difference is added to `largest`.
-pub fn assert_pos_line(
+/// The asserts of the values of one solution and its line of the `.pos` file: the same week,
+/// time, position, Q, ns and deviations, within the bounds above (R16). `context` is written
+/// before `epoch` in each message; the difference is added to `largest`. It does not look at
+/// `age` and `ratio`.
+pub fn assert_pos_values(
     context: &str,
     index: usize,
     solution: &Solution,
     line: &PosLine,
     largest: &mut Largest,
-) {
+    deviation_bound: f64,
+) -> PosDifference {
     let d = compare_pos_line(solution, line);
     largest.add(&d);
     assert!(d.same_week, "{context}epoch {index}: week");
@@ -644,11 +646,50 @@ pub fn assert_pos_line(
     );
     for (column, value) in d.deviations.iter().enumerate() {
         assert!(
-            *value <= DEVIATION_BOUND,
+            *value <= deviation_bound,
             "{context}epoch {index}: deviation {column} differs by {value}"
         );
     }
+    d
+}
+
+/// The asserts for one single point solution and its line of the `.pos` file: the values of
+/// [`assert_pos_values`], and `age` and `ratio` as in the file.
+pub fn assert_pos_line(
+    context: &str,
+    index: usize,
+    solution: &Solution,
+    line: &PosLine,
+    largest: &mut Largest,
+) {
+    let d = assert_pos_values(context, index, solution, line, largest, DEVIATION_BOUND);
     assert!(d.age_ratio_none, "{context}epoch {index}: age and ratio");
+}
+
+/// The asserts for one RTK solution and its line of the `.pos` file: the values of
+/// [`assert_pos_values`] with the bound `deviation_bound` of the six deviations; the age text
+/// (`%.2f`, the width of `%6.2f` left out) equals the text of the file; `ratio` is `None` and
+/// the line prints 0.0. It gives the difference of the line.
+pub fn assert_rtk_pos_line(
+    context: &str,
+    index: usize,
+    solution: &Solution,
+    line: &PosLine,
+    largest: &mut Largest,
+    deviation_bound: f64,
+) -> PosDifference {
+    let d = assert_pos_values(context, index, solution, line, largest, deviation_bound);
+    let age = solution.age.expect("an RTK solution has an age");
+    assert_eq!(
+        format!("{age:.2}"),
+        format!("{:.2}", line.age),
+        "{context}epoch {index}: age text"
+    );
+    assert!(
+        solution.ratio.is_none() && line.ratio == 0.0,
+        "{context}epoch {index}: ratio"
+    );
+    d
 }
 
 /// Prints the largest differences of a comparison.
@@ -1839,3 +1880,12 @@ pub fn conf_value<'a>(entries: &'a [(String, String)], key: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no key {key}"))
         .1
 }
+
+/// Bound of the six deviations of a kinematic RTK run (m), start value. Measured on the run
+/// `gps_nodyn`. Planner of RR-68, macOS: LU of `nalgebra` 1.95e-4, a change of `R` by one
+/// unit in the last place 1.71e-4. Implementer of RR-68, with the exact C inverse, macOS
+/// ARM64, local stable: debug build 1.833e-4 (sdn, epoch 97), release build 4.999e-5. The
+/// check passes inside 1e-3 on Linux, macOS and Windows in the CI of the head `2c7b9fb`
+/// (the values are not printed there). The filter of a kinematic run is ill-conditioned, so
+/// a last bit of the input moves the print by more than one print step.
+pub const RTK_KINEMATIC_DEVIATION_BOUND: f64 = 1e-3;

@@ -8,15 +8,28 @@
 //! observations give zero-difference residuals (`zdres`), double differences (`ddres`),
 //! a time update of the states (`udstate`, with the cycle slip detection `detslp_*`) and
 //! a Kalman filter measurement update (`filter`, `src/rtkcmn.c:1479`). The C chain of one
-//! epoch is `rtkpos`, then `pntpos` for the rover, then `relpos` with `udstate`, the
+//! epoch is `rtkpos`, then `pntpos` for the rover (not when the variance of the first
+//! position state is negative or NaN, `src/rtkpos.c:2373`), then `relpos` with `udstate`, the
 //! iterations of `zdres`, `ddres` and `filter`, the post-fit `ddres` and `valpos`. A solution
-//! is a float solution.
+//! is a float solution (`Float` or `Dgps` of [`crate::spp::SolutionStatus`]); with
+//! [`RtkOptions::output_single`] it can be a single point solution when `relpos` ends early or
+//! its iteration fails (`src/rtkpos.c:2096-2099`, `2231`).
 //!
-//! This module holds the types that the engine and its callers share: [`RtkOptions`],
-//! [`RtkEvent`] (the C messages `errmsg` of `src/rtkpos.c:366`) and the status views
-//! [`SatelliteStatus`], [`FrequencyStatus`] and [`RtkStates`] (the C status lines of
-//! `rtkoutstat`, `src/rtkpos.c:217-323`). It also holds two crate-private building blocks:
-//! the store of the states (C `rtk->x`, `rtk->P`, `rtk->ssat`) and the measurement update.
+//! This module holds the engine [`Rtk`] and the types that the engine and its callers share:
+//! [`RtkOptions`], [`RtkEvent`] (the C messages `errmsg` of `src/rtkpos.c:366`) and the status
+//! views [`SatelliteStatus`], [`FrequencyStatus`] and [`RtkStates`] (the C status lines of
+//! `rtkoutstat`, `src/rtkpos.c:217-323`). The engine is built from crate-private modules, one
+//! for each part of the C code:
+//!
+//! * `state`: the store of the states (C `rtk->x`, `rtk->P`), the satellite tracks (C
+//!   `rtk->ssat`) and the observation records;
+//! * `filter`: the measurement update of the states (C `filter`);
+//! * `residuals`: the zero-difference residuals, the common satellites and the double
+//!   differences (C `zdres`, `selsat`, `ddres`);
+//! * `slip`: the cycle slip detectors (C `detslp_*`);
+//! * `update`: the time update of the states (C `udstate`);
+//! * `relative`: one epoch (C `rtkpos` and `relpos`) with the solution that C keeps between
+//!   the epochs.
 //!
 //! # Memory
 //!
@@ -36,16 +49,17 @@
 //!
 //! These buffers take `8 * max` of these four numbers in bytes. The count leaves out: the
 //! store, the caller's rows and `R`, the list of the keys, the work memory of the inversion
-//! inside `geometry::invert` (a copy of `Q` and the inverse matrix of `nalgebra`, each
-//! `m x m`, and the pivot list of the LU), and the overhead of the allocator. GPS only with
+//! inside `geometry::invert` (the copy of `Q` and the inverse, each `m x m`, and the pivot
+//! and scale lists of `m` values), and the overhead of the allocator. GPS only with
 //! 10 satellites, L1 and L2, with dynamics (n = 29, m = 36): the first number is the
 //! largest, 5550 values, 44400 bytes. 40 satellites of four systems (n = 89, m = 144): the
 //! first is again the largest, 75114 values, 600912 bytes.
 //!
 //! # Known differences from C
 //!
-//! K11: the inverse of the measurement update is the LU of `nalgebra`, not `matinv`; the last
-//! bits can differ. D12: events have no length limit (C `MAXERRMSG`, `src/rtklib.h:290`).
+//! K11: the inverse of the measurement update is C `matinv`; `geometry::invert_finite` gives
+//! `None` (an error) for an inverse with a value that is not finite, where C goes on.
+//! D12: events have no length limit (C `MAXERRMSG`, `src/rtklib.h:290`).
 //!
 //! D14: only the bits 0 and 1 of the LLI are read. C puts the bits 0x40 and 0x80 of a decoder
 //! into the saved rover LLI by the OR of line 719 (`src/rtkpos.c`), and only in a forward run
@@ -60,17 +74,22 @@
 //! elevation 0, lines 1996 and 475); then C adds a phase bias state for it (918-920), and from the
 //! next epoch on that state is part of the offset that `udbias` adds to every phase bias of the
 //! frequency (906-915). In a double difference of two GLONASS satellites with different channels
-//! the offset does not cancel (1320), so the float position can differ.
+//! the offset does not cancel (1320), so the float position and the events (C 747, 851) can
+//! differ.
 
+use crate::ephemeris::Navigation;
 use crate::error::Error;
+use crate::obs::ObsEpoch;
 use crate::sat::{Satellite, System};
 use crate::signal::Code;
-use crate::spp::SppOptions;
+use crate::spp::{Solution, Spp, SppOptions};
 use alloc::vec::Vec;
 
 mod state;
 
 mod filter;
+
+mod relative;
 
 mod residuals;
 
@@ -101,6 +120,180 @@ const DEFAULT_TROPOSPHERE_NOISE: f64 = 1e-4; // C: `prn[2]`, `src/rtkcmn.c:216`
 const DEFAULT_ACCELERATION_NOISE_HORIZONTAL: f64 = 1e-1; // C: `prn[3]`, `src/rtkcmn.c:216`
 const DEFAULT_ACCELERATION_NOISE_VERTICAL: f64 = 1e-2; // C: `prn[4]`, `src/rtkcmn.c:216`
 const DEFAULT_ACCELERATION_VARIANCE_LIMIT: f64 = 0.25; // C: `thresar[1]`, `src/rtkcmn.c:218`
+
+/// The RTK engine: one rover and one base station, float solution (C `rtkpos` and `relpos`,
+/// `src/rtkpos.c:2346` and `1977`, without ambiguity resolution), forward in time.
+///
+/// Make it with [`Rtk::new`] and call [`Rtk::solve`] once for each rover epoch, in time
+/// order. The engine keeps the filter states, the satellite tracks and the last solution
+/// between the calls, as the C `rtk_t` does. The crate `rtklib2-formats` reads the
+/// observation and navigation files; this crate does no input or output.
+///
+/// In this version the engine takes the Saastamoinen model for the troposphere, no
+/// ionosphere state, no baseline constraint and no base interpolation: [`Rtk::new`] rejects
+/// the options that ask for more (see there).
+///
+/// ```
+/// use rtklib2_core::Error;
+/// use rtklib2_core::ephemeris::Navigation;
+/// use rtklib2_core::obs::ObsEpoch;
+/// use rtklib2_core::rtk::{Rtk, RtkOptions};
+/// use rtklib2_core::time::Time;
+///
+/// let mut rtk = Rtk::new(RtkOptions::default())?;
+/// let time = Time::from_gps_week(1316, 518_400.0)?;
+/// // an epoch without records: no solution
+/// let epoch = ObsEpoch { time, satellites: Vec::new(), code_selection: None };
+/// let nav = Navigation::new(Vec::new(), None);
+/// let base_position = [-3_978_242.4348, 3_382_841.1715, 3_649_902.7667];
+/// assert_eq!(
+///     rtk.solve(&epoch, &epoch, &base_position, &nav),
+///     Err(Error::NoObservations)
+/// );
+/// # Ok::<(), Error>(())
+/// ```
+///
+/// # Known differences from C
+///
+/// A rover epoch without a record of the systems gives [`Error::NoObservations`] and changes
+/// nothing (known difference D15): C `procpos` skips such an epoch (`src/postpos.c:461`).
+/// C `qsort` is not stable, so of two records of one satellite in an epoch C keeps one without
+/// a fixed rule (`sortobs`, `src/rtkcmn.c:3110-3136`); the engine keeps the first.
+#[derive(Clone, Debug)]
+pub struct Rtk {
+    options: RtkOptions,
+    /// The single point position of the rover (C `pntpos`, called by `rtkpos`).
+    spp: Spp,
+    /// The states (C `rtk->x`, `rtk->P`).
+    states: state::States,
+    /// The satellite tracks (C `rtk->ssat`).
+    tracks: state::Tracks,
+    /// The fields of C `rtk->sol` that the float engine writes.
+    solution: relative::SolutionCopy,
+    /// The time since the last epoch (s) (C `rtk->tt`, 0 at the start).
+    tt: f64,
+    /// The events of the last call.
+    events: Vec<RtkEvent>,
+}
+
+impl Rtk {
+    /// Makes an engine. C: `rtkinit`, `src/rtkpos.c:2241-2273`.
+    ///
+    /// Gives [`Error::InvalidOptions`] when an option is not valid (the number of frequencies is
+    /// not 1 to 4, the number of iterations is 0, a number is not finite or is negative where
+    /// it must not be), and for the options that this version does not handle yet:
+    /// `ionosphere` is not [`RtkIonosphere::Off`] (an estimated ionosphere or the
+    /// ionosphere-free combination, task RR-70), `troposphere` is not
+    /// [`RtkTroposphere::Model`] (an estimated troposphere, task RR-70), `baseline` is set (the
+    /// baseline length constraint, task RR-71) or `interpolate_base` is true (task RR-71).
+    pub fn new(options: RtkOptions) -> Result<Rtk, Error> {
+        options.validate()?;
+        if options.ionosphere != RtkIonosphere::Off
+            || options.troposphere != RtkTroposphere::Model
+            || options.baseline.is_some()
+            || options.interpolate_base
+        {
+            return Err(Error::InvalidOptions);
+        }
+        let spp = Spp::new(SppOptions {
+            elevation_mask: options.elevation_mask,
+            systems: options.systems.clone(),
+            raim: options.raim,
+        });
+        Ok(Rtk {
+            options,
+            spp,
+            states: state::States::new(),
+            tracks: state::Tracks::new(),
+            solution: relative::SolutionCopy::default(),
+            tt: 0.0,
+            events: Vec::new(),
+        })
+    }
+
+    /// Solves one epoch. C: `rtkpos` with `relpos`, `src/rtkpos.c:2346` and `1977`.
+    ///
+    /// `rover` and `base` are the observations of the two receivers, `base_position` is the
+    /// ECEF position of the base station (m, C `rtk->rb`, `src/rtkpos.c:2360-2363`). The base
+    /// epoch is the one that the caller paired with the rover epoch (the closest base epoch
+    /// in time: C `inputobs`, `src/postpos.c:285-296`); the engine does not pair. Records of
+    /// systems that are not in [`RtkOptions::systems`] are dropped first, as C `rnx2rtkp`
+    /// does (`src/postpos.c:457-461`).
+    ///
+    /// The call gives `Ok` exactly when C writes a solution line: the status is not "none".
+    /// The status is [`SolutionStatus::Float`], or [`SolutionStatus::Dgps`] when fewer than 4
+    /// satellites have a valid phase. With [`RtkOptions::output_single`] it can also be
+    /// [`SolutionStatus::Single`]: C then keeps the status of the single point position when
+    /// the relative step ends early or its iteration fails (`src/rtkpos.c:2096-2099`, 2231,
+    /// 2402-2404); on these paths, when the single point position was skipped, the status is
+    /// the one that an earlier call left. The values of the solution depend on how far the
+    /// call came:
+    ///
+    /// * The relative step reached the float solution (`src/rtkpos.c:2192-2209`, also after
+    ///   a failed iteration, 2079-2109): `position` and `covariance` are those of the states
+    ///   of the filter (after the time update, and after the measurement update only when
+    ///   every iteration and the post-fit residuals of the rover succeeded, 2115 and
+    ///   2124-2125); with dynamics `velocity` is the filter velocity (without a clock
+    ///   drift).
+    /// * The relative step ended before it (no base record, 2413; base position error, 2016;
+    ///   age error, 2032; no common satellite, 2039): they are the values of the single point
+    ///   position of this call, or the values that an earlier call left (which can be the
+    ///   filter's) when the single point position failed or was skipped. There is no `Ok`
+    ///   without `output_single` on these paths and after a failed iteration.
+    ///
+    /// `age` is the time difference of rover and base in s as a 32-bit value (the C `float`)
+    /// from the age test on (2030, also after an age error); before it, it is 0.0 after a
+    /// converged single point position (`src/pntpos.c:456`), else the value of an earlier
+    /// call. `satellites` is the C `ns`: the count of the post-fit step (2128-2133); when
+    /// there was no post-fit step (an early end, a failed iteration, or post-fit residuals
+    /// of the rover that failed, 2115) the count that the single point position of this
+    /// call left, or that of an earlier call when that step failed or was skipped. `ratio`
+    /// is `None` (there is no ambiguity resolution). `velocity` is the last one written: by
+    /// the filter (2203), by the single point position (`src/pntpos.c:693-695`), or `None`
+    /// after the zero velocity of a position without a velocity. `time` is the C `sol.time`:
+    /// the observation time minus the clock bias when the single point position of this call
+    /// converged, the observation time when it did not (`src/pntpos.c:441` and `663`) or was
+    /// skipped (`src/rtkpos.c:2382`). `clock_bias` and `time_offsets` are those of the last single
+    /// point position that converged, in this call or an earlier one (C `dtr`,
+    /// `src/pntpos.c:442-448`). `raim_excluded` is `None` when the single point position of
+    /// this call did not run RAIM, failed, or was skipped.
+    ///
+    /// Else the call gives `Err` with the error of the step that ended the epoch, in this
+    /// order of the C code: the error of the single point position (without dynamics, C
+    /// returns at once), [`Error::NoBaseObservations`] (the base epoch has no record),
+    /// [`Error::BasePositionUnknown`], [`Error::AgeOfDifferential`] (the age is above
+    /// [`RtkOptions::max_age`]), [`Error::NoCommonSatellites`], [`Error::RoverPositionUnknown`],
+    /// [`Error::TooFewDoubleDifferences`] and [`Error::SingularMatrix`] (the measurement
+    /// update failed). A rover epoch without a record of the systems gives
+    /// [`Error::NoObservations`] and changes nothing (known difference D15 of this
+    /// engine). [`Rtk::events`] lists what happened in the call, also after an `Err`.
+    ///
+    /// The static start of C (`src/rtkpos.c:2386-2394`) is not ported.
+    ///
+    /// [`SolutionStatus::Float`]: crate::spp::SolutionStatus::Float
+    /// [`SolutionStatus::Dgps`]: crate::spp::SolutionStatus::Dgps
+    /// [`SolutionStatus::Single`]: crate::spp::SolutionStatus::Single
+    pub fn solve(
+        &mut self,
+        rover: &ObsEpoch,
+        base: &ObsEpoch,
+        base_position: &[f64; 3],
+        nav: &Navigation,
+    ) -> Result<Solution, Error> {
+        relative::solve(self, rover, base, base_position, nav)
+    }
+
+    /// The events of the last call of [`Rtk::solve`], in the order of the C code. The list is
+    /// cleared at the start of each call.
+    pub fn events(&self) -> &[RtkEvent] {
+        &self.events
+    }
+
+    /// The options of the engine.
+    pub fn options(&self) -> &RtkOptions {
+        &self.options
+    }
+}
 
 /// The kind of the solution. C: `pos1-posmode`, `PMODE_KINEMA` and `PMODE_STATIC`
 /// (`src/rtklib.h`).
@@ -375,8 +568,6 @@ impl RtkOptions {
     /// and `min_lock` (the lock count of a new bias is `-min_lock`, `src/rtkpos.c:856`).
     /// A value of 0 passes for the ratios and standard deviations; what a ratio of 0 does
     /// is the rule of C `varerr` (`src/rtkpos.c:401-447`), ported by RR-66.
-    // Used first by `Rtk::new` of task RR-68.
-    #[allow(dead_code)]
     pub(crate) fn validate(&self) -> Result<(), Error> {
         let frequencies_ok = (1..=state::MAX_FREQUENCIES).contains(&self.frequencies);
         #[rustfmt::skip]
@@ -904,5 +1095,37 @@ mod tests {
     #[test]
     fn validate_rejects_a_negative_error_ratio_of_the_first_frequency() {
         rejects(|o| o.error_ratio[0] = -300.0);
+    }
+
+    /// `Rtk::new` takes the default options, rejects invalid options, and rejects each option
+    /// that a later task of the slice lifts (RR-70: the ionosphere and the troposphere;
+    /// RR-71: the baseline constraint and the base interpolation).
+    #[test]
+    fn new_accepts_the_default_and_rejects_the_options_of_later_tasks() {
+        assert!(Rtk::new(RtkOptions::default()).is_ok());
+        let rejected = |change: &dyn Fn(&mut RtkOptions)| {
+            let mut options = RtkOptions::default();
+            change(&mut options);
+            assert_eq!(Rtk::new(options).unwrap_err(), Error::InvalidOptions);
+        };
+        rejected(&|o| o.ionosphere = RtkIonosphere::IonoFree);
+        rejected(&|o| o.ionosphere = RtkIonosphere::Estimate);
+        rejected(&|o| o.troposphere = RtkTroposphere::Estimate);
+        rejected(&|o| o.troposphere = RtkTroposphere::EstimateGradient);
+        rejected(&|o| o.baseline = Some(BaselineConstraint::new(10.0, 0.1)));
+        rejected(&|o| o.interpolate_base = true);
+        rejected(&|o| o.frequencies = 0); // `validate` runs first
+    }
+
+    /// `Rtk::options` gives the options of `new`.
+    #[test]
+    fn options_gives_the_options_of_new() {
+        let options = RtkOptions {
+            dynamics: false,
+            ..RtkOptions::default()
+        };
+        let rtk = Rtk::new(options.clone()).unwrap();
+        assert_eq!(rtk.options(), &options);
+        assert!(rtk.events().is_empty());
     }
 }

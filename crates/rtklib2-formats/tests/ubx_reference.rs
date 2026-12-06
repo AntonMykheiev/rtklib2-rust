@@ -11,6 +11,7 @@ mod common;
 mod convbin;
 mod local_record;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use common::PosLine;
@@ -19,7 +20,7 @@ use local_record::{
     LOCAL_FOLDER_PREFIX, LOCAL_RECORD, LocalRecord, RECORD_SYSTEM_ORDER, RECORD_SYSTEMS,
     ZEDF9P_20261205, ZEDF9P_20261205_COUNTS, data_set_files, local_file, quiet_panics,
     read_local_record, rinex2_gnav_relative, rinex2_nav_relative, rinex2_obs_relative,
-    rinex3_nav_relative, spp_gps_pos_relative, ubx_log_relative,
+    rinex3_nav_relative, rinex3_obs_relative, spp_gps_pos_relative, ubx_log_relative,
 };
 use rtklib2_core::Error;
 use rtklib2_core::ephemeris::{GroupDelay, Navigation, ura_index};
@@ -200,31 +201,21 @@ fn local_observations() {
                     rinex_type,
                 );
                 let signal = slot.and_then(|index| sat.slots[index].as_ref());
-                let value = signal
-                    .and_then(|signal| match kind {
-                        b'L' => signal.phase,
-                        b'D' => signal.doppler,
-                        b'S' => signal.snr,
-                        _ => signal.pseudorange,
-                    })
-                    .filter(|value| *value != 0.0);
+                let kind = char::from(kind);
+                let value = signal.and_then(|signal| convbin::signal_kind_value(signal, kind));
                 assert!(
                     value.is_some() == field.value.is_some(),
                     "O4 the field is blank exactly when there is no value"
                 );
                 if let (Some(value), Some(printed)) = (value, field.value) {
                     assert!(
-                        (value % convbin::OBS_MODULUS - printed).abs()
-                            <= convbin::print_bound(convbin::VALUE_DECIMALS),
+                        convbin::printed_value_matches(value, printed),
                         "O4 the value of the field"
                     );
                 }
 
                 // O5 the LLI digit of a phase field and the blank deviation.
-                let expected_lli = signal
-                    .filter(|_| kind == b'L')
-                    .map(|signal| signal.lli & convbin::LLI_MASK)
-                    .filter(|lli| *lli != 0);
+                let expected_lli = convbin::printed_lli(signal, kind);
                 assert!(field.lli == expected_lli, "O5 the LLI digit");
                 assert!(field.deviation_blank, "O5 the deviation column is blank");
             }
@@ -1173,4 +1164,137 @@ fn local_spp_rinex() {
     let results = run_gps_spp(&obs.epochs, &nav);
     let lines = local_pos_lines(&folder);
     check_spp_rules(&results, &lines, &spp_counts(&record));
+}
+
+/// Rules H0 to H5 (RR-72): the observations that the RAWX decoder gives for every system,
+/// after the rules that convbin applies (`convbin::written_epochs_304`), against the 3.04
+/// observation file of run 2 and against the record. The counts come from the record
+/// (`count`), never from this test.
+///
+/// A pass shows, for each system that has records in the file, that the codes, the type
+/// list, the satellites, the values and the LLI digits of the decoder equal the file.
+/// It shows this for BeiDou, QZSS and NavIC only as far as the log holds their records.
+/// The order of the types of a list is not compared (the limit L1 of the record).
+#[test]
+#[ignore = "local data (Q3)"]
+fn local_observations_304() {
+    quiet_panics();
+    let folder = common::local_testdata_dir();
+    let record_file = local_file(&folder, LOCAL_RECORD);
+    let record = read_local_record(&record_file, ZEDF9P_20261205, &ZEDF9P_20261205_COUNTS);
+    let log_file = local_file(&folder, &ubx_log_relative(ZEDF9P_20261205));
+    let obs_file = local_file(&folder, &rinex3_obs_relative(ZEDF9P_20261205));
+    let log_bytes = std::fs::read(log_file);
+    assert!(log_bytes.is_ok(), "H0 the log can be read");
+    let log = convbin::decode_ubx_log(&log_bytes.unwrap_or_default());
+    let obs = convbin::read_obs_304(&obs_file);
+    let (written, shared) = convbin::written_epochs_304(&log.epochs, &obs.types);
+    let scanned = convbin::scanned_types_304(&log.epochs);
+
+    // H0 premises. A: K2 (`src/rcv/ublox.c:443`, `src/rcv/ublox.c:532`): an epoch with
+    // `MAXOBS` satellites already loses later signals. B: K1, no slot has two signals.
+    // C: every body line that is not an epoch line is a record line of a system.
+    assert!(
+        log.epochs
+            .iter()
+            .all(|epoch| epoch.satellites.len() < convbin::MAXOBS),
+        "H0A an epoch has MAXOBS satellites or more (K2)"
+    );
+    assert!(shared == 0, "H0B a slot has two signals (K1)");
+    assert!(
+        record.count("N16")[1] == record.count("N03").iter().sum::<u64>(),
+        "H0C the record lines of the file are the sum of the systems"
+    );
+
+    // H1 counts. The set must have epochs, so the comparisons cannot pass on an empty set.
+    assert!(record.count("N01")[1] > 0, "H1A the file has epochs");
+    assert!(
+        as_record_count(obs.epochs.len()) == record.count("N01")[1],
+        "H1B the number of epochs of the file"
+    );
+    assert!(
+        as_record_count(written.len()) == record.count("N01")[1],
+        "H1C the number of written epochs"
+    );
+    let by_system = record.count("N03");
+    let in_file = counts_per_system(
+        obs.epochs
+            .iter()
+            .flat_map(|epoch| epoch.satellites.iter().copied()),
+    );
+    let in_written = counts_per_system(
+        written
+            .iter()
+            .flat_map(|epoch| epoch.satellites.iter().map(|sat| sat.satellite)),
+    );
+    assert!(
+        in_file[..] == by_system[..],
+        "H1D the satellites per system in the file"
+    );
+    assert!(
+        in_written[..] == by_system[..],
+        "H1E the satellites per system in the written epochs"
+    );
+    let same_type_counts = RECORD_SYSTEM_ORDER
+        .iter()
+        .zip(record.count("N05"))
+        .all(|(system, n)| as_record_count(obs.types_of(*system).len()) == *n);
+    assert!(same_type_counts, "H1F the number of types per system");
+
+    // H2 types: the set of the header types of each system equals the set that the scan
+    // of the decoder gives.
+    let same_types = RECORD_SYSTEM_ORDER.iter().all(|system| {
+        let header: BTreeSet<&str> = obs.types_of(*system).iter().map(String::as_str).collect();
+        let scan: BTreeSet<&str> = scanned
+            .iter()
+            .filter(|(listed, _)| listed == system)
+            .flat_map(|(_, set)| set.iter().map(String::as_str))
+            .collect();
+        header == scan
+    });
+    assert!(same_types, "H2A the types of each system");
+
+    for (written_epoch, epoch_text) in written.iter().zip(&obs.epochs) {
+        // H3 the same satellites in the same order, and the time.
+        let same_satellites = written_epoch
+            .satellites
+            .iter()
+            .map(|sat| sat.satellite)
+            .eq(epoch_text.satellites.iter().copied());
+        assert!(same_satellites, "H3A the satellites and their order");
+        let text_time = Time::from_calendar(epoch_text.calendar);
+        assert!(text_time.is_ok(), "H3B the time of the file is a time");
+        let time_difference = written_epoch.time - text_time.unwrap_or(written_epoch.time);
+        assert!(
+            time_difference.abs() <= convbin::print_bound(convbin::SECOND_DECIMALS),
+            "H3C the epoch time"
+        );
+
+        for (sat, fields) in written_epoch.satellites.iter().zip(&epoch_text.fields) {
+            let codes = convbin::slot_codes(&sat.slots);
+            let types = obs.types_of(sat.satellite.system());
+            for (rinex_type, field) in types.iter().zip(fields) {
+                // H4 the value of the field: the kind of the signal in the slot of the type.
+                let kind = rinex_type.chars().next().unwrap_or('?');
+                let slot = convbin::rinex3_slot(&codes, rinex_type);
+                let signal = slot.and_then(|index| sat.slots[index].as_ref());
+                let value = signal.and_then(|signal| convbin::signal_kind_value(signal, kind));
+                assert!(
+                    value.is_some() == field.value.is_some(),
+                    "H4A the field is blank exactly when there is no value"
+                );
+                if let (Some(value), Some(printed)) = (value, field.value) {
+                    assert!(
+                        convbin::printed_value_matches(value, printed),
+                        "H4B the value of the field"
+                    );
+                }
+
+                // H5 the LLI digit of a phase field and the blank deviation.
+                let expected_lli = convbin::printed_lli(signal, kind);
+                assert!(field.lli == expected_lli, "H5A the LLI digit");
+                assert!(field.deviation_blank, "H5B the deviation column is blank");
+            }
+        }
+    }
 }

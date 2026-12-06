@@ -1,21 +1,23 @@
 //! The C rules of `convbin` for the observation file and for the GPS navigation file,
 //! the parsers of its RINEX 2.11 observation and navigation files, the parser of its 3.04
-//! navigation file for the Galileo, BeiDou and QZSS records (tasks RR-31 and RR-32), and the
+//! navigation file for the Galileo, BeiDou and QZSS records (tasks RR-31 and RR-32), the
+//! parser of its 3.04 observation file for every system (task RR-72, rules W1 to W7), and the
 //! inputs and the comparison of the SPP run of `rnx2rtkp` (task RR-29, stages 2 to 4). The C source
 //! is RTKLIB-EX at the reference commit (`reference/RTKLIB-EX`, commit 62d4677). A C
 //! line is cited as `<path>.c:<n>`.
 //!
 //! The ports here are the oracle of the local tests `local_observations`,
 //! `local_navigation`, `local_spp`, `local_glonass_records`, `local_galileo_records`,
-//! `local_beidou_records` and `local_qzss_records`. They
+//! `local_beidou_records`, `local_qzss_records` and `local_observations_304`. They
 //! do not call the code under test for a rule:
-//! `c_slot` does not call `c_keeps` of `src/ubx/rawx.rs`, and the file parser does not
+//! `c_slot` does not call `sig_idx` of `src/ubx/rawx.rs`, and the file parser does not
 //! use the RINEX readers of the library (the observation reader joins the types into
 //! codes, so it loses which field is blank, and RR-53 is changing it).
 //!
 //! This module never prints anything. The types of this module derive no `Debug`, and
 //! an error text names a rule id (V1 to V7 for the observation file, V1 and F2 to F5 for
-//! the 2.11 navigation files, V1, F2, F3 and F6 to F8 for the 3.04 navigation file), a
+//! the 2.11 navigation files, V1, F2, F3 and F6 to F8 for the 3.04 navigation file, V1 and
+//! W1 to W7 for the 3.04 observation file), a
 //! line number and a fixed reason, never the text of a line, so a failing local test cannot
 //! leak a value of a local file.
 //!
@@ -348,7 +350,8 @@ pub fn sfrbx_premises(bytes: &[u8]) -> SfrbxPremises {
 
 /// The C slot of a decoded signal: port of `sig_idx` (`src/rcv/ublox.c:284-300`), with
 /// `Code::frequency_index` as `code2idx`. `None` is C -1 (the signal is dropped). Do
-/// not call or copy `c_keeps` of `rawx.rs`: this port is the oracle of the test.
+/// not call or copy `sig_idx` of `rawx.rs`: this port is the oracle of the test, so the
+/// two ports of one C function are on purpose.
 pub fn c_slot(system: System, code: Code) -> Option<usize> {
     match (system, code) {
         // GPS L2 CM, `src/rcv/ublox.c:289`.
@@ -387,7 +390,7 @@ pub fn c_slots(system: System, signals: &[SignalObs]) -> ([Option<usize>; SLOTS]
 /// (`src/rinex.c:2380-2429`, with the 2.12 branches), without the mask (convbin sets
 /// every mask to `1`, `app/consapp/convbin/convbin.c:438-441`, so the mask never
 /// skips). `codes` is the code of each slot. The first slot in slot order that fits
-/// wins. Panics for a version above 299: the version 3 branch is not ported.
+/// wins. Panics for a version above 299: the version 3 branch is `rinex3_slot`.
 pub fn rinex2_slot(
     version: u32,
     system: System,
@@ -502,14 +505,32 @@ fn written_sat(satellite: Satellite, signals: &[SignalObs]) -> (WrittenSat, bool
 ///    phase that is not 0.0, and that has a flag, gets the slip bit, and the flag is
 ///    cleared;
 /// 4. the satellite filter (`src/rinex.c:2483-2504`), in the order of the epoch, while
-///    fewer than `MAXOBS` are kept: the system is in the file (`in_version_211`) and at
-///    least one header type gives a slot (`rinex2_slot`);
+///    fewer than `MAXOBS` are kept. The filter of this function (version 2.11): the
+///    system is in the file (`in_version_211`) and at least one header type gives a slot
+///    (`rinex2_slot`). The filter of `written_epochs_304` (version 3.04): the list of the
+///    system of the satellite has a type that gives a slot (`rinex3_slot`). Steps 1 to 3
+///    and 5 and the `MAXOBS` stop are the same, in `written_epochs_where`;
 /// 5. no satellite kept: the epoch is not written (`src/rinex.c:2505`); the flags of
 ///    step 3 stay.
 ///
 /// `screent_ttol` (`src/convrnx.c:1057`) is true without `-ts`, `-te` and `-ti`
 /// (`src/convrnx.c:1022-1030`), and the run uses none of them.
 pub fn written_epochs(epochs: &[ObsEpoch], types: &[String]) -> (Vec<WrittenEpoch>, usize) {
+    written_epochs_where(epochs, |sat| {
+        let codes = slot_codes(&sat.slots);
+        in_version_211(sat.satellite.system())
+            && types.iter().any(|rinex_type| {
+                rinex2_slot(RINEX_VERSION, sat.satellite.system(), &codes, rinex_type).is_some()
+            })
+    })
+}
+
+/// Steps 1 to 3 and 5 of `convobs` and the `MAXOBS` stop of step 4, with the filter of
+/// step 4 given by `keeps`. The one owner of these steps (see `written_epochs`).
+fn written_epochs_where(
+    epochs: &[ObsEpoch],
+    keeps: impl Fn(&WrittenSat) -> bool,
+) -> (Vec<WrittenEpoch>, usize) {
     let mut written = Vec::new();
     let mut shared_count = 0;
     let mut last_time: Option<Time> = None;
@@ -557,14 +578,7 @@ pub fn written_epochs(epochs: &[ObsEpoch], types: &[String]) -> (Vec<WrittenEpoc
             if kept.len() >= MAXOBS {
                 break;
             }
-            if !in_version_211(sat.satellite.system()) {
-                continue;
-            }
-            let codes = slot_codes(&sat.slots);
-            let takes = types.iter().any(|rinex_type| {
-                rinex2_slot(RINEX_VERSION, sat.satellite.system(), &codes, rinex_type).is_some()
-            });
-            if takes {
+            if keeps(&sat) {
                 kept.push(sat);
             }
         }
@@ -791,6 +805,16 @@ fn second_field(field: &str) -> Option<f64> {
     field.parse().ok()
 }
 
+/// Whether the month, day, hour, minute and second make a calendar time (the rule V4
+/// and the rule W4). The one owner of the ranges.
+fn is_calendar_time(month: f64, day: f64, hour: f64, minute: f64, second: f64) -> bool {
+    (1.0..=12.0).contains(&month)
+        && (1.0..=31.0).contains(&day)
+        && hour < 24.0
+        && minute < 60.0
+        && second < 60.0
+}
+
 /// The values of an epoch line before the satellite codes.
 struct EpochHead {
     calendar: [f64; 6],
@@ -821,12 +845,7 @@ fn parse_epoch_head(line: &str, number: usize) -> Result<EpochHead, String> {
     };
     values[5] = second;
     let [year, month, day, hour, minute, _] = values;
-    if !(1.0..=12.0).contains(&month)
-        || !(1.0..=31.0).contains(&day)
-        || hour >= 24.0
-        || minute >= 60.0
-        || second >= 60.0
-    {
+    if !is_calendar_time(month, day, hour, minute, second) {
         return Err(fail("V4", number, "the time is not a calendar time"));
     }
     values[0] = year_of_two_digits(year);
@@ -2226,4 +2245,640 @@ pub fn run_spp(
 ) -> Vec<Result<Solution, Error>> {
     let mut spp = Spp::new(options);
     epochs.iter().map(|epoch| spp.solve(epoch, nav)).collect()
+}
+
+// ---------------------------------------------------------------------------------
+// The 3.04 observation file: the types that convbin writes (task RR-72)
+// ---------------------------------------------------------------------------------
+
+/// The RINEX version of run 2 (`-v 3.04`): C `rnxver` is `(int)(atof("3.04")*100.0)`
+/// (`app/consapp/convbin/convbin.c:525`).
+pub const RINEX_VERSION_304: u32 = 304;
+
+/// The first `rnxver` of RINEX 3: the digit of `ver3code` is compared with
+/// `'0'+rnxver-300` (`src/convrnx.c:422-424`).
+pub const VERSION_3_FIRST: u32 = 300;
+
+/// The order of the systems in a 3.04 header and in `setopt_obstype`: `syscodes`
+/// (`src/rinex.c:137`, loop at `src/rinex.c:2121`).
+const SYSCODES: &str = "GREJSCI";
+
+/// The kinds of an observation type in the order of the bits of the scan: `type_str`
+/// (`src/convrnx.c:397`).
+const TYPE_KINDS: [char; 4] = ['C', 'L', 'D', 'S'];
+
+/// The digit of `ver3code` for a code that the decoder can give: the lowest `rnxver`
+/// minus 300 at which convbin writes the code, or `None` for a code that it never writes
+/// in version 3 (the C character `.`). The rows are `src/convrnx.c:101-107` and the code
+/// of each column is in the comment lines `src/convrnx.c:99-100`. It holds exactly the
+/// codes of `ubx_sig` (`src/rcv/ublox.c:178-229`) and of `src/rcv/ublox.c:482`: another
+/// code gives `None` here (the limit L2 of the record of RR-72).
+pub fn version_3_digit(system: System, code: Code) -> Option<u32> {
+    let listed = match system {
+        // GPS, `src/convrnx.c:101`: digit 0.
+        System::Gps => (
+            matches!(
+                code,
+                Code::L1C | Code::L2L | Code::L2S | Code::L5I | Code::L5Q
+            ),
+            0,
+        ),
+        // GLONASS, `src/convrnx.c:102`: digit 0.
+        System::Glonass => (matches!(code, Code::L1C | Code::L2C), 0),
+        // Galileo, `src/convrnx.c:103`: digit 0.
+        System::Galileo => (
+            matches!(
+                code,
+                Code::L1C
+                    | Code::L1B
+                    | Code::L1X
+                    | Code::L5I
+                    | Code::L5Q
+                    | Code::L7I
+                    | Code::L7Q
+                    | Code::L6B
+                    | Code::L6C
+                    | Code::L6A
+            ),
+            0,
+        ),
+        // QZSS, `src/convrnx.c:104`: digit 2.
+        System::Qzss => (
+            matches!(
+                code,
+                Code::L1C | Code::L1Z | Code::L2S | Code::L2L | Code::L5I | Code::L5Q
+            ),
+            2,
+        ),
+        // SBAS, `src/convrnx.c:105`: digit 0.
+        System::Sbas => (matches!(code, Code::L1C), 0),
+        // BeiDou, `src/convrnx.c:106`: digit 1 for B1I, B2I and B3I, digit 4 for the
+        // others that the decoder gives.
+        System::BeiDou => match code {
+            Code::L2I | Code::L7I | Code::L6I => (true, 1),
+            Code::L1P | Code::L1D | Code::L5P | Code::L5D => (true, 4),
+            _ => (false, 0),
+        },
+        // NavIC, `src/convrnx.c:107`: L5 A has digit 3. L1 C has the character `.`.
+        System::Navic => (matches!(code, Code::L5A), 3),
+        // The decoder gives no other system.
+        _ => (false, 0),
+    };
+    listed.0.then_some(listed.1)
+}
+
+/// The first `rnxver` that `setopt_obstype` reads with `ver4code` and not with `ver3code`:
+/// `rnxver>=400` (`src/convrnx.c:415`).
+pub const VERSION_4_FIRST: u32 = 400;
+
+/// Whether `setopt_obstype` takes the code for a RINEX version of 3.00 to 3.99: the digit
+/// of `ver3code` is at most `rnxver-300` (`src/convrnx.c:422-428`). From 4.00 C reads
+/// `ver4code` (`src/convrnx.c:415-421`); that rule is not ported, so a version of
+/// `VERSION_4_FIRST` or more panics and does not give a wrong answer, as `rinex2_slot`
+/// does above 299.
+pub fn version_3_takes(version: u32, system: System, code: Code) -> bool {
+    assert!(
+        version < VERSION_4_FIRST,
+        "setopt_obstype: only the version 3 rule is ported"
+    );
+    let last = version.checked_sub(VERSION_3_FIRST);
+    match (version_3_digit(system, code), last) {
+        (Some(digit), Some(last)) => digit <= last,
+        _ => false,
+    }
+}
+
+/// The slot that a 3.04 header type takes: port of the version 3 part of `obsindex`
+/// (`src/rinex.c:2380-2385` and `src/rinex.c:2430-2433`), without the mask (it never
+/// skips, `app/consapp/convbin/convbin.c:438-441`). The first slot whose RINEX code equals
+/// the type without its first letter (`tobs+1`) wins; an empty slot is skipped.
+pub fn rinex3_slot(codes: &[Option<Code>; SLOTS], rinex_type: &str) -> Option<usize> {
+    let wanted = rinex_type.get(1..)?;
+    codes
+        .iter()
+        .position(|slot| slot.is_some_and(|code| code.rinex() == wanted))
+}
+
+/// The value of one kind of a signal, as C holds it: `None` when the value is not there
+/// or is 0.0, because C writes 0.0 for a missing value and treats it as none
+/// (`src/convrnx.c:799-802`, `src/rinex.c:2359-2361`). The kind is the first letter of a
+/// header type: `C` and `P` give the pseudorange, `L` the phase, `D` the Doppler and `S`
+/// the signal strength (the switch of `src/rinex.c:2553-2569`); another letter gives
+/// `None`. The one owner of this rule for the 2.11 and the 3.04 local tests.
+pub fn signal_kind_value(signal: &SignalObs, kind: char) -> Option<f64> {
+    let value = match kind {
+        'C' | 'P' => signal.pseudorange,
+        'L' => signal.phase,
+        'D' => signal.doppler,
+        'S' => signal.snr,
+        _ => None,
+    };
+    value.filter(|value| *value != 0.0)
+}
+
+/// Whether a printed value is the value that C prints: `|fmod(x, 1e9) - p|` is at most
+/// `print_bound(VALUE_DECIMALS)` (the print `%14.3f` of `fmod(obs,1e9)`,
+/// `src/rinex.c:2363`). The one owner of this compare, as `nav_value_matches` is for the
+/// navigation values.
+pub fn printed_value_matches(value: f64, printed: f64) -> bool {
+    (value % OBS_MODULUS - printed).abs() <= print_bound(VALUE_DECIMALS)
+}
+
+/// The LLI digit that C prints in a field: only a phase field (`L`) passes the LLI of
+/// its signal, `lli & LLI_MASK` (`src/rinex.c:2565`, `src/rinex.c:2365-2370`); `C`, `P`,
+/// `D` and `S` pass -1 (`src/rinex.c:2559`, `src/rinex.c:2568-2569`), so a blank; a
+/// value of 0 is a blank too. `None` is a blank. The one owner of this rule.
+pub fn printed_lli(signal: Option<&SignalObs>, kind: char) -> Option<u8> {
+    signal
+        .filter(|_| kind == 'L')
+        .map(|signal| signal.lli & LLI_MASK)
+        .filter(|lli| *lli != 0)
+}
+
+/// The observation types that the scan pass of convbin gives for each system, for the
+/// version 3.04: `scan_file` (`src/convrnx.c:779-804`) over every given epoch (the scan is
+/// its own pass, it does not skip an epoch for its time), then `setopt_obstype`
+/// (`src/convrnx.c:394-456`).
+///
+/// A code is listed for a system the first time a satellite has it in a slot, and a kind
+/// bit is set when the value of that kind is not 0.0 (`src/convrnx.c:798-803`). Then the
+/// code is skipped when it has no frequency index (`src/convrnx.c:409`; ported, but a
+/// code with a C slot always has one) or `version_3_takes` is false
+/// (`src/convrnx.c:422-428`); each kind with its bit gives a type (`src/convrnx.c:430-435`);
+/// a `C` type of a codeless code (`N`) is skipped (`src/convrnx.c:436`; ported, but no code
+/// of the decoder has it). The systems are in the order of `SYSCODES`, and a system with
+/// no type is not in the result.
+///
+/// Not ported, because not reachable: the limit of 32 codes (`src/convrnx.c:795`), the
+/// limit of `MAXOBSTYPE` types (`src/convrnx.c:451`), the frequency bit check
+/// (`src/convrnx.c:412`) and `sort_obstype` (`src/convrnx.c:378-392`: it decides only
+/// the order of the types, which the local test does not compare).
+pub fn scanned_types_304(epochs: &[ObsEpoch]) -> Vec<(System, BTreeSet<String>)> {
+    // For each system, the codes in the order of first sight with their kind bits.
+    let mut seen: Vec<(System, Code, u8)> = Vec::new();
+    for sat in epochs.iter().flat_map(|epoch| &epoch.satellites) {
+        let system = sat.satellite.system();
+        let (slots, _) = c_slots(system, &sat.signals);
+        for signal in slots.into_iter().flatten().map(|index| &sat.signals[index]) {
+            let position = match seen
+                .iter()
+                .position(|(s, code, _)| *s == system && *code == signal.code)
+            {
+                Some(position) => position,
+                None => {
+                    seen.push((system, signal.code, 0));
+                    seen.len() - 1
+                }
+            };
+            for (bit, kind) in TYPE_KINDS.into_iter().enumerate() {
+                if signal_kind_value(signal, kind).is_some() {
+                    seen[position].2 |= 1 << bit;
+                }
+            }
+        }
+    }
+    let mut result = Vec::new();
+    for system in SYSCODES.chars().filter_map(System::from_letter) {
+        let mut types = BTreeSet::new();
+        for (_, code, bits) in seen.iter().filter(|(s, _, _)| *s == system) {
+            if code.frequency_index(system).is_none()
+                || !version_3_takes(RINEX_VERSION_304, system, *code)
+            {
+                continue;
+            }
+            for (bit, kind) in TYPE_KINDS.into_iter().enumerate() {
+                let codeless = kind == 'C' && code.rinex().as_bytes().get(1) == Some(&b'N');
+                if bits & (1 << bit) != 0 && !codeless {
+                    types.insert(format!("{kind}{}", code.rinex()));
+                }
+            }
+        }
+        if !types.is_empty() {
+            result.push((system, types));
+        }
+    }
+    result
+}
+
+/// The epochs that convbin writes into the 3.04 observation file, and the number of
+/// satellites with two signals in one slot (K1), as `written_epochs`. The filter of step
+/// 4 (`src/rinex.c:2497-2504`): the list of the system of the satellite (`types` holds the
+/// header lists, each system once) has a type that gives a slot (`rinex3_slot`). A system
+/// with no list keeps no satellite.
+pub fn written_epochs_304(
+    epochs: &[ObsEpoch],
+    types: &[(System, Vec<String>)],
+) -> (Vec<WrittenEpoch>, usize) {
+    written_epochs_where(epochs, |sat| {
+        let codes = slot_codes(&sat.slots);
+        types.iter().any(|(system, list)| {
+            *system == sat.satellite.system()
+                && list
+                    .iter()
+                    .any(|rinex_type| rinex3_slot(&codes, rinex_type).is_some())
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------------
+// The parser of the 3.04 observation file
+// ---------------------------------------------------------------------------------
+
+/// Width of the system letter and the blanks before the count of a type list: `%c  %3d`
+/// (`src/rinex.c:2124`): the letter, 2 blanks, then the count in columns 4 to 6.
+const SYSTEM_LETTER_END: usize = 3;
+/// The end (counted from 0) of the count of a type list line, and the start of the first
+/// type field: `%c  %3d` has 6 columns (`src/rinex.c:2124`).
+const TYPE_LIST_START: usize = 6;
+/// The width of one type of a list with its blank before: `" %3s"` (`src/rinex.c:2135`).
+const TYPE_FIELD_WIDTH: usize = 4;
+/// Types on one line of a list (`src/rinex.c:2127`, `src/rinex.c:2137`).
+const TYPES_PER_LIST_LINE: usize = 13;
+/// The text of the first 9 columns of the version line: `%9.2f` of 3.04
+/// (`src/rinex.c:2299`).
+const VERSION_TEXT_304: &str = "     3.04";
+/// The label of the version line (`src/rinex.c:2300`).
+const VERSION_LABEL: &str = "RINEX VERSION / TYPE";
+/// The label of a type list line (`src/rinex.c:2115`).
+const TYPE_LIST_LABEL: &str = "SYS / # / OBS TYPES";
+/// The label of the end of the header.
+const END_LABEL: &str = "END OF HEADER";
+/// The width of the epoch line of a 3.04 file: 35 columns and `%21s` (`src/rinex.c:2521`).
+const EPOCH_304_WIDTH: usize = 56;
+/// The columns (counted from 0) of the epoch line `"> %04.0f %02.0f %02.0f %02.0f
+/// %02.0f %010.7f  %d%3d%21s"` (template (c), `src/rinex.c:2521-2522`) that are blank
+/// before the count: the 5 blanks between the date and time fields, the one after `>`
+/// and the 2 blanks after the second.
+const EPOCH_304_BLANK_AT: [usize; 8] = [1, 6, 9, 12, 15, 18, 29, 30];
+/// The start column (counted from 0) of the year, month, day, hour and minute of the epoch
+/// line, and their widths (4 for the year, 2 for the others).
+const EPOCH_304_FIELDS_AT: [(usize, usize); 5] = [(2, 4), (7, 2), (10, 2), (13, 2), (16, 2)];
+/// The columns (counted from 0) of the second `%010.7f`, the event flag `%d` and the
+/// count `%3d` of the epoch line.
+const EPOCH_304_SECOND: std::ops::Range<usize> = 19..29;
+const EPOCH_304_FLAG_AT: usize = 31;
+const EPOCH_304_COUNT: std::ops::Range<usize> = 32..35;
+/// The columns (counted from 0) after the count: the 21 blanks of `%21s`.
+const EPOCH_304_TAIL_AT: usize = 35;
+
+/// The type lists of a 3.04 header: for each system with a list, its types.
+pub type TypeLists = Vec<(System, Vec<String>)>;
+
+/// The parsed 3.04 observation file.
+pub struct Obs304Text {
+    /// The type lists of the header lines `SYS / # / OBS TYPES`, in the order of the file.
+    pub types: Vec<(System, Vec<String>)>,
+    pub epochs: Vec<EpochText>,
+}
+
+impl Obs304Text {
+    /// The types of a system; empty when the system has no list.
+    pub fn types_of(&self, system: System) -> &[String] {
+        types_of(&self.types, system)
+    }
+}
+
+/// The list of a system in a list of lists; empty when there is none.
+fn types_of(lists: &[(System, Vec<String>)], system: System) -> &[String] {
+    lists
+        .iter()
+        .find(|(listed, _)| *listed == system)
+        .map_or(&[], |(_, types)| types.as_slice())
+}
+
+/// Rule W1: the version line (`src/rinex.c:2299-2300`).
+fn parse_version_304(lines: &[&str]) -> Result<(), String> {
+    let Some(line) = lines.first() else {
+        return Err(fail("W1", 1, "the file has no line"));
+    };
+    if !line
+        .get(LABEL_AT..)
+        .is_some_and(|label| label.starts_with(VERSION_LABEL))
+    {
+        return Err(fail("W1", 1, "line 1 has no version label"));
+    }
+    if !line.starts_with(VERSION_TEXT_304) {
+        return Err(fail("W1", 1, "the version is not 3.04"));
+    }
+    Ok(())
+}
+
+/// Rule W2: the types of one line of a list (`src/rinex.c:2126-2141`). The line has
+/// `expected` types, each in the columns of `" %3s"`, then blanks up to the label.
+fn parse_type_line(body: &str, expected: usize, number: usize) -> Result<Vec<String>, String> {
+    let mut types = Vec::with_capacity(expected);
+    for k in 0..expected {
+        let at = TYPE_LIST_START + TYPE_FIELD_WIDTH * k;
+        let Some(field) = body.get(at..at + TYPE_FIELD_WIDTH) else {
+            return Err(fail(
+                "W2",
+                number,
+                "the line has fewer types than it should",
+            ));
+        };
+        if field.bytes().all(|byte| byte == b' ') {
+            return Err(fail(
+                "W2",
+                number,
+                "the line has fewer types than it should",
+            ));
+        }
+        let Some(name) = field.strip_prefix(' ') else {
+            return Err(fail("W2", number, "a type is not in its columns"));
+        };
+        let mut chars = name.chars();
+        let valid = matches!(
+            (chars.next(), chars.next(), chars.next()),
+            (Some(kind), Some(digit), Some(letter))
+                if TYPE_KINDS.contains(&kind) && digit.is_ascii_digit()
+                    && letter.is_ascii_uppercase()
+        );
+        if !valid {
+            return Err(fail(
+                "W2",
+                number,
+                "a type is not a kind, a digit and an upper case letter",
+            ));
+        }
+        types.push(name.to_string());
+    }
+    let end = TYPE_LIST_START + TYPE_FIELD_WIDTH * expected;
+    if !body[end.min(body.len())..].bytes().all(|byte| byte == b' ') {
+        return Err(fail("W2", number, "the line has more types than it should"));
+    }
+    Ok(types)
+}
+
+/// Rules W2 and W3: the type lists and the end of the header. Returns the lists and the
+/// index of the first line after the header.
+fn parse_header_304(lines: &[&str]) -> Result<(TypeLists, usize), String> {
+    let mut lists: TypeLists = Vec::new();
+    // The declared count of the last list.
+    let mut declared = 0;
+    for (index, line) in lines.iter().enumerate().skip(1) {
+        let number = index + 1;
+        let label = line.get(LABEL_AT..).unwrap_or("");
+        let missing = declared - lists.last().map_or(declared, |(_, types)| types.len());
+        if label.starts_with(END_LABEL) {
+            if missing > 0 {
+                return Err(fail(
+                    "W3",
+                    number,
+                    "a type list is open at the end of the header",
+                ));
+            }
+            if lists.is_empty() {
+                return Err(fail(
+                    "W3",
+                    number,
+                    "no type list before the end of the header",
+                ));
+            }
+            return Ok((lists, index + 1));
+        }
+        if !label.starts_with(TYPE_LIST_LABEL) {
+            continue;
+        }
+        let body = &line[..LABEL_AT];
+        let continuation = body.starts_with(' ');
+        if continuation {
+            if missing == 0 {
+                return Err(fail(
+                    "W2",
+                    number,
+                    "a continuation line has no open type list",
+                ));
+            }
+            if !body[..TYPE_LIST_START].bytes().all(|byte| byte == b' ') {
+                return Err(fail(
+                    "W2",
+                    number,
+                    "a continuation line does not start with 6 blanks",
+                ));
+            }
+        } else {
+            if missing > 0 {
+                return Err(fail(
+                    "W2",
+                    number,
+                    "a type list starts while another list is open",
+                ));
+            }
+            let Some(system) = body
+                .chars()
+                .next()
+                .filter(|letter| SYSCODES.contains(*letter))
+                .and_then(System::from_letter)
+            else {
+                return Err(fail(
+                    "W2",
+                    number,
+                    "the system letter is not one of the file",
+                ));
+            };
+            if !body[1..SYSTEM_LETTER_END].bytes().all(|byte| byte == b' ') {
+                return Err(fail(
+                    "W2",
+                    number,
+                    "columns 2 and 3 of a list start are not blank",
+                ));
+            }
+            let Some(count) =
+                padded_count(&body[SYSTEM_LETTER_END..TYPE_LIST_START]).filter(|n| *n >= 1)
+            else {
+                return Err(fail(
+                    "W2",
+                    number,
+                    "the type count is not a number of 1 or more",
+                ));
+            };
+            if lists.iter().any(|(listed, _)| *listed == system) {
+                return Err(fail("W2", number, "the system already has a type list"));
+            }
+            let order = |system: System| SYSCODES.find(system.letter());
+            if lists
+                .last()
+                .is_some_and(|(last, _)| order(system) < order(*last))
+            {
+                return Err(fail(
+                    "W2",
+                    number,
+                    "the system is out of the order of the lists",
+                ));
+            }
+            lists.push((system, Vec::new()));
+            declared = count;
+        }
+        let missing = declared - lists.last().map_or(0, |(_, types)| types.len());
+        let on_line = missing.min(TYPES_PER_LIST_LINE);
+        let types = parse_type_line(body, on_line, number)?;
+        let Some((_, list)) = lists.last_mut() else {
+            return Err(fail(
+                "W2",
+                number,
+                "a continuation line has no open type list",
+            ));
+        };
+        for name in types {
+            if list.contains(&name) {
+                return Err(fail("W2", number, "a type is listed twice"));
+            }
+            list.push(name);
+        }
+    }
+    Err(fail("W3", lines.len(), "no END OF HEADER"))
+}
+
+/// Rules W4 and W5: the epoch line (template (c), `src/rinex.c:2521-2522`) up to the
+/// count of the satellites.
+fn parse_epoch_head_304(line: &str, number: usize) -> Result<EpochHead, String> {
+    let bytes = line.as_bytes();
+    if bytes.len() != EPOCH_304_WIDTH {
+        return Err(fail("W4", number, "the epoch line is not 56 columns"));
+    }
+    if bytes[0] != b'>' {
+        return Err(fail("W4", number, "the epoch line does not start with >"));
+    }
+    let blank = EPOCH_304_BLANK_AT
+        .iter()
+        .copied()
+        .chain(EPOCH_304_TAIL_AT..EPOCH_304_WIDTH);
+    if blank.into_iter().any(|at| bytes[at] != b' ') {
+        return Err(fail("W4", number, "a separator column is not blank"));
+    }
+    let mut values = [0.0; 6];
+    for (value, (start, width)) in values.iter_mut().zip(EPOCH_304_FIELDS_AT) {
+        let Some(parsed) = digits(&line[start..start + width]) else {
+            return Err(fail("W4", number, "a date or time field is not all digits"));
+        };
+        *value = parsed as f64;
+    }
+    let Some(second) = second_field(&line[EPOCH_304_SECOND]) else {
+        return Err(fail("W4", number, "the second is not dd.ddddddd"));
+    };
+    values[5] = second;
+    let [_, month, day, hour, minute, _] = values;
+    if !is_calendar_time(month, day, hour, minute, second) {
+        return Err(fail("W4", number, "the time is not a calendar time"));
+    }
+    if bytes[EPOCH_304_FLAG_AT] != b'0' {
+        return Err(fail("W5", number, "the event flag is not 0"));
+    }
+    let Some(count) = padded_count(&line[EPOCH_304_COUNT]).filter(|count| *count >= 1) else {
+        return Err(fail(
+            "W4",
+            number,
+            "the satellite count is not a number of 1 or more",
+        ));
+    };
+    Ok(EpochHead {
+        calendar: values,
+        count,
+    })
+}
+
+/// Rules W6 and W7: the record lines of one epoch (template (d), `src/rinex.c:2534`,
+/// `src/rinex.c:2585`). Returns the epoch and the next line index.
+fn parse_records_304(
+    lines: &[&str],
+    first: usize,
+    head: EpochHead,
+    lists: &[(System, Vec<String>)],
+) -> Result<(EpochText, usize), String> {
+    let count = head.count;
+    let mut satellites = Vec::with_capacity(count);
+    let mut fields = Vec::with_capacity(count);
+    for index in first..first + count {
+        let number = index + 1;
+        let Some(line) = lines.get(index) else {
+            return Err(fail("W6", number, "the file ends inside the record lines"));
+        };
+        let Some(satellite) = line.get(..CODE_WIDTH).and_then(satellite_code) else {
+            return Err(fail(
+                "W6",
+                number,
+                "a record line does not start with a satellite code",
+            ));
+        };
+        let list = types_of(lists, satellite.system());
+        if list.is_empty() {
+            return Err(fail(
+                "W6",
+                number,
+                "the system of a record line has no type list",
+            ));
+        }
+        if line.len() != CODE_WIDTH + FIELD_WIDTH * list.len() {
+            return Err(fail(
+                "W6",
+                number,
+                "a record line has another number of columns",
+            ));
+        }
+        let mut record = Vec::with_capacity(list.len());
+        for chunk in 0..list.len() {
+            let at = CODE_WIDTH + chunk * FIELD_WIDTH;
+            let Some(field) = parse_field(&line[at..at + FIELD_WIDTH]) else {
+                return Err(fail(
+                    "W7",
+                    number,
+                    "a field is not a value, an LLI and a deviation",
+                ));
+            };
+            record.push(field);
+        }
+        satellites.push(satellite);
+        fields.push(record);
+    }
+    let epoch = EpochText {
+        calendar: head.calendar,
+        satellites,
+        fields,
+    };
+    Ok((epoch, first + count))
+}
+
+/// Parses a 3.04 observation file as convbin writes it (templates (b), (c) and (d) of
+/// section 10 of `testdata/reference/commands.txt`; `src/rinex.c:2113-2143`,
+/// `src/rinex.c:2299-2300`, `src/rinex.c:2521-2522` and `src/rinex.c:2534-2585`).
+///
+/// * V1 bytes and line ends (the same rule as `parse_obs_211`); W1 the version line;
+///   W2 the type lists; W3 the end of the header;
+/// * W4 the epoch line; W5 the event flag; W6 the record lines; W7 the fields.
+///
+/// The error text starts with the rule id and names the line number.
+pub fn parse_obs_304(text: &str) -> Result<Obs304Text, String> {
+    let lines = split_lines(text)?;
+    parse_version_304(&lines)?;
+    let (types, mut index) = parse_header_304(&lines)?;
+    let mut epochs = Vec::new();
+    while index < lines.len() {
+        let head = parse_epoch_head_304(lines[index], index + 1)?;
+        let (epoch, next) = parse_records_304(&lines, index + 1, head, &types)?;
+        index = next;
+        epochs.push(epoch);
+    }
+    Ok(Obs304Text { types, epochs })
+}
+
+/// Reads and parses a 3.04 observation file. Panics as `read_obs_211` does, with the rule
+/// ids V1 and W1 to W7 on lines of their own.
+pub fn read_obs_304(path: &Path) -> Obs304Text {
+    let bytes = read_bytes(path, "3.04 observation file");
+    let text = ascii_text(bytes, path, "3.04 observation file");
+    match parse_obs_304(&text) {
+        Ok(parsed) => parsed,
+        // The rule id is the first word of the error text.
+        Err(error) => match error.split(' ').next().unwrap_or_default() {
+            "V1" => rule_panic("3.04 observation file", path, &error),
+            "W1" => rule_panic("3.04 observation file", path, &error),
+            "W2" => rule_panic("3.04 observation file", path, &error),
+            "W3" => rule_panic("3.04 observation file", path, &error),
+            "W4" => rule_panic("3.04 observation file", path, &error),
+            "W5" => rule_panic("3.04 observation file", path, &error),
+            "W6" => rule_panic("3.04 observation file", path, &error),
+            "W7" => rule_panic("3.04 observation file", path, &error),
+            _ => rule_panic("3.04 observation file", path, &error),
+        },
+    }
 }

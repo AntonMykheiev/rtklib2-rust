@@ -6,16 +6,27 @@
 //! `testdata/reference/` (`.pos` files and trace extracts), described in
 //! `testdata/reference/commands.txt`, sections 13 to 15, and the counts named in the record
 //! of task RR-74. A test here is a rule (an assert) or information (a print); the comment of
-//! each test says which. RR-68 adds the end-to-end test of the engine to this file.
+//! each test says which. The end-to-end tests of the engine (RR-68) compare the `.pos` files
+//! of the runs `rtk_gps_nodyn` and `rtk_gps_static` (all epochs) and `rtk_gps_kin` (epoch 0).
 
 mod common;
 
 mod rtk_harness;
 
-use common::{RTK_RUNS, parse_pos_lines, parse_rtk_trace_extract, read_rtk_run_file};
+use std::collections::BTreeMap;
+
+use common::{
+    DEVIATION_BOUND, Largest, POSITION_BOUND, PointErrorMessage, PosDifference,
+    RTK_KINEMATIC_DEVIATION_BOUND, RTK_RUNS, RtkMessage, RtkTraceEpoch, RtkTraceLine, TIME_BOUND,
+    assert_rtk_pos_line, compare_pos_line, conf_value, parse_pos_lines, parse_rtk_trace_extract,
+    print_largest, read_rtk_run_file,
+};
 use rtk_harness::{RtkRun, navsys_systems, pair_base_epochs, read_rtk_run};
+use rtklib2_core::Error;
 use rtklib2_core::obs::ObsEpoch;
+use rtklib2_core::rtk::{Rtk, RtkEvent, RtkMode, RtkOptions};
 use rtklib2_core::sat::System;
+use rtklib2_core::spp::Solution;
 use rtklib2_core::time::Time;
 
 /// Number of epochs of every run and of every trace extract (RR-63, `commands.txt`,
@@ -224,4 +235,355 @@ fn navsys_bits_give_the_systems_in_the_order_of_the_bits() {
         ]
     );
     assert!(navsys_systems(0).is_empty());
+}
+
+/// The options of the engine for a stored run of GPS only with the C defaults, with a check
+/// of each key of the stored option file that a field stands for. The value of each key is
+/// the one that the C program ran with; the field is named in the comment. Two keys are read:
+/// `pos1-posmode` (`kinematic` or `static`, field `mode`) and `pos1-dynamics` (`on` or `off`,
+/// field `dynamics`).
+fn gps_pair_options(run: &RtkRun) -> RtkOptions {
+    let conf = |key: &str| conf_value(&run.conf, key).trim();
+    let mode = match conf("pos1-posmode") {
+        "kinematic" => RtkMode::Kinematic,
+        "static" => RtkMode::Static,
+        other => panic!("pos1-posmode {other:?}"),
+    };
+    let dynamics = match conf("pos1-dynamics") {
+        "on" => true,
+        "off" => false,
+        other => panic!("pos1-dynamics {other:?}"),
+    };
+    assert_eq!(conf("pos1-frequency"), "l1+l2"); // frequencies
+    assert_eq!(conf("pos1-soltype"), "forward"); // the engine runs forward
+    assert_eq!(conf("pos1-elmask"), "15"); // elevation_mask (15 degrees)
+    assert_eq!(conf("pos1-ionoopt"), "brdc"); // ionosphere (Off)
+    assert_eq!(conf("pos1-tropopt"), "saas"); // troposphere (Model)
+    assert_eq!(conf("pos1-posopt5"), "off"); // raim
+    assert_eq!(conf("pos1-navsys"), "1"); // systems (GPS)
+    assert_eq!(conf("pos2-armode"), "off"); // no ambiguity resolution
+    assert_eq!(conf("pos2-arthres1"), "0.25"); // acceleration_variance_limit
+    assert_eq!(conf("pos2-arlockcnt"), "0"); // min_lock
+    assert_eq!(conf("pos2-aroutcnt"), "20"); // max_outage
+    assert_eq!(conf("pos2-maxage"), "30"); // max_age
+    assert_eq!(conf("pos2-slipthres"), "0.05"); // slip_threshold_gf
+    assert_eq!(conf("pos2-dopthres"), "0"); // slip_threshold_doppler (None)
+    assert_eq!(conf("pos2-rejphase"), "5"); // max_innovation_phase
+    assert_eq!(conf("pos2-rejcode"), "30"); // max_innovation_code
+    assert_eq!(conf("pos2-niter"), "1"); // iterations
+    assert_eq!(conf("pos2-baselen"), "0"); // baseline (None)
+    assert_eq!(conf("pos2-basesig"), "0"); // baseline (None)
+    assert_eq!(conf("out-outsingle"), "off"); // output_single
+    assert_eq!(conf("misc-timeinterp"), "off"); // interpolate_base
+    for key in [
+        "stats-eratio1",
+        "stats-eratio2",
+        "stats-eratio5",
+        "stats-eratio6",
+    ] {
+        assert_eq!(conf(key), "300"); // error_ratio
+    }
+    assert_eq!(conf("stats-errphase"), "0.003"); // phase_error
+    assert_eq!(conf("stats-errphaseel"), "0.003"); // phase_error_elevation
+    assert_eq!(conf("stats-errphasebl"), "0"); // phase_error_baseline
+    assert_eq!(conf("stats-snrmax"), "52"); // snr_max
+    assert_eq!(conf("stats-errsnr"), "0"); // snr_error
+    assert_eq!(conf("stats-stdbias"), "30"); // bias_std
+    assert_eq!(conf("stats-stdiono"), "0.03"); // ionosphere_std
+    assert_eq!(conf("stats-stdtrop"), "0.3"); // troposphere_std
+    assert_eq!(conf("stats-prnaccelh"), "0.1"); // acceleration_noise_horizontal
+    assert_eq!(conf("stats-prnaccelv"), "0.01"); // acceleration_noise_vertical
+    assert_eq!(conf("stats-prnbias"), "0.0001"); // bias_noise
+    assert_eq!(conf("stats-prniono"), "0.001"); // ionosphere_noise
+    assert_eq!(conf("stats-prntrop"), "0.0001"); // troposphere_noise
+    assert_eq!(conf("stats-clkstab"), "5e-12"); // clock_stability
+    assert_eq!(run.systems, vec![System::Gps]);
+    let mut options = RtkOptions::default();
+    options.systems = run.systems.clone();
+    options.mode = mode;
+    options.dynamics = dynamics;
+    options
+}
+
+/// The number of events of the kinds that the stored trace extract counts (RR-68 F7): point
+/// position errors, rejected outliers, large residuals, position resets and outage resets.
+fn event_counts(events: &[RtkEvent], counts: &mut [usize; 5]) {
+    for event in events {
+        let index = match event {
+            RtkEvent::PointPositionFailed { .. } => 0,
+            RtkEvent::OutlierRejected { .. } => 1,
+            RtkEvent::LargeResidual { .. } => 2,
+            RtkEvent::PositionReset { .. } => 3,
+            RtkEvent::OutageReset { .. } => 4,
+            _ => continue,
+        };
+        counts[index] += 1;
+    }
+}
+
+/// A column of the comparison: its name and the difference of one line.
+type Column = (&'static str, fn(&PosDifference) -> f64);
+
+/// What the engine gave for each epoch of a run.
+struct Outcome {
+    results: Vec<Result<Solution, Error>>,
+    /// The events of each call.
+    events: Vec<Vec<RtkEvent>>,
+    /// The event counts of the whole run, see [`event_counts`].
+    counts: [usize; 5],
+}
+
+/// Runs a new engine over the rover epochs of a run, each with its paired base epoch.
+fn run_engine(run: &RtkRun, options: RtkOptions) -> Outcome {
+    let mut rtk = Rtk::new(options).expect("valid options");
+    let mut outcome = Outcome {
+        results: Vec::new(),
+        events: Vec::new(),
+        counts: [0; 5],
+    };
+    for (index, epoch) in run.rover.iter().enumerate() {
+        let base = run.base_epoch(index).expect("a base epoch for every epoch");
+        outcome
+            .results
+            .push(rtk.solve(epoch, base, &run.base_position, &run.nav));
+        event_counts(rtk.events(), &mut outcome.counts);
+        outcome.events.push(rtk.events().to_vec());
+    }
+    outcome
+}
+
+/// The counts of the C trace extract of a run, in the order of [`event_counts`].
+fn trace_counts(trace: &[RtkTraceEpoch]) -> [usize; 5] {
+    let mut counts = [0; 5];
+    for line in trace.iter().flat_map(|epoch| &epoch.lines) {
+        let index = match line {
+            RtkTraceLine::Message {
+                message: RtkMessage::PointPositionError(_),
+                ..
+            } => 0,
+            RtkTraceLine::Message {
+                message: RtkMessage::OutlierRejected { .. },
+                ..
+            } => 1,
+            RtkTraceLine::Message {
+                message: RtkMessage::LargeResidual { .. },
+                ..
+            } => 2,
+            RtkTraceLine::PositionReset { .. } => 3,
+            RtkTraceLine::OutageReset { .. } => 4,
+            _ => continue,
+        };
+        counts[index] += 1;
+    }
+    counts
+}
+
+/// The message `point pos error` of each epoch of the C trace extract, `None` for an epoch
+/// without it.
+fn point_errors(trace: &[RtkTraceEpoch]) -> Vec<Option<PointErrorMessage>> {
+    trace
+        .iter()
+        .map(|epoch| {
+            epoch.lines.iter().find_map(|line| match line {
+                RtkTraceLine::Message {
+                    message: RtkMessage::PointPositionError(message),
+                    ..
+                } => Some(message.clone()),
+                _ => None,
+            })
+        })
+        .collect()
+}
+
+/// The columns of the comparison.
+const COLUMNS: [Column; 10] = [
+    ("time", |d| d.time),
+    ("north", |d| d.position[0]),
+    ("east", |d| d.position[1]),
+    ("up", |d| d.position[2]),
+    ("sdn", |d| d.deviations[0]),
+    ("sde", |d| d.deviations[1]),
+    ("sdu", |d| d.deviations[2]),
+    ("sdne", |d| d.deviations[3]),
+    ("sdeu", |d| d.deviations[4]),
+    ("sdun", |d| d.deviations[5]),
+];
+
+/// Prints the information of a run: the largest difference of each column and its epoch (over
+/// the epochs in `differences`, given with their epoch index), and the event counts of the
+/// engine and of C.
+fn print_information(
+    name: &str,
+    differences: &[(usize, PosDifference)],
+    counts: [usize; 5],
+    c_counts: [usize; 5],
+) {
+    for (column, get) in COLUMNS {
+        let (at, value) =
+            differences
+                .iter()
+                .map(|(epoch, d)| (*epoch, get(d)))
+                .fold(
+                    (0, 0.0),
+                    |best, item| if item.1 > best.1 { item } else { best },
+                );
+        println!("{name}: largest difference of {column}: {value:.3e} at epoch {at}");
+    }
+    println!(
+        "{name}: events (point position error, outlier rejected, large residual, position \
+         reset, outage reset): port {counts:?}, C {c_counts:?}"
+    );
+}
+
+/// The rules of a pair of rover and base epochs of a stored run of GPS only (tests A and B).
+/// Source: the stored `.pos` file, its trace extract and its option file of the run.
+///
+/// 1. Without dynamics (C `src/rtkpos.c:2377`) an epoch with a `point pos error` message of
+///    the trace gives `Err(BadGeometry)` with the GDOP of the message at one decimal, and
+///    the events have `PointPositionFailed`; every other epoch gives `Ok`. With dynamics every
+///    epoch gives `Ok`, and an epoch with the message has the event. The number of `Ok`
+///    epochs equals the number of lines of the `.pos` file.
+/// 2. Each `Ok` epoch is compared with the next line: week, Q, ns, age text and ratio.
+/// 3. Time, position and the six deviations are within `TIME_BOUND`, `POSITION_BOUND` and
+///    `deviation_bound`.
+///
+/// Information (printed): the largest difference of each column with its epoch and the event
+/// counts of the port and of C.
+fn check_pair_run(name: &str, deviation_bound: f64) {
+    let run = read_rtk_run(name);
+    let lines = parse_pos_lines(&read_rtk_run_file(name, ".pos"));
+    let trace = parse_rtk_trace_extract(&read_rtk_run_file(name, "_trace.txt"));
+    assert_eq!(trace.len(), EPOCHS);
+    assert_eq!(run.rover.len(), EPOCHS);
+    let options = gps_pair_options(&run);
+    let dynamics = options.dynamics;
+    let outcome = run_engine(&run, options);
+    let errors = point_errors(&trace);
+    let mut next_line = 0;
+    let mut differences = Vec::new();
+    let mut largest = Largest::default();
+    for (index, (result, expected)) in outcome.results.iter().zip(&errors).enumerate() {
+        let failed = outcome.events[index]
+            .iter()
+            .any(|event| matches!(event, RtkEvent::PointPositionFailed { .. }));
+        assert_eq!(failed, expected.is_some(), "{name}: epoch {index}: event");
+        match (result, expected) {
+            (
+                Err(Error::BadGeometry { gdop: Some(got) }),
+                Some(PointErrorMessage::GdopError { gdop, .. }),
+            ) if !dynamics => {
+                assert_eq!(
+                    format!("{got:.1}"),
+                    format!("{gdop:.1}"),
+                    "{name}: epoch {index}: gdop"
+                );
+            }
+            (Ok(solution), _) if dynamics || expected.is_none() => {
+                let line = lines
+                    .get(next_line)
+                    .unwrap_or_else(|| panic!("{name}: epoch {index}: no line is left"));
+                next_line += 1;
+                let d = assert_rtk_pos_line(
+                    &format!("{name}: "),
+                    index,
+                    solution,
+                    line,
+                    &mut largest,
+                    deviation_bound,
+                );
+                differences.push((index, d));
+            }
+            _ => panic!("{name}: epoch {index}: {result:?} where C has {expected:?}"),
+        }
+    }
+    assert_eq!(next_line, lines.len(), "{name}: lines of the .pos file");
+    print_information(name, &differences, outcome.counts, trace_counts(&trace));
+    print_largest(&largest);
+}
+
+/// Test A, rule (see [`check_pair_run`]) and information: the run `gps_nodyn` (kinematic, no
+/// dynamics): 115 `Ok` epochs and 5 `Err` epochs of C. The bound of the deviations is
+/// `RTK_KINEMATIC_DEVIATION_BOUND`.
+#[test]
+fn rtk_gps_nodyn_agrees_with_the_c_program() {
+    check_pair_run("gps_nodyn", RTK_KINEMATIC_DEVIATION_BOUND);
+}
+
+/// Test B, rule (see [`check_pair_run`]) and information: the run `gps_static` (static, with
+/// dynamics on): 120 `Ok` epochs, the 5 epochs of the message have the event. The bound of the
+/// deviations is `DEVIATION_BOUND`.
+#[test]
+fn rtk_gps_static_agrees_with_the_c_program() {
+    check_pair_run("gps_static", DEVIATION_BOUND);
+}
+
+/// Test C. Source: the 120 lines of the stored `rtk_gps_kin.pos` (kinematic, dynamics on).
+/// Rule: epoch 0 is `Ok` and its line passes the checks of `check_pair_run` with
+/// `DEVIATION_BOUND`. Why only epoch 0: with dynamics on and 30 s between the epochs the C
+/// filter of this run is ill-conditioned (condition number 2e13 at epoch 2), 69 of its 120 lines
+/// print a deviation 0.0000 (a negative variance), and a last bit of the input changes the later
+/// epochs. Information (printed, not asserted): the number of `Ok` and `Err` epochs with the
+/// kinds of error, the first epoch with a value outside the bounds, the largest difference of
+/// each column over the `Ok` epochs 1 to 119 with its epoch, and the event counts.
+#[test]
+fn rtk_gps_kin_agrees_at_the_first_epoch() {
+    let run = read_rtk_run("gps_kin");
+    let lines = parse_pos_lines(&read_rtk_run_file("gps_kin", ".pos"));
+    let trace = parse_rtk_trace_extract(&read_rtk_run_file("gps_kin", "_trace.txt"));
+    assert_eq!(lines.len(), EPOCHS);
+    assert_eq!(run.rover.len(), EPOCHS);
+    let options = gps_pair_options(&run);
+    assert_eq!(options.mode, RtkMode::Kinematic);
+    assert!(options.dynamics);
+    let outcome = run_engine(&run, options);
+    // information
+    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+    let mut differences = Vec::new();
+    let mut first_outside = None;
+    for (index, (result, line)) in outcome.results.iter().zip(&lines).enumerate() {
+        match result {
+            Ok(solution) => {
+                let d = compare_pos_line(solution, line);
+                let outside = d.time > TIME_BOUND
+                    || d.position.iter().any(|v| *v > POSITION_BOUND)
+                    || d.deviations.iter().any(|v| *v > DEVIATION_BOUND)
+                    || !d.same_week
+                    || !d.same_q
+                    || !d.same_satellites;
+                if outside && first_outside.is_none() {
+                    first_outside = Some(index);
+                }
+                if index >= 1 {
+                    differences.push((index, d));
+                }
+            }
+            Err(error) => *kinds.entry(format!("{error:?}")).or_default() += 1,
+        }
+    }
+    println!(
+        "gps_kin: Ok epochs {}, Err epochs {}: {kinds:?}",
+        outcome.results.iter().filter(|r| r.is_ok()).count(),
+        outcome.results.iter().filter(|r| r.is_err()).count(),
+    );
+    println!("gps_kin: first epoch with a value outside the bounds: {first_outside:?}");
+    print_information(
+        "gps_kin",
+        &differences,
+        outcome.counts,
+        trace_counts(&trace),
+    );
+    // rule
+    let solution = outcome.results[0]
+        .as_ref()
+        .unwrap_or_else(|error| panic!("epoch 0: {error}"));
+    let mut largest = Largest::default();
+    assert_rtk_pos_line(
+        "gps_kin: ",
+        0,
+        solution,
+        &lines[0],
+        &mut largest,
+        DEVIATION_BOUND,
+    );
+    print_largest(&largest);
 }

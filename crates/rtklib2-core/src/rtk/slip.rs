@@ -79,7 +79,7 @@ pub(super) fn track_for<'a>(
 }
 
 /// The index of a receiver in the arrays of [`SatTrack`]: C `rcv-1`.
-fn receiver_index(receiver: Receiver) -> usize {
+pub(super) fn receiver_index(receiver: Receiver) -> usize {
     match receiver {
         Receiver::Rover => 0,
         Receiver::Base => 1,

@@ -30,12 +30,13 @@
 //!
 //! Known differences from C: K10 (the covariances of the position and of the velocity are
 //! kept as `f64`, see [`Solution::covariance`] and [`Velocity::covariance`]), K11 (the
-//! reduced system and the LU decomposition of `nalgebra` in place of the nine states and
-//! `matinv`, and the four states of the velocity; the last bits can differ), K13 (two records
-//! of one satellite side by side in a RAIM trial, also for the velocity, see [`Spp::solve`]),
-//! K14 (the satellite velocity is a difference over 1 ms, see [`Spp::solve`]) and D5 (no
-//! velocity where C prints 0, see [`Solution::velocity`]). The other differences are named at
-//! the items: [`Spp::solve`] and [`dops`].
+//! reduced system in place of the nine states, and the four states of the velocity; the
+//! inverse is C `matinv`, and a value of it that is not finite is an error, where C goes
+//! on; the last bits can differ there), K13 (two records of one satellite side by side in a
+//! RAIM trial, also for the velocity, see [`Spp::solve`]), K14 (the satellite velocity is a
+//! difference over 1 ms, see [`Spp::solve`]) and D5 (no velocity where C prints 0, see
+//! [`Solution::velocity`]).
+//! The other differences are named at the items: [`Spp::solve`] and [`dops`].
 //!
 //! NavIC follows the rules of the C functions `prange`, `varerr` and `satexclude`. The
 //! checks against the output of the C program have no NavIC satellite: the stored runs leave
@@ -337,18 +338,25 @@ pub struct TimeOffset {
     pub offset: f64,
 }
 
-/// The receiver velocity and clock drift of one epoch, from the Doppler measurements.
+/// The receiver velocity of one epoch, with the clock drift when it comes from the Doppler
+/// measurements.
 ///
-/// C: `estvel`, `src/pntpos.c:598-630`. See [`Solution::velocity`] for when it exists.
+/// Two writers make a velocity. The single point position gives it from the Doppler
+/// measurements, with a clock drift (C: `estvel`, `src/pntpos.c:598-630`; see
+/// [`Solution::velocity`] for when it exists). The RTK filter ([`Rtk`](crate::rtk::Rtk)) gives
+/// the velocity state of its filter, with no clock drift (C: `relpos`, `src/rtkpos.c:2201-2209`);
+/// the engine gives it with dynamics when its relative step reached the float solution.
 ///
 /// Known difference K10 extended: C stores the covariance as `float` (`src/pntpos.c:622-627`);
 /// this value is `f64`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Velocity {
-    /// Receiver velocity in ECEF (m/s). C: `sol->rr[3]` to `sol->rr[5]`, `src/pntpos.c:621`.
+    /// Receiver velocity in ECEF (m/s). C: `sol->rr[3]` to `sol->rr[5]`, `src/pntpos.c:621` for
+    /// the Doppler velocity and `src/rtkpos.c:2203` for the velocity of the RTK filter.
     pub ecef: [f64; 3],
     /// Covariance of the velocity in ECEF (m2/s2). Row and column order: x, y, z. C: `qv`,
-    /// `src/pntpos.c:622-627` (xx, yy, zz, xy, yz, zx).
+    /// `src/pntpos.c:622-627` (xx, yy, zz, xy, yz, zx) for the Doppler velocity; for the velocity
+    /// of the RTK filter `src/rtkpos.c:2204-2208`, the same elements of the filter covariance.
     pub covariance: [[f64; 3]; 3],
     /// Receiver clock drift (s/s): the fourth state `x[3]` of C (`src/pntpos.c:602`, in m/s)
     /// divided by the speed of light. C does not output it. `None` for a velocity of the RTK
@@ -362,6 +370,9 @@ pub struct Velocity {
 pub struct Solution {
     /// Time of the solution: the observation time minus `clock_bias`, so it is the
     /// observation time when no GPS or SBAS satellite is used in any iteration.
+    ///
+    /// The RTK engine ([`Rtk::solve`](crate::rtk::Rtk::solve)) gives the observation time
+    /// when its single point position did not converge or was skipped.
     pub time: Time,
     /// Receiver position in ECEF (m).
     pub position: [f64; 3],
@@ -369,6 +380,11 @@ pub struct Solution {
     ///
     /// Known difference K10 from C: C stores the covariance as `float`
     /// (`src/pntpos.c:451-454`); this field is `f64`.
+    ///
+    /// The RTK engine gives the covariance of its filter (`src/rtkpos.c:2195-2199`) when its
+    /// relative step reached the float solution. Else it is the covariance that the single
+    /// point position of this call left, or, when that step failed or was skipped, the one
+    /// that an earlier call left (which can be the filter's).
     pub covariance: [[f64; 3]; 3],
     /// Receiver clock bias (s): the clock of GPS and SBAS. C: `dtr[0]`,
     /// `src/pntpos.c:442`. It is 0.0 when no GPS or SBAS satellite was used in any
@@ -388,9 +404,14 @@ pub struct Solution {
     /// Number of satellites that the solution used.
     pub satellites: usize,
     /// Age of the differential correction (s); `None` for single point positioning
-    /// (C prints 0).
+    /// (C prints 0). The RTK engine ([`Rtk`](crate::rtk::Rtk)) gives `Some`: the rover time
+    /// minus the base time, stored as a 32-bit value as C does (`float age`,
+    /// `src/rtklib.h:934`) and widened to `f64`. It is also `Some` for a `Single` solution of
+    /// the RTK engine. After an end of the engine before its age test (no base record, base
+    /// position error) it is 0.0 or the value of an earlier epoch.
     pub age: Option<f64>,
-    /// Ambiguity ratio; `None` for single point positioning (C prints 0).
+    /// Ambiguity ratio; `None` for single point positioning (C prints 0) and for a float RTK
+    /// solution, which has no ambiguity resolution.
     pub ratio: Option<f64>,
     /// The satellite of the record that RAIM left out, `None` when RAIM did not run.
     ///
@@ -404,6 +425,12 @@ pub struct Solution {
     pub raim_excluded: Option<Satellite>,
     /// The receiver velocity and clock drift from the Doppler measurements, or `None` when
     /// there is no estimate.
+    ///
+    /// The solution of the RTK engine ([`Rtk::solve`](crate::rtk::Rtk::solve)) has the
+    /// velocity of its filter instead when the engine runs with dynamics and its relative
+    /// step reached the float solution; that velocity has `clock_drift` `None`. After an
+    /// earlier end of the step it is the single point velocity or the last one written. The
+    /// rest of this text is about the single point velocity.
     ///
     /// C: `estvel`, `src/pntpos.c:693-695`, called after a valid position, also after a
     /// kept RAIM trial. It uses the records that the position of this solution used (for a
@@ -577,7 +604,6 @@ struct Kept {
 
 /// What the RTK engine reads from the SPP of its rover (C: `pntpos` with `sol`, `azel_`,
 /// `vsat` and `resp`, `src/pntpos.c:646-715`). The start of the C code is `sol->rr`.
-#[allow(dead_code)] // the RTK engine of RR-66 to RR-68 reads it
 pub(crate) struct SppForRtk {
     /// What [`Spp::solve`] returns for the same epoch and start.
     pub result: Result<Solution, Error>,
@@ -606,7 +632,6 @@ pub(crate) struct SppForRtk {
 /// earlier trial; `vsat` and `resp` hold the value of an earlier trial or memory that was
 /// never set (`:487`). Here that record gives `None`, `false` and 0.0, and so does
 /// the second record of such a pair when no trial is kept.
-#[allow(dead_code)] // the RTK engine of RR-66 to RR-68 reads it
 pub(crate) struct RecordForRtk {
     pub satellite: Satellite,
     /// C `azel_`: set when the record reached `satazel` in the last iteration of the
@@ -1091,10 +1116,9 @@ impl Spp {
     ///   limit.
     /// * The chi-square test of `valsol` (`src/pntpos.c:382-385`) only writes a warning
     ///   in C and is not ported.
-    /// * The states are solved with an LU decomposition of `nalgebra` (partial
-    ///   pivoting) in place of the LU of C `matinv`; the last bits can differ.
-    ///   A normal matrix or an inverse with a value that is not finite gives
-    ///   [`Error::SingularMatrix`].
+    /// * The normal matrix is inverted as in C `matinv`, but with the reduced system
+    ///   of the states (K11); the last bits can differ there. A normal matrix or an inverse
+    ///   with a value that is not finite gives [`Error::SingularMatrix`]; C goes on.
     /// * D5: [`Solution::velocity`] is `None` where C has no velocity result (fewer than 4
     ///   rows, `src/pntpos.c:611`; a failed least squares, 615; no convergence, 608-630). C
     ///   prints a velocity 0 and the standard deviations of the `qv` that C still holds: the
@@ -1165,7 +1189,6 @@ impl Spp {
     /// same solve and also gives what C keeps in `sol`, `azel_`, `vsat` and `resp` (see
     /// [`SppForRtk`]). An epoch without records of the systems gives
     /// [`Error::NoObservations`] and no records.
-    #[allow(dead_code)] // the RTK engine of RR-66 to RR-68 calls it
     pub(crate) fn solve_for_rtk(
         &mut self,
         start: [f64; 3],
