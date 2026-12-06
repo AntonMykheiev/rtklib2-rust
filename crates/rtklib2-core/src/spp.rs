@@ -2046,6 +2046,9 @@ mod tests {
     /// An rms that counts as about 0 in the RAIM tests (m).
     const ABOUT_ZERO_RMS: f64 = 1e-3;
 
+    /// The bound of each position axis of a RAIM solution from the receiver (m).
+    const AT_RECEIVER_BOUND: f64 = 1e-4;
+
     const RAIM_PLAN: [(System, usize, f64); 6] = [
         (System::Gps, 0, 300.0),
         (System::Gps, 1, 300.0),
@@ -2102,7 +2105,7 @@ mod tests {
         let rr = receiver();
         for (axis, (value, wanted)) in solution.position.iter().zip(&rr).enumerate() {
             let error = value - wanted;
-            assert!(error.abs() < 1e-4, "axis {axis}: {error}");
+            assert!(error.abs() < AT_RECEIVER_BOUND, "axis {axis}: {error}");
         }
     }
 
@@ -2180,7 +2183,7 @@ mod tests {
         for (i, trial) in trials.iter().enumerate().filter(|(i, _)| *i != 1) {
             if let Some((rms, used)) = trial {
                 assert_eq!(*used, 4, "trial {i}");
-                assert!(*rms < 1e-3, "trial {i}: {rms}");
+                assert!(*rms < ABOUT_ZERO_RMS, "trial {i}: {rms}");
                 four += 1;
             }
         }
@@ -2256,7 +2259,7 @@ mod tests {
         assert!(blunder_rms > 100.0, "{blunder_rms}");
         let (good_rms, used) = trials[5].unwrap();
         assert_eq!(used, 5);
-        assert!(good_rms < 1e-3, "{good_rms}");
+        assert!(good_rms < ABOUT_ZERO_RMS, "{good_rms}");
         assert_first_solve_fails(pair_records());
         let solution = raim_engine(true, antipode())
             .solve_records(epoch_time(), sats, None)
@@ -2303,7 +2306,7 @@ mod tests {
         let trials = raim_trials(build());
         assert_eq!(trials.len(), 6);
         assert_eq!(trials[5].map(|(_, used)| used), Some(5));
-        assert!(trials[5].unwrap().0 < 1e-3);
+        assert!(trials[5].unwrap().0 < ABOUT_ZERO_RMS);
         for trial in &trials[..5] {
             assert!(trial.is_none_or(|(_, used)| used < RAIM_MIN_SATELLITES));
         }
