@@ -62,8 +62,9 @@ fn rover_epochs_and_records_equal_the_trace_extract_of_every_run() {
 
 /// Rule. Source: planner count (RR-74, F7) on the stored files: in `gps_intp` the last
 /// rover epoch has no base epoch left (C `src/postpos.c:276-283`, then no base record,
-/// 298-299; the trace has one message `no base station observation data`); in the other 19
-/// runs every rover epoch has a base epoch.
+/// 298-299; without dynamics (RR-76) the extract has only the message `point pos error`
+/// in that epoch, because `rtkpos` returns at `src/rtkpos.c:2379` before the test of the
+/// base records at line 2412); in the other 19 runs every rover epoch has a base epoch.
 #[test]
 fn only_the_last_epoch_of_gps_intp_has_no_base_epoch() {
     for run_name in RTK_RUNS {

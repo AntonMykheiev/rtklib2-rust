@@ -137,181 +137,185 @@ const RUNS: [RunFacts; 20] = [
         q: [0, 115, 0, 0, 0],
         stat_lines: [115, 115, 115, 0, 0, 1450], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
         rejected_twice: 0,
-        extract_lines: [120, 5, 0, 2, 0, 0, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
+        extract_lines: [120, 5, 0, 2, 2440, 2440, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
         messages: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0],
-        sizes: [15986, 174929, 5934],
+        sizes: [15986, 174929, 517414],
     },
     RunFacts {
         name: "gps_l1",
-        conf_changes: &["pos1-frequency=l1"],
-        conf_size: 1981,
-        pos_lines: 120,
-        q: [0, 120, 0, 0, 0],
-        stat_lines: [120, 120, 120, 0, 0, 750], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
+        conf_changes: &["pos1-frequency=l1", "pos1-dynamics=off"],
+        conf_size: 1982,
+        pos_lines: 115,
+        q: [0, 115, 0, 0, 0],
+        stat_lines: [115, 115, 115, 0, 0, 725], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
         rejected_twice: 0,
         extract_lines: [120, 5, 0, 1, 0, 0, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
         messages: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0],
-        sizes: [16656, 106943, 5877],
+        sizes: [15986, 102778, 5877],
     },
     RunFacts {
         name: "gps_age",
-        conf_changes: &["pos2-maxage=0.005", "out-outsingle=on"],
-        conf_size: 1986,
+        conf_changes: &["pos1-dynamics=off", "pos2-maxage=0.005", "out-outsingle=on"],
+        conf_size: 1987,
         pos_lines: 115,
-        q: [0, 72, 0, 1, 42],
+        q: [0, 73, 0, 0, 42],
         stat_lines: [115, 115, 115, 0, 0, 1450], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
-        rejected_twice: 8,
-        extract_lines: [120, 95, 1, 2, 0, 0, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
-        messages: [0, 0, 0, 0, 0, 0, 36, 7, 0, 47, 0, 0, 0, 0, 5, 0],
-        sizes: [15988, 173952, 10968],
+        rejected_twice: 0,
+        extract_lines: [120, 47, 0, 2, 0, 0, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
+        messages: [0, 0, 0, 0, 0, 0, 0, 0, 0, 42, 0, 0, 0, 0, 5, 0],
+        sizes: [15986, 174938, 8076],
     },
     RunFacts {
         name: "gps_outage",
-        conf_changes: &["pos2-aroutcnt=2"],
-        conf_size: 1983,
-        pos_lines: 120,
-        q: [0, 119, 0, 1, 0],
-        stat_lines: [120, 120, 120, 0, 0, 1504], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
-        rejected_twice: 8,
-        extract_lines: [120, 47, 1, 4, 0, 0, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
-        messages: [0, 0, 0, 0, 0, 0, 36, 7, 0, 0, 0, 0, 0, 0, 4, 0],
-        sizes: [16658, 180714, 8621],
+        conf_changes: &["pos1-dynamics=off", "pos2-aroutcnt=2"],
+        conf_size: 1984,
+        pos_lines: 115,
+        q: [0, 115, 0, 0, 0],
+        stat_lines: [115, 115, 115, 0, 0, 1450], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
+        rejected_twice: 0,
+        extract_lines: [120, 5, 0, 2, 0, 0, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
+        messages: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0],
+        sizes: [15986, 174929, 5932],
     },
     RunFacts {
         name: "gps_reject",
-        conf_changes: &["pos2-rejphase=0.02", "pos2-rejcode=2"],
-        conf_size: 1986,
-        pos_lines: 120,
-        q: [0, 49, 0, 71, 0],
-        stat_lines: [120, 120, 120, 0, 0, 1500], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
-        rejected_twice: 731,
-        extract_lines: [120, 1953, 0, 2, 0, 0, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
-        messages: [0, 0, 0, 0, 0, 0, 1737, 211, 0, 0, 0, 0, 0, 0, 5, 0],
-        sizes: [16656, 181250, 119315],
+        conf_changes: &["pos1-dynamics=off", "pos2-rejphase=0.02", "pos2-rejcode=2"],
+        conf_size: 1987,
+        pos_lines: 115,
+        q: [0, 37, 0, 78, 0],
+        stat_lines: [115, 115, 115, 0, 0, 1450], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
+        rejected_twice: 764,
+        extract_lines: [120, 1916, 0, 2, 0, 0, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
+        messages: [0, 0, 0, 0, 0, 0, 1751, 160, 0, 0, 0, 0, 0, 0, 5, 0],
+        sizes: [15986, 174524, 117116],
     },
     RunFacts {
         name: "gps_gf",
-        conf_changes: &["pos2-slipthres=0.01"],
-        conf_size: 1984,
-        pos_lines: 120,
-        q: [0, 120, 0, 0, 0],
-        stat_lines: [120, 120, 120, 0, 0, 1500], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
+        conf_changes: &["pos1-dynamics=off", "pos2-slipthres=0.01"],
+        conf_size: 1985,
+        pos_lines: 115,
+        q: [0, 115, 0, 0, 0],
+        stat_lines: [115, 115, 115, 0, 0, 1450], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
         rejected_twice: 0,
-        extract_lines: [120, 33, 2, 2, 0, 0, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
+        extract_lines: [120, 33, 0, 2, 0, 0, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
         messages: [0, 0, 0, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0],
-        sizes: [16657, 180333, 7803],
+        sizes: [15986, 173723, 7688],
     },
     RunFacts {
         name: "gps_mask",
-        conf_changes: &["pos1-elmask=30"],
-        conf_size: 1984,
-        pos_lines: 116,
-        q: [0, 116, 0, 0, 0],
-        stat_lines: [116, 116, 116, 0, 0, 1016], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
+        conf_changes: &["pos1-elmask=30", "pos1-dynamics=off"],
+        conf_size: 1985,
+        pos_lines: 92,
+        q: [0, 92, 0, 0, 0],
+        stat_lines: [92, 92, 92, 0, 0, 822], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
         rejected_twice: 0,
-        extract_lines: [120, 106, 3, 2, 0, 0, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
-        messages: [0, 0, 0, 0, 0, 0, 64, 12, 0, 0, 0, 0, 4, 0, 26, 0],
-        sizes: [16125, 131937, 12231],
+        extract_lines: [120, 28, 0, 2, 0, 0, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
+        messages: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 28, 0],
+        sizes: [12904, 106228, 7301],
     },
     RunFacts {
         name: "gps_niter",
-        conf_changes: &["pos2-niter=3"],
-        conf_size: 1984,
-        pos_lines: 120,
-        q: [0, 120, 0, 0, 0],
-        stat_lines: [120, 120, 120, 0, 0, 1504], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
+        conf_changes: &["pos1-dynamics=off", "pos2-niter=3"],
+        conf_size: 1985,
+        pos_lines: 115,
+        q: [0, 115, 0, 0, 0],
+        stat_lines: [115, 115, 115, 0, 0, 1450], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
         rejected_twice: 0,
-        extract_lines: [120, 3, 0, 2, 5040, 5040, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
-        messages: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0],
-        sizes: [16656, 181959, 1062294],
+        extract_lines: [120, 5, 0, 2, 4880, 4880, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
+        messages: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0],
+        sizes: [15986, 174933, 1028894],
     },
     RunFacts {
         name: "gps_iono",
-        conf_changes: &["pos1-ionoopt=est-stec"],
-        conf_size: 1988,
-        pos_lines: 120,
-        q: [0, 120, 0, 0, 0],
-        stat_lines: [120, 120, 120, 750, 0, 1500], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
+        conf_changes: &["pos1-dynamics=off", "pos1-ionoopt=est-stec"],
+        conf_size: 1989,
+        pos_lines: 115,
+        q: [0, 115, 0, 0, 0],
+        stat_lines: [115, 115, 115, 725, 0, 1450], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
         rejected_twice: 0,
-        extract_lines: [120, 5, 2, 2, 2520, 2520, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
+        extract_lines: [120, 5, 0, 2, 2440, 2440, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
         messages: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0],
-        sizes: [16656, 220687, 534289],
+        sizes: [15986, 212721, 517414],
     },
     RunFacts {
         name: "gps_ztd",
-        conf_changes: &["pos1-tropopt=est-ztd"],
-        conf_size: 1987,
-        pos_lines: 120,
-        q: [0, 120, 0, 0, 0],
-        stat_lines: [120, 120, 120, 0, 240, 1500], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
+        conf_changes: &["pos1-dynamics=off", "pos1-tropopt=est-ztd"],
+        conf_size: 1988,
+        pos_lines: 115,
+        q: [0, 115, 0, 0, 0],
+        stat_lines: [115, 115, 115, 0, 230, 1450], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
         rejected_twice: 0,
-        extract_lines: [120, 5, 1, 2, 0, 0, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
+        extract_lines: [120, 5, 0, 2, 0, 0, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
         messages: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0],
-        sizes: [16656, 191092, 5991],
+        sizes: [15986, 184046, 5934],
     },
     RunFacts {
         name: "gps_ztdgrad",
-        conf_changes: &["pos1-tropopt=est-ztdgrad"],
-        conf_size: 1991,
-        pos_lines: 66,
-        q: [0, 65, 0, 1, 0],
-        stat_lines: [66, 66, 66, 0, 132, 796], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
-        rejected_twice: 14,
-        extract_lines: [120, 1137, 6, 28, 0, 0, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
-        messages: [0, 0, 0, 0, 0, 0, 1068, 10, 0, 0, 0, 0, 54, 0, 5, 0],
-        sizes: [9442, 102188, 77595],
+        conf_changes: &["pos1-dynamics=off", "pos1-tropopt=est-ztdgrad"],
+        conf_size: 1992,
+        pos_lines: 115,
+        q: [0, 115, 0, 0, 0],
+        stat_lines: [115, 115, 115, 0, 230, 1450], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
+        rejected_twice: 0,
+        extract_lines: [120, 5, 0, 2, 0, 0, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
+        messages: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0],
+        sizes: [15986, 184047, 5934],
     },
     RunFacts {
         name: "gps_iflc",
-        conf_changes: &["pos1-ionoopt=dual-freq"],
-        conf_size: 1989,
-        pos_lines: 120,
-        q: [0, 120, 0, 0, 0],
-        stat_lines: [120, 120, 120, 0, 0, 750], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
+        conf_changes: &["pos1-dynamics=off", "pos1-ionoopt=dual-freq"],
+        conf_size: 1990,
+        pos_lines: 115,
+        q: [0, 115, 0, 0, 0],
+        stat_lines: [115, 115, 115, 0, 0, 725], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
         rejected_twice: 0,
-        extract_lines: [120, 5, 0, 1, 1260, 1260, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
+        extract_lines: [120, 5, 0, 1, 1220, 1220, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
         messages: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0],
-        sizes: [16656, 106493, 268963],
+        sizes: [15986, 102341, 260623],
     },
     RunFacts {
         name: "gps_baselen",
-        conf_changes: &["pos2-baselen=3335.4252", "pos2-basesig=0.001"],
+        conf_changes: &[
+            "pos1-dynamics=off",
+            "pos2-baselen=3335.4252",
+            "pos2-basesig=0.01",
+        ],
         conf_size: 1996,
-        pos_lines: 120,
-        q: [0, 120, 0, 0, 0],
-        stat_lines: [120, 120, 120, 0, 0, 1510], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
+        pos_lines: 115,
+        q: [0, 115, 0, 0, 0],
+        stat_lines: [115, 115, 115, 0, 0, 1450], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
         rejected_twice: 0,
-        extract_lines: [120, 1, 1, 2, 2520, 2520, 240], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
-        messages: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0],
-        sizes: [16656, 182558, 546952],
+        extract_lines: [120, 5, 0, 2, 2440, 2440, 230], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
+        messages: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0],
+        sizes: [15986, 174923, 529834],
     },
     RunFacts {
         name: "gps_intp",
-        conf_changes: &["pos2-maxage=60", "misc-timeinterp=on"],
-        conf_size: 1983,
-        pos_lines: 119,
-        q: [0, 119, 0, 0, 0],
-        stat_lines: [119, 119, 119, 0, 0, 1490], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
+        conf_changes: &["pos1-dynamics=off", "pos2-maxage=60", "misc-timeinterp=on"],
+        conf_size: 1984,
+        pos_lines: 115,
+        q: [0, 115, 0, 0, 0],
+        stat_lines: [115, 115, 115, 0, 0, 1450], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
         rejected_twice: 0,
         extract_lines: [120, 5, 0, 2, 0, 0, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
-        messages: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 1],
-        sizes: [16526, 180426, 5929],
+        messages: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0],
+        sizes: [15990, 174907, 5933],
     },
     RunFacts {
         name: "multi_kin",
         conf_changes: &[],
-        conf_size: 1986,
+        conf_size: 1987,
         pos_lines: 120,
         q: [0, 120, 0, 0, 0],
-        stat_lines: [120, 120, 120, 0, 0, 8466], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
+        stat_lines: [120, 120, 120, 0, 0, 8464], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
         rejected_twice: 0,
-        extract_lines: [120, 16, 1, 21, 11530, 11530, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
+        extract_lines: [120, 16, 0, 21, 11530, 11530, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
         messages: [0, 9, 0, 0, 4, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0],
-        sizes: [16731, 825114, 2348649],
+        sizes: [16730, 824980, 2348592],
     },
     RunFacts {
         name: "multi_static",
-        conf_changes: &["pos1-posmode=static"],
+        conf_changes: &["pos1-posmode=static", "pos1-dynamics=on"],
         conf_size: 1983,
         pos_lines: 120,
         q: [0, 120, 0, 0, 0],
@@ -324,26 +328,26 @@ const RUNS: [RunFacts; 20] = [
     RunFacts {
         name: "multi_dop",
         conf_changes: &["pos2-dopthres=1.0"],
-        conf_size: 1988,
+        conf_size: 1989,
         pos_lines: 120,
         q: [0, 120, 0, 0, 0],
         stat_lines: [120, 120, 120, 0, 0, 8464], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
         rejected_twice: 0,
         extract_lines: [120, 5151, 0, 21, 0, 0, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
         messages: [0, 9, 0, 0, 0, 5142, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        sizes: [16730, 825301, 434768],
+        sizes: [16730, 825181, 434768],
     },
     RunFacts {
         name: "multi_l3",
         conf_changes: &["pos1-frequency=l1+l2+l5"],
-        conf_size: 1989,
+        conf_size: 1990,
         pos_lines: 120,
         q: [0, 120, 0, 0, 0],
-        stat_lines: [120, 120, 120, 0, 0, 12699], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
+        stat_lines: [120, 120, 120, 0, 0, 12696], // $POS, $VELACC, $CLK, $ION, $TROP, $SAT
         rejected_twice: 0,
         extract_lines: [120, 22, 0, 27, 0, 0, 0], // epochs, messages, resets, outages, phase rows, code rows, baseline rows
         messages: [0, 11, 0, 0, 8, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0],
-        sizes: [16739, 1218779, 8467],
+        sizes: [16730, 1218802, 8467],
     },
 ];
 
