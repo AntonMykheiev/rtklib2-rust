@@ -1135,11 +1135,11 @@ const BDT_BEHIND_GPS_S: f64 = 14.0;
 /// Port of the transmission time of `outrnxnavb` for BeiDou (`src/rinex.c:2878-2880`): of
 /// `ttr` in BDT (`gpst2bdt`) take the BDT week and the time of week (`time2bdt`,
 /// `src/rtkcmn.c:1747-1755`); the value is the time of week plus (that week minus `week`)
-/// times 604800. The BDT week is the GPS week of the time minus the 1356 weeks between the
-/// origins.
+/// times 604800, the formula of `ttr_value` (one formula in C, `src/rinex.c:2880`). The BDT
+/// week is the GPS week of the BDT time minus the 1356 weeks between the origins, and the time
+/// of week is the same in both counts, so the BDT week of the record is shifted by 1356 weeks.
 pub fn bdt_ttr_value(ttr: Time, week: i32) -> f64 {
-    let (gps_week, tow) = (ttr - BDT_BEHIND_GPS_S).to_gps_week();
-    tow + f64::from(gps_week - BDT_ORIGIN_GPS_WEEK - week) * WEEK_SECONDS
+    ttr_value(ttr - BDT_BEHIND_GPS_S, week + BDT_ORIGIN_GPS_WEEK)
 }
 
 /// The `fit` of a QZSS record as the 3.04 file prints it: 1 when `fit` is above 2, else 0
@@ -1216,7 +1216,8 @@ pub fn nav_value_matches(x: f64, p: &NavValue, digits: i32) -> bool {
 pub struct RecordText {
     pub prn: u8,
     /// Year (4 digits), month, day, hour, minute, second of the time on line 1 (`toc` of
-    /// GPS and Galileo, the time of ephemeris in UTC for GLONASS).
+    /// GPS, Galileo and QZSS in GPS time, of BeiDou in BDT, the time of ephemeris in UTC for
+    /// GLONASS).
     pub toc: [f64; 6],
     /// The values in the order of template (f) or (h) (29 values) or (g) (15 values).
     pub values: Vec<NavValue>,
