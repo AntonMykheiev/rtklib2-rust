@@ -25,7 +25,8 @@ use rtklib2_core::coord::{covariance_to_ecef, ecef_to_enu, ecef_to_geodetic, geo
 use rtklib2_core::ephemeris::Navigation;
 use rtklib2_core::obs::ObsEpoch;
 use rtklib2_core::rtk::{
-    DoubleDifference, DoubleDifferencePass, ResidualKind, Rtk, RtkEvent, RtkMode, RtkTroposphere,
+    DoubleDifference, DoubleDifferencePass, ResidualKind, Rtk, RtkEvent, RtkIonosphere, RtkMode,
+    RtkTroposphere,
 };
 use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::spp::{Solution, SolutionStatus};
@@ -303,8 +304,9 @@ const CLOCK_OFFSET_SYSTEMS: [System; 5] = [
 
 /// The status views of `rtk` after a call that gave `solution`, against the status epoch `c`
 /// (rule R1 a to f of RR-75, with the changes a to d of rule R3 of RR-69, and bullet g of rule
-/// R7 of RR-70). The asserts are exact (`==`) for the identities of the float solution (C 2194,
-/// 2203, 501) and for the values that C prints as the constant 0.0 (bullets c and g), and within
+/// R7 of RR-70 and bullet h of rule R7 of RR-80). The asserts are exact (`==`) for the identities
+/// of the float solution (C 2194, 2203, 501) and for the values that C prints as the constant
+/// 0.0 (bullets c, g and h), and within
 /// the `STAT_*` bounds for the other printed numbers. Panics on a difference; `largest` gets
 /// every difference.
 ///
@@ -333,6 +335,13 @@ const CLOCK_OFFSET_SYSTEMS: [System; 5] = [
 ///   `states.troposphere[r][0]` within `STAT_ATMOSPHERE_BOUND` (`%.4f` of `x[IT(i)]`, 291), and
 ///   the fixed column is exactly 0.0 (`xa[0]=j<rtk->na?rtk->xa[j]:0.0`, 289; `rtk->na=NR(opt)`
 ///   2253 and `xa=zeros(na,1)` 2258: the ambiguity resolution is not ported).
+/// * h. `$ION` (C 273-284, printed only with `ionoopt==IONOOPT_EST`, before `$TROP`). Without
+///   `options.ionosphere == Estimate` the status epoch has no `$ION` line and every view has
+///   `ionosphere` `None`. Otherwise the satellites of the `$ION` lines are those of the views
+///   with `spp_valid`, in order (276); the azimuth and the elevation (deg) are compared within
+///   `STAT_ANGLE_BOUND` as for `$SAT`, the delay with `view.ionosphere` within
+///   `STAT_ATMOSPHERE_BOUND` (`%.4f` of `x[II]`, 282), and the fixed column is exactly 0.0
+///   (279, 2253 and 2258 as for bullet g).
 pub fn assert_status_views(
     context: &str,
     index: usize,
@@ -435,6 +444,52 @@ pub fn assert_status_views(
         let difference = (offset * NANO - wanted).abs();
         assert_within(place, "$CLK offset", difference, STAT_CLOCK_BOUND, largest);
     }
+    let views = rtk.satellites();
+    // h: `$ION` (C 273-284)
+    if options.ionosphere != RtkIonosphere::Estimate {
+        assert!(
+            c.ionosphere.is_empty(),
+            "{context}epoch {index}: $ION lines"
+        );
+        assert!(
+            views.iter().all(|view| view.ionosphere.is_none()),
+            "{context}epoch {index}: ionosphere"
+        );
+    } else {
+        let listed: Vec<_> = views.iter().filter(|view| view.spp_valid).collect();
+        let satellites: Vec<_> = listed.iter().map(|view| view.satellite).collect();
+        let wanted: Vec<_> = c.ionosphere.iter().map(|i| i.satellite).collect();
+        assert_eq!(satellites, wanted, "{context}epoch {index}: the $ION list");
+        for (view, i) in listed.into_iter().zip(&c.ionosphere) {
+            let angle = |value: Option<f64>| value.expect("an angle").to_degrees();
+            assert_within(
+                place,
+                "$ION azimuth",
+                (angle(view.azimuth) - i.azimuth).abs(),
+                STAT_ANGLE_BOUND,
+                largest,
+            );
+            assert_within(
+                place,
+                "$ION elevation",
+                (angle(view.elevation) - i.elevation).abs(),
+                STAT_ANGLE_BOUND,
+                largest,
+            );
+            assert_optional(
+                place,
+                "$ION delay",
+                view.ionosphere,
+                i.delay,
+                STAT_ATMOSPHERE_BOUND,
+                largest,
+            );
+            assert_eq!(
+                i.fixed_delay, 0.0,
+                "{context}epoch {index}: $ION fixed delay"
+            ); // C 279 with `xa` zeros
+        }
+    }
     // g: `$TROP` (C 286-293)
     if options.troposphere == RtkTroposphere::Model {
         assert!(
@@ -465,7 +520,6 @@ pub fn assert_status_views(
         }
     }
     // d: the list of `$SAT` (C 306-310)
-    let views = rtk.satellites();
     assert!(
         views
             .iter()
