@@ -11,11 +11,22 @@
 // Each test crate uses a part of this module.
 #![allow(dead_code)]
 
-use crate::common::{RTK_RUNS, conf_entries, conf_value, read_rtk_run_file, testdata};
+use std::collections::BTreeMap;
+
+use crate::common::{
+    PosLine, RTK_RUNS, RtkTraceEpoch, RtkTraceLine, STAT_ACCELERATION_BOUND, STAT_ANGLE_BOUND,
+    STAT_BIAS_BOUND, STAT_POSITION_BOUND, STAT_RESIDUAL_BOUND, STAT_VARIANCE_BOUND,
+    STAT_VELOCITY_BOUND, StatEpoch, TRACE_RESIDUAL_BOUND, TRACE_STATE_BOUND, TRACE_VARIANCE_BOUND,
+    conf_entries, conf_value, read_rtk_run_file, satellite_of_c_number, testdata,
+};
+use rtklib2_core::coord::{covariance_to_ecef, ecef_to_enu, ecef_to_geodetic, geodetic_to_ecef};
 use rtklib2_core::ephemeris::Navigation;
 use rtklib2_core::obs::ObsEpoch;
+use rtklib2_core::rtk::{DoubleDifference, DoubleDifferencePass, ResidualKind, Rtk, RtkMode};
 use rtklib2_core::sat::System;
+use rtklib2_core::spp::{Solution, SolutionStatus};
 use rtklib2_core::time::Time;
+use rtklib2_formats::pos::{PosHeader, PosWriter};
 use rtklib2_formats::rinex::{read_nav_file, read_obs_file};
 
 /// Tolerance of a time difference (s). C: `DTTOL`, `src/rtklib.h:260` (0.005 only with
@@ -208,4 +219,417 @@ pub fn read_rtk_run(run: &str) -> RtkRun {
         base_position,
         pairs,
     }
+}
+
+/// The largest absolute difference of each named field with its epoch (RR-75), for the print
+/// of the information of a comparison.
+#[derive(Default)]
+pub struct FieldLargest {
+    fields: BTreeMap<&'static str, (f64, usize)>,
+}
+
+impl FieldLargest {
+    /// Adds one difference of `field` at the epoch `index`.
+    pub fn add(&mut self, field: &'static str, index: usize, difference: f64) {
+        let entry = self.fields.entry(field).or_insert((0.0, index));
+        if difference > entry.0 {
+            *entry = (difference, index);
+        }
+    }
+
+    /// Prints the largest difference of every field, with its epoch, after the run name.
+    pub fn print(&self, run: &str) {
+        for (field, (value, index)) in &self.fields {
+            println!("{run}: largest difference of {field}: {value:.3e} at epoch {index}");
+        }
+    }
+}
+
+/// Adds `difference` of `field` to `largest` and asserts that it is within `bound`.
+fn assert_within(
+    (context, index): (&str, usize),
+    field: &'static str,
+    difference: f64,
+    bound: f64,
+    largest: &mut FieldLargest,
+) {
+    largest.add(field, index, difference);
+    assert!(
+        difference <= bound,
+        "{context}epoch {index}: {field} differs by {difference} (bound {bound})"
+    );
+}
+
+/// Compares a view value with a C value, `None` read as 0.0. A `None` pairs with the C value
+/// 0.0 exactly.
+fn assert_optional(
+    place: (&str, usize),
+    field: &'static str,
+    port: Option<f64>,
+    c: f64,
+    bound: f64,
+    largest: &mut FieldLargest,
+) {
+    if port.is_none() {
+        assert_eq!(
+            c, 0.0,
+            "{}epoch {}: {field} is None, C has {c}",
+            place.0, place.1
+        );
+    }
+    assert_within(
+        place,
+        field,
+        (port.unwrap_or(0.0) - c).abs(),
+        bound,
+        largest,
+    );
+}
+
+/// The status views of `rtk` after a call that gave `solution`, against the status epoch `c`
+/// (rule R1 a to f of RR-75). The asserts are exact (`==`) for the identities of the float
+/// solution (C 2194, 2203, 501), and within the `STAT_*` bounds for the printed numbers.
+/// `$VELACC` is compared only with dynamics. Panics on a difference; `largest` gets every
+/// difference.
+pub fn assert_status_views(
+    context: &str,
+    index: usize,
+    rtk: &Rtk,
+    solution: &Solution,
+    c: &StatEpoch,
+    largest: &mut FieldLargest,
+) {
+    let place = (context, index);
+    let options = rtk.options();
+    let states = rtk.states();
+    // a: the identities of the float solution
+    assert_eq!(
+        states.position,
+        Some(solution.position),
+        "{context}epoch {index}"
+    );
+    if options.dynamics {
+        let velocity = solution.velocity.map(|v| v.ecef);
+        assert_eq!(
+            states.velocity, velocity,
+            "{context}epoch {index}: velocity"
+        );
+        if options.mode == RtkMode::Static {
+            let acceleration = Some([1e-6; 3]); // C `initx(1E-6)`, `src/rtkpos.c:501`
+            assert_eq!(states.acceleration, acceleration, "{context}epoch {index}");
+        }
+    } else {
+        assert_eq!(states.velocity, None, "{context}epoch {index}: velocity");
+        assert_eq!(
+            states.acceleration, None,
+            "{context}epoch {index}: acceleration"
+        );
+    }
+    // b: `$POS`
+    let position = states.position.expect("a position");
+    for (value, wanted) in position.iter().zip(&c.position) {
+        let difference = (value - wanted).abs();
+        assert_within(place, "$POS", difference, STAT_POSITION_BOUND, largest);
+    }
+    // c: `$VELACC` (C 250-252)
+    if options.dynamics {
+        let geodetic = ecef_to_geodetic(&solution.position);
+        let blocks = [
+            (
+                "$VELACC velocity",
+                states.velocity,
+                c.velocity,
+                STAT_VELOCITY_BOUND,
+            ),
+            (
+                "$VELACC acceleration",
+                states.acceleration,
+                c.acceleration,
+                STAT_ACCELERATION_BOUND,
+            ),
+        ];
+        for (field, ecef, wanted, bound) in blocks {
+            let enu = ecef_to_enu(&geodetic, &ecef.expect("a block"));
+            for (value, wanted) in enu.iter().zip(&wanted) {
+                assert_within(place, field, (value - wanted).abs(), bound, largest);
+            }
+        }
+    }
+    // d: the list of `$SAT` (C 306-310)
+    let views = rtk.satellites();
+    assert!(
+        views.iter().all(|view| view.frequencies.len() == 2),
+        "{context}epoch {index}"
+    );
+    let listed: Vec<_> = views
+        .iter()
+        .filter(|view| view.spp_valid)
+        .flat_map(|view| {
+            view.frequencies
+                .iter()
+                .enumerate()
+                .map(move |(f, status)| (view, f, status))
+        })
+        .collect();
+    let keys: Vec<_> = listed
+        .iter()
+        .map(|(view, f, _)| (view.satellite, f + 1))
+        .collect();
+    let wanted: Vec<_> = c
+        .satellites
+        .iter()
+        .map(|s| (s.satellite, usize::from(s.frequency)))
+        .collect();
+    assert_eq!(keys, wanted, "{context}epoch {index}: the $SAT list");
+    for ((view, _, status), c) in listed.into_iter().zip(&c.satellites) {
+        let what = |name: &str| {
+            format!(
+                "{context}epoch {index}: {} L{} {name}",
+                c.satellite, c.frequency
+            )
+        };
+        // e: the integer fields
+        assert_eq!(status.valid, c.valid, "{}", what("valid"));
+        assert_eq!(status.slip, c.slip, "{}", what("slip"));
+        assert_eq!(status.lock, c.lock, "{}", what("lock"));
+        assert_eq!(status.outage, c.outage, "{}", what("outage"));
+        assert_eq!(status.slip_count, c.slip_count, "{}", what("slip count"));
+        assert_eq!(
+            status.reject_count,
+            c.reject_count,
+            "{}",
+            what("reject count")
+        );
+        assert_eq!(
+            format!("{:.0}", status.snr_rover.unwrap_or(0.0)),
+            format!("{:.0}", c.snr),
+            "{}",
+            what("snr")
+        );
+        assert_eq!((c.fix, c.icbias), (0, 0.0), "{}", what("fix and icbias"));
+        // f: the numbers
+        let angle = |value: Option<f64>| value.expect("an angle").to_degrees();
+        assert_within(
+            place,
+            "$SAT azimuth",
+            (angle(view.azimuth) - c.azimuth).abs(),
+            STAT_ANGLE_BOUND,
+            largest,
+        );
+        assert_within(
+            place,
+            "$SAT elevation",
+            (angle(view.elevation) - c.elevation).abs(),
+            STAT_ANGLE_BOUND,
+            largest,
+        );
+        let numbers = [
+            (
+                "$SAT resp",
+                status.code_residual,
+                c.code_residual,
+                STAT_RESIDUAL_BOUND,
+            ),
+            (
+                "$SAT resc",
+                status.phase_residual,
+                c.phase_residual,
+                STAT_RESIDUAL_BOUND,
+            ),
+            ("$SAT bias", status.bias, c.bias, STAT_BIAS_BOUND),
+            (
+                "$SAT variance",
+                status.bias_variance,
+                c.bias_variance,
+                STAT_VARIANCE_BOUND,
+            ),
+        ];
+        for (field, port, wanted, bound) in numbers {
+            assert_optional(place, field, port, wanted, bound, largest);
+        }
+    }
+}
+
+/// The rows of `rows` against the `3 sat=` lines of the trace epoch `c` (rule R2 a, b and d
+/// of RR-75). `iterations` is the count of iteration passes of the run (`pos2-niter`). C has
+/// no pass marker, and the helper takes the rows as `iterations` parts of `Iteration(k)`, k
+/// from 0, then one `PostFit` part, all of equal length. That is the C order only for an
+/// epoch where every pass ran (C 2065-2113 and 2118) and kept the same double differences:
+/// true in every epoch of `gps_nodyn` (rule R2 c). It is not true when the outlier test (C
+/// 1375) rejects other double differences in another pass (`gps_kin`, epoch 00:03:30: 4
+/// lines, then 8), or when the epoch ends inside the iteration loop or at C 2115 after a
+/// pass with rows; the helper panics on such an epoch. An epoch without rows passes when C
+/// has no line. Panics on a difference; `largest` gets every difference.
+pub fn assert_double_differences(
+    context: &str,
+    index: usize,
+    rows: &[DoubleDifference],
+    iterations: u32,
+    c: &RtkTraceEpoch,
+    largest: &mut FieldLargest,
+) {
+    let place = (context, index);
+    let lines: Vec<_> = c
+        .lines
+        .iter()
+        .filter_map(|line| match line {
+            RtkTraceLine::DoubleDifference(line) => Some(line),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        rows.len(),
+        lines.len(),
+        "{context}epoch {index}: the number of rows"
+    );
+    let parts = iterations as usize + 1;
+    let size = rows.len() / parts;
+    assert_eq!(
+        size * parts,
+        rows.len(),
+        "{context}epoch {index}: the rows do not split into {parts} equal passes"
+    );
+    for (k, part) in rows.chunks(size.max(1)).enumerate() {
+        let pass = match u32::try_from(k) {
+            Ok(k) if k < iterations => DoubleDifferencePass::Iteration(k),
+            _ => DoubleDifferencePass::PostFit,
+        };
+        assert!(
+            part.iter().all(|row| row.pass == pass),
+            "{context}epoch {index}: pass {k} is not {pass:?}"
+        );
+    }
+    for (row, line) in rows.iter().zip(lines) {
+        let what = |name: &str| {
+            format!(
+                "{context}epoch {index}: {}-{} {name}",
+                line.reference, line.satellite
+            )
+        };
+        assert_eq!(
+            Some(row.reference),
+            satellite_of_c_number(line.reference),
+            "{}",
+            what("reference")
+        );
+        assert_eq!(
+            Some(row.satellite),
+            satellite_of_c_number(line.satellite),
+            "{}",
+            what("satellite")
+        );
+        let kind = if line.code {
+            ResidualKind::Code
+        } else {
+            ResidualKind::Phase
+        };
+        assert_eq!(row.kind, kind, "{}", what("kind"));
+        assert_eq!(
+            row.frequency + 1,
+            usize::from(line.frequency),
+            "{}",
+            what("frequency")
+        );
+        assert_eq!(row.lock, line.lock, "{}", what("lock"));
+        assert_eq!(line.icbias, 0.0, "{}", what("icb"));
+        let residual = (row.residual - line.residual).abs();
+        assert_within(place, "v", residual, TRACE_RESIDUAL_BOUND, largest);
+        let reference = (row.reference_variance - line.reference_variance).abs();
+        assert_within(
+            place,
+            "R reference",
+            reference,
+            TRACE_VARIANCE_BOUND,
+            largest,
+        );
+        let other = (row.satellite_variance - line.satellite_variance).abs();
+        assert_within(place, "R satellite", other, TRACE_VARIANCE_BOUND, largest);
+        assert_optional(place, "x", row.bias, line.bias, TRACE_STATE_BOUND, largest);
+        assert_optional(
+            place,
+            "P",
+            row.bias_variance,
+            line.bias_variance,
+            TRACE_STATE_BOUND,
+            largest,
+        );
+    }
+}
+
+/// The `Solution` that a line of a `.pos` file stands for (the inverse of the `PosWriter`
+/// text, up to rounding; RR-75 rule R9). The position is the geodetic position of the line.
+/// The covariance is built from the ENU values: the squares of `sde`, `sdn` and `sdu` on the
+/// diagonal, and `s * |s|` of the signed roots of the other three (C `sqvar`,
+/// `src/solution.c:132-134`, and `outpos`, `src/solution.c:1259-1263`). `ratio` is `None`;
+/// the line must have 0.0. Panics on a Q other than 1, 2, 4 and 5.
+pub fn solution_from_pos_line(line: &PosLine) -> Solution {
+    let signed_square = |s: f64| s * s.abs();
+    let (east, north, up) = (0, 1, 2); // the rows of the ENU matrix
+    let mut enu = [[0.0; 3]; 3];
+    enu[east][east] = line.sde * line.sde;
+    enu[north][north] = line.sdn * line.sdn;
+    enu[up][up] = line.sdu * line.sdu;
+    enu[north][east] = signed_square(line.sdne);
+    enu[east][north] = enu[north][east];
+    enu[up][east] = signed_square(line.sdeu);
+    enu[east][up] = enu[up][east];
+    enu[up][north] = signed_square(line.sdun);
+    enu[north][up] = enu[up][north];
+    let geodetic = [
+        line.latitude.to_radians(),
+        line.longitude.to_radians(),
+        line.height,
+    ];
+    let status = match line.q {
+        1 => SolutionStatus::Fix,
+        2 => SolutionStatus::Float,
+        4 => SolutionStatus::Dgps,
+        5 => SolutionStatus::Single,
+        other => panic!("Q {other} in a stored RTK line"),
+    };
+    assert_eq!(line.ratio, 0.0, "the ratio of a float line");
+    Solution {
+        time: Time::from_gps_week(line.week, line.tow).expect("a time"),
+        position: geodetic_to_ecef(&geodetic),
+        covariance: covariance_to_ecef(&geodetic, &enu),
+        clock_bias: 0.0,
+        time_offsets: Vec::new(),
+        status,
+        satellites: line.ns,
+        age: Some(line.age),
+        ratio: None,
+        raim_excluded: None,
+        velocity: None,
+    }
+}
+
+/// The solution lines that one `PosWriter` writes for `solutions` (the lines that do not
+/// start with `%`), each with its line end. The header has the program name `rtklib2 test`,
+/// no input and the times of the first and the last solution. Panics on an empty list.
+pub fn pos_solution_lines(solutions: &[&Solution]) -> Vec<String> {
+    let first = solutions.first().expect("a solution").time;
+    let last = solutions.last().expect("a solution").time;
+    let header = PosHeader {
+        program: "rtklib2 test".to_string(),
+        inputs: Vec::new(),
+        first_epoch: first,
+        last_epoch: last,
+    };
+    let mut writer = PosWriter::new(Vec::new(), &header).expect("header");
+    for solution in solutions {
+        writer.write(solution).expect("line");
+    }
+    let text = String::from_utf8(writer.into_inner()).expect("text");
+    pos_solution_text_lines(&text)
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+/// The solution lines of the text of a `.pos` file: the lines that do not start with `%`,
+/// each with its line end. The one owner of this rule (RR-75).
+pub fn pos_solution_text_lines(text: &str) -> Vec<&str> {
+    text.split_inclusive('\n')
+        .filter(|line| !line.starts_with('%'))
+        .collect()
 }

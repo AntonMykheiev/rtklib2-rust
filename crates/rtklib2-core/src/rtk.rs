@@ -16,10 +16,11 @@
 //! its iteration fails (`src/rtkpos.c:2096-2099`, `2231`).
 //!
 //! This module holds the engine [`Rtk`] and the types that the engine and its callers share:
-//! [`RtkOptions`], [`RtkEvent`] (the C messages `errmsg` of `src/rtkpos.c:366`) and the status
+//! [`RtkOptions`], [`RtkEvent`] (the C messages `errmsg` of `src/rtkpos.c:366`), the status
 //! views [`SatelliteStatus`], [`FrequencyStatus`] and [`RtkStates`] (the C status lines of
-//! `rtkoutstat`, `src/rtkpos.c:217-323`). The engine is built from crate-private modules, one
-//! for each part of the C code:
+//! `rtkoutstat`, `src/rtkpos.c:217-323`) and the rows [`DoubleDifference`] with their pass
+//! [`DoubleDifferencePass`] (the C trace lines of `ddres`, `src/rtkpos.c:1418-1420`). The
+//! engine is built from crate-private modules, one for each part of the C code:
 //!
 //! * `state`: the store of the states (C `rtk->x`, `rtk->P`), the satellite tracks (C
 //!   `rtk->ssat`) and the observation records;
@@ -48,9 +49,11 @@
 //! * `P`, `I - K H'`, the new `P` and the new `x`: `3n^2 + n`.
 //!
 //! These buffers take `8 * max` of these four numbers in bytes. The count leaves out: the
-//! store, the caller's rows and `R`, the list of the keys, the work memory of the inversion
-//! inside `geometry::invert` (the copy of `Q` and the inverse, each `m x m`, and the pivot
-//! and scale lists of `m` values), and the overhead of the allocator. GPS only with
+//! store, the satellite tracks, the rows that [`Rtk::double_differences`] keeps (one row for
+//! each double difference of each pass of the last call), the caller's rows and `R`, the list
+//! of the keys, the work memory of the inversion inside `geometry::invert` (the copy of `Q`
+//! and the inverse, each `m x m`, and the pivot and scale lists of `m` values), and the
+//! overhead of the allocator. GPS only with
 //! 10 satellites, L1 and L2, with dynamics (n = 29, m = 36): the first number is the
 //! largest, 5550 values, 44400 bytes. 40 satellites of four systems (n = 89, m = 144): the
 //! first is again the largest, 75114 values, 600912 bytes.
@@ -84,6 +87,10 @@ use crate::sat::{Satellite, System};
 use crate::signal::Code;
 use crate::spp::{Solution, Spp, SppOptions};
 use alloc::vec::Vec;
+use core::array;
+use residuals::nonzero;
+use slip::{LLI_HALFC, LLI_SLIP, used_frequencies};
+use state::StateKey;
 
 mod state;
 
@@ -156,7 +163,9 @@ const DEFAULT_ACCELERATION_VARIANCE_LIMIT: f64 = 0.25; // C: `thresar[1]`, `src/
 /// # Known differences from C
 ///
 /// A rover epoch without a record of the systems gives [`Error::NoObservations`] and changes
-/// nothing (known difference D15): C `procpos` skips such an epoch (`src/postpos.c:461`).
+/// no state of the engine (known difference D15): the satellites and the states stay; the
+/// events and the double differences of the call are empty. C `procpos` skips such an epoch
+/// (`src/postpos.c:461`).
 /// C `qsort` is not stable, so of two records of one satellite in an epoch C keeps one without
 /// a fixed rule (`sortobs`, `src/rtkcmn.c:3110-3136`); the engine keeps the first.
 #[derive(Clone, Debug)]
@@ -174,6 +183,8 @@ pub struct Rtk {
     tt: f64,
     /// The events of the last call.
     events: Vec<RtkEvent>,
+    /// The double differences of every pass of the last call.
+    double_differences: Vec<DoubleDifference>,
 }
 
 impl Rtk {
@@ -208,6 +219,7 @@ impl Rtk {
             solution: relative::SolutionCopy::default(),
             tt: 0.0,
             events: Vec::new(),
+            double_differences: Vec::new(),
         })
     }
 
@@ -265,10 +277,15 @@ impl Rtk {
     /// [`RtkOptions::max_age`]), [`Error::NoCommonSatellites`], [`Error::RoverPositionUnknown`],
     /// [`Error::TooFewDoubleDifferences`] and [`Error::SingularMatrix`] (the measurement
     /// update failed). A rover epoch without a record of the systems gives
-    /// [`Error::NoObservations`] and changes nothing (known difference D15 of this
-    /// engine). [`Rtk::events`] lists what happened in the call, also after an `Err`.
+    /// [`Error::NoObservations`] and changes no state of the engine: the satellites and the
+    /// states stay, and the events and the double differences of the call are empty (known
+    /// difference D15 of this engine). [`Rtk::events`] lists what happened in the call, also
+    /// after an `Err`.
     ///
     /// The static start of C (`src/rtkpos.c:2386-2394`) is not ported.
+    ///
+    /// The views [`Rtk::satellites`], [`Rtk::states`] and [`Rtk::double_differences`] show the
+    /// state after the call.
     ///
     /// [`SolutionStatus::Float`]: crate::spp::SolutionStatus::Float
     /// [`SolutionStatus::Dgps`]: crate::spp::SolutionStatus::Dgps
@@ -293,6 +310,120 @@ impl Rtk {
     pub fn options(&self) -> &RtkOptions {
         &self.options
     }
+
+    /// The satellites that the engine has seen, after the last call of [`Rtk::solve`]. C:
+    /// `rtk->ssat`, the `$SAT` lines of `rtkoutstat` (`src/rtkpos.c:306-317`).
+    ///
+    /// There is one entry for each satellite that a call wrote a value of, in the order of
+    /// [`Satellite`] (the order of the C satellite numbers). C prints only the entries with
+    /// [`SatelliteStatus::spp_valid`] (`src/rtkpos.c:308`); this list has all of them. Each
+    /// entry has one status for each frequency in use: [`RtkOptions::frequencies`], or 1 with
+    /// the ionosphere-free combination (C `NF`, `src/rtkpos.c:79`, used at 225 and 229).
+    /// The ionosphere is `None` in this version (task RR-70).
+    pub fn satellites(&self) -> Vec<SatelliteStatus> {
+        let count = used_frequencies(&self.options);
+        self.tracks
+            .iter()
+            .map(|(&satellite, track)| {
+                let frequencies = (0..count)
+                    .map(|f| {
+                        let bias = StateKey::Bias(f, satellite);
+                        FrequencyStatus {
+                            code_residual: track.code_residual[f],
+                            phase_residual: track.phase_residual[f],
+                            valid: track.valid[f],
+                            snr_rover: nonzero(f64::from(track.snr_rover[f])),
+                            slip: track.slip[f] & (LLI_SLIP | LLI_HALFC), // 315
+                            lock: track.lock[f],
+                            outage: track.outage[f],
+                            slip_count: track.slip_count[f],
+                            reject_count: track.reject_count[f],
+                            bias: nonzero(self.states.value(bias)), // 316
+                            bias_variance: nonzero(self.states.variance(bias)), // 317
+                        }
+                    })
+                    .collect();
+                SatelliteStatus {
+                    satellite,
+                    spp_valid: track.spp_valid,
+                    azimuth: track.azel.map(|azel| azel[0]),
+                    elevation: track.azel.map(|azel| azel[1]),
+                    frequencies,
+                    ionosphere: None,
+                }
+            })
+            .collect()
+    }
+
+    /// The position, velocity, acceleration and troposphere states after the last call of
+    /// [`Rtk::solve`]. C: `rtk->x`, the `$POS` and `$VELACC` lines of `rtkoutstat`
+    /// (`src/rtkpos.c:239`, `249-265`).
+    ///
+    /// Each block is `Some` when its first state is held: the position after the first time
+    /// update (C 498), the velocity and the acceleration with dynamics (C 500-501). The
+    /// troposphere is `None` in this version (task RR-70).
+    pub fn states(&self) -> RtkStates {
+        let block = |first: usize| {
+            self.states
+                .contains(StateKey::Position(first))
+                .then(|| array::from_fn(|i| self.states.value(StateKey::Position(first + i))))
+        };
+        RtkStates {
+            position: block(0),
+            velocity: block(3),
+            acceleration: block(6),
+            troposphere: [None, None],
+        }
+    }
+
+    /// The double differences of every pass of the last call of [`Rtk::solve`]: the passes
+    /// of the iteration loop, then the pass after the update (C `ddres`, `src/rtkpos.c:2096`
+    /// and `2118`). The rows of a pass that ended the call are kept. The list is cleared at
+    /// the start of each call.
+    pub fn double_differences(&self) -> &[DoubleDifference] {
+        &self.double_differences
+    }
+}
+
+/// The pass of `ddres` that made a double difference.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoubleDifferencePass {
+    /// A pass of the iteration loop, the index from 0 (C `i`, `src/rtkpos.c:2065`, the call at
+    /// 2096).
+    Iteration(u32),
+    /// The pass after the measurement update (C 2118).
+    PostFit,
+}
+
+/// One double difference as C prints it in the trace (`src/rtkpos.c:1418-1420`).
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub struct DoubleDifference {
+    /// The pass of `ddres` that made it.
+    pub pass: DoubleDifferencePass,
+    /// The reference satellite. C: `sat[i]`.
+    pub reference: Satellite,
+    /// The other satellite. C: `sat[j]`.
+    pub satellite: Satellite,
+    /// Phase (C `L`) or code (C `P`); never [`ResidualKind::BaselineLength`].
+    pub kind: ResidualKind,
+    /// The frequency index from 0. C: `frq` (printed from 1).
+    pub frequency: usize,
+    /// The double difference residual (m). C: `v[nv]`.
+    pub residual: f64,
+    /// The variance of the reference satellite (m^2). C: `Ri[nv]`.
+    pub reference_variance: f64,
+    /// The variance of the other satellite (m^2). C: `Rj[nv]`.
+    pub satellite_variance: f64,
+    /// The lock count of the other satellite. C: `ssat[sat[j]-1].lock[frq]`.
+    pub lock: i32,
+    /// The phase bias state of the other satellite, in cycles (m with `IonoFree`). C: `xjj`;
+    /// `None` where C has 0.
+    pub bias: Option<f64>,
+    /// The variance of that state, in cycles^2 (m^2 with `IonoFree`). C: `Pjj`; `None` where C
+    /// has 0.
+    pub bias_variance: Option<f64>,
 }
 
 /// The kind of the solution. C: `pos1-posmode`, `PMODE_KINEMA` and `PMODE_STATIC`
@@ -754,7 +885,8 @@ pub struct FrequencyStatus {
     /// SNR of the rover (dB-Hz). C: `snr_rover` (`$SAT`, `src/rtkpos.c:314`, printed with `%.0f`);
     /// `None` where C has 0.
     pub snr_rover: Option<f64>,
-    /// Cycle slip bits (C `slip`; `$SAT` prints `slip&(LLI_SLIP|LLI_HALFC)`, `src/rtkpos.c:315`).
+    /// The slip flags of the epoch, C `slip & (LLI_SLIP|LLI_HALFC)` (`$SAT`,
+    /// `src/rtkpos.c:315`): bit 0 a cycle slip, bit 1 a half cycle that is not resolved.
     pub slip: u8,
     /// Lock count of the phase. C: `lock` (`$SAT`, `src/rtkpos.c:315`).
     pub lock: i32,
@@ -1127,5 +1259,96 @@ mod tests {
         let rtk = Rtk::new(options.clone()).unwrap();
         assert_eq!(rtk.options(), &options);
         assert!(rtk.events().is_empty());
+    }
+
+    fn gps(prn: u8) -> Satellite {
+        Satellite::new(System::Gps, prn).unwrap()
+    }
+
+    /// RR-75, `satellites()`: each field is the one that C `$SAT` prints (`src/rtkpos.c:306-317`
+    /// and the field rules of the task): the order of the satellites, the angles as `Some`
+    /// only when known, the slip bits `slip & (LLI_SLIP|LLI_HALFC)` (315), `None` for a zero
+    /// SNR, a zero bias and a zero bias variance, and a bias of 0 (`set_zero`) that keeps its
+    /// variance (`bias` `None`, `bias_variance` `Some`).
+    #[test]
+    fn satellites_maps_each_track_as_c_prints_it() {
+        let mut rtk = Rtk::new(RtkOptions {
+            frequencies: 2,
+            ..RtkOptions::default()
+        })
+        .unwrap();
+        let (outage, lock) = (rtk.options.max_outage, rtk.options.min_lock);
+        let (g05, g20) = (gps(5), gps(20));
+        rtk.tracks.track_mut(g20, 2, outage, lock);
+        let track = rtk.tracks.track_mut(g05, 2, outage, lock);
+        track.spp_valid = true;
+        track.azel = Some([1.0, 0.5]);
+        track.slip = [0b1100_0011, 0b0000_0010, 0, 0];
+        track.snr_rover = [0.0, 45.25, 0.0, 0.0];
+        track.code_residual[0] = Some(0.5);
+        track.lock[0] = -3;
+        track.outage[1] = 7;
+        track.slip_count[0] = 2;
+        track.reject_count[1] = 1;
+        rtk.states.init(StateKey::Bias(0, g05), 1.5, 0.25);
+        rtk.states.init(StateKey::Bias(1, g05), 2.0, 4.0);
+        rtk.states.set_zero(StateKey::Bias(1, g05));
+
+        let views = rtk.satellites();
+        let order: Vec<Satellite> = views.iter().map(|v| v.satellite).collect();
+        assert_eq!(order, [g05, g20]);
+        assert!(views.iter().all(|v| v.frequencies.len() == 2));
+        assert!(views.iter().all(|v| v.ionosphere.is_none()));
+        let a = &views[0];
+        assert!(a.spp_valid);
+        assert_eq!((a.azimuth, a.elevation), (Some(1.0), Some(0.5)));
+        let (f0, f1) = (&a.frequencies[0], &a.frequencies[1]);
+        assert_eq!((f0.slip, f1.slip), (3, 2));
+        assert_eq!((f0.snr_rover, f1.snr_rover), (None, Some(45.25)));
+        assert_eq!((f0.bias, f1.bias), (Some(1.5), None));
+        assert_eq!(
+            (f0.bias_variance, f1.bias_variance),
+            (Some(0.25), Some(4.0))
+        );
+        assert_eq!(f0.code_residual, Some(0.5));
+        assert_eq!(f0.phase_residual, None);
+        assert_eq!((f0.lock, f1.lock), (-3, 0));
+        assert_eq!((f0.outage, f1.outage), (0, 7));
+        assert_eq!((f0.slip_count, f1.slip_count), (2, 0));
+        assert_eq!((f0.reject_count, f1.reject_count), (0, 1));
+        assert!(!f0.valid && !f1.valid);
+        let b = &views[1];
+        assert!(!b.spp_valid);
+        assert_eq!((b.azimuth, b.elevation), (None, None));
+        assert!(
+            b.frequencies
+                .iter()
+                .all(|f| f.bias.is_none() && f.bias_variance.is_none())
+        );
+    }
+
+    /// RR-75: a new engine has empty views; the position block is `Some` after `init` of the
+    /// three position states and the other blocks stay `None`.
+    #[test]
+    fn a_new_engine_has_empty_views() {
+        let mut rtk = Rtk::new(RtkOptions::default()).unwrap();
+        assert!(rtk.satellites().is_empty());
+        assert!(rtk.double_differences().is_empty());
+        let empty = RtkStates {
+            position: None,
+            velocity: None,
+            acceleration: None,
+            troposphere: [None, None],
+        };
+        assert_eq!(rtk.states(), empty);
+        for (i, value) in [1.0, 2.0, 3.0].into_iter().enumerate() {
+            rtk.states.init(StateKey::Position(i), value, 1.0);
+        }
+        let states = rtk.states();
+        assert_eq!(states.position, Some([1.0, 2.0, 3.0]));
+        assert_eq!(
+            (states.velocity, states.acceleration, states.troposphere),
+            (None, None, [None, None])
+        );
     }
 }

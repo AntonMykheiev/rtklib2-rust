@@ -18,13 +18,13 @@
 
 use super::filter;
 use super::residuals::{
-    DoubleDifferenceInput, DoubleDifferenceRow, common_satellites, double_difference_covariance,
-    double_differences, nonzero, zero_difference,
+    DoubleDifferenceInput, common_satellites, double_difference_covariance, double_differences,
+    nonzero, zero_difference,
 };
 use super::slip::{LLI_SLIP, receiver_index, track_for, used_frequencies};
 use super::state::{MAX_FREQUENCIES, ObsRecord, StateKey, States};
 use super::update::{POSITION_STATES, TimeUpdate, position, update_states};
-use super::{Receiver, Rtk, RtkEvent, RtkOptions};
+use super::{DoubleDifference, DoubleDifferencePass, Receiver, Rtk, RtkEvent, RtkOptions};
 use crate::ephemeris::{Navigation, SatState};
 use crate::error::Error;
 use crate::geometry::sqrt_or_zero;
@@ -210,6 +210,7 @@ pub(super) fn solve(
     nav: &Navigation,
 ) -> Result<Solution, Error> {
     rtk.events.clear();
+    rtk.double_differences.clear();
     // `procpos` and `sortobs`; an epoch without records is skipped (D15, `src/postpos.c:461`)
     let rover = prepare(rover, &rtk.options.systems);
     if rover.satellites.is_empty() {
@@ -338,7 +339,7 @@ fn single_point(
         track.snr_rover[0] = 0.0; // 671-672
         track.snr_base[0] = 0.0;
         track.spp_valid = false; // 701-703
-        track.azel = [0.0; 2];
+        track.azel = None;
         track.code_residual[0] = None;
         track.phase_residual[0] = None;
     }
@@ -349,7 +350,7 @@ fn single_point(
     for record in &result.records {
         let track = track_for(tracks, record.satellite, options);
         if let Some((azimuth, elevation)) = record.azel {
-            track.azel = [azimuth, elevation]; // 706-707
+            track.azel = Some([azimuth, elevation]); // 706-707
         }
         if record.used {
             track.spp_valid = true; // 709
@@ -394,6 +395,7 @@ fn relative_position(
         solution,
         tt,
         events,
+        double_differences: trace,
         ..
     } = rtk;
     let options: &RtkOptions = options;
@@ -471,7 +473,7 @@ fn relative_position(
     let mut xp = states.clone(); // 2057-2059
     let mut stat = Some(SolutionStatus::Float); // 1985
     let mut failure = None;
-    for _ in 0..options.iterations {
+    for iteration in 0..options.iterations {
         let rover_differences = match zero_difference(
             Receiver::Rover,
             rover_records,
@@ -501,8 +503,9 @@ fn relative_position(
             },
             tracks,
             events,
-            true,
+            DoubleDifferencePass::Iteration(iteration),
         );
+        trace.extend(dd.trace);
         let count = dd.rows.len();
         if count < MIN_DOUBLE_DIFFERENCES {
             events.push(RtkEvent::TooFewDoubleDifferences { count }); // 2097
@@ -548,9 +551,10 @@ fn relative_position(
             },
             tracks,
             events,
-            false,
+            DoubleDifferencePass::PostFit,
         ); // 2118
         post_fit_test(&dd.trace, events); // 2121
+        trace.extend(dd.trace);
         // `valpos` always gives 1, so the line 2137 (`stat=SOLQ_NONE`) can not be reached
         *states = xp; // 2124-2125
         solution.ns = 0; // 2128
@@ -612,7 +616,7 @@ fn relative_position(
 /// difference with `v*v > thres*thres * R[i+i*nv]`, the message "large residual". `R` on
 /// the diagonal is the variance of the first satellite plus the one of the second
 /// (`ddcov`, 1112). It always gives 1.
-fn post_fit_test(trace: &[DoubleDifferenceRow], events: &mut Vec<RtkEvent>) {
+fn post_fit_test(trace: &[DoubleDifference], events: &mut Vec<RtkEvent>) {
     let fact = POST_FIT_THRESHOLD * POST_FIT_THRESHOLD; // 1951
     for row in trace {
         let variance = row.reference_variance + row.satellite_variance;
