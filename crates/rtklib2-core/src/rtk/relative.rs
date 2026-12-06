@@ -654,7 +654,7 @@ mod tests {
         }
     }
 
-    pub(super) fn epoch(time: Time, satellites: Vec<SatObs>) -> ObsEpoch {
+    fn epoch(time: Time, satellites: Vec<SatObs>) -> ObsEpoch {
         ObsEpoch {
             time,
             satellites,
@@ -662,8 +662,23 @@ mod tests {
         }
     }
 
-    pub(super) fn start() -> Time {
+    fn start() -> Time {
         Time::from_gps_week(2000, 100.0).unwrap()
+    }
+
+    /// Options for GPS only.
+    fn gps_only() -> RtkOptions {
+        RtkOptions {
+            systems: alloc::vec![System::Gps],
+            ..RtkOptions::default()
+        }
+    }
+
+    /// A base position with a norm above half of the earth radius.
+    const BASE: [f64; 3] = [4.0e6, 3.0e6, 3.0e6];
+
+    fn empty_nav() -> Navigation {
+        Navigation::new(Vec::new(), None)
     }
 
     /// `procpos` drops the records of other systems (`src/postpos.c:457-460`), `sortobs`
@@ -694,5 +709,114 @@ mod tests {
             ]
         );
         assert_eq!(prepared.time, epoch.time);
+    }
+
+    /// 461 (`procpos`): an epoch without a record of the systems is skipped. The rover epoch
+    /// has only a Galileo record and the systems are GPS: `Err(NoObservations)`, no event.
+    /// A call before it left events: they are cleared (the clear is step 1).
+    #[test]
+    fn a_rover_epoch_without_records_of_the_systems_gives_no_observations() {
+        let mut rtk = Rtk::new(gps_only()).unwrap();
+        let gps_epoch = epoch(start(), alloc::vec![record(sat(System::Gps, 3), 2.0e7)]);
+        let galileo_epoch = epoch(start(), alloc::vec![record(sat(System::Galileo, 5), 2.0e7)]);
+        let nav = empty_nav();
+        // a call that leaves events: the single point position fails, the base has no record
+        let result = rtk.solve(&gps_epoch, &galileo_epoch, &BASE, &nav);
+        assert_eq!(result, Err(Error::NoBaseObservations));
+        assert!(!rtk.events().is_empty());
+        let result = rtk.solve(&galileo_epoch, &gps_epoch, &BASE, &nav);
+        assert_eq!(result, Err(Error::NoObservations));
+        assert!(rtk.events().is_empty());
+    }
+
+    /// D15: a rover epoch with no record at all gives `Err(NoObservations)` and no event.
+    #[test]
+    fn a_rover_epoch_without_any_record_gives_no_observations() {
+        let mut rtk = Rtk::new(gps_only()).unwrap();
+        let empty = epoch(start(), Vec::new());
+        let result = rtk.solve(&empty, &empty, &BASE, &empty_nav());
+        assert_eq!(result, Err(Error::NoObservations));
+        assert!(rtk.events().is_empty());
+    }
+
+    /// 2373-2380 and 2412-2416: with dynamics a failed single point position does not end the
+    /// call; a base epoch with no record of the systems gives the event and the error of
+    /// `nr==0`. The events are in the C order: "point pos error", then "no base station
+    /// observation data for rtk".
+    #[test]
+    fn an_empty_base_epoch_gives_no_base_observations() {
+        let mut rtk = Rtk::new(gps_only()).unwrap();
+        let rover = epoch(start(), alloc::vec![record(sat(System::Gps, 3), 2.0e7)]);
+        let base = epoch(start(), alloc::vec![record(sat(System::Galileo, 5), 2.0e7)]);
+        let result = rtk.solve(&rover, &base, &BASE, &empty_nav());
+        assert_eq!(result, Err(Error::NoBaseObservations));
+        let events = rtk.events();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0], RtkEvent::PointPositionFailed { .. }));
+        assert_eq!(events[1], RtkEvent::NoBaseObservations);
+    }
+
+    /// 2377-2380: without dynamics a failed single point position ends the call with its
+    /// error, before the test of the base records.
+    #[test]
+    fn without_dynamics_a_failed_single_point_position_ends_the_call() {
+        let options = RtkOptions {
+            dynamics: false,
+            ..gps_only()
+        };
+        let mut rtk = Rtk::new(options).unwrap();
+        let rover = epoch(start(), alloc::vec![record(sat(System::Gps, 3), 2.0e7)]);
+        let base = epoch(start(), Vec::new());
+        let result = rtk.solve(&rover, &base, &BASE, &empty_nav());
+        assert_eq!(result, Err(Error::TooFewSatellites { used: 0 }));
+        assert_eq!(rtk.events().len(), 1);
+        assert!(matches!(
+            rtk.events()[0],
+            RtkEvent::PointPositionFailed { .. }
+        ));
+    }
+
+    /// 2030-2031: C stores the age in a `float` and tests the stored value. The base epoch is
+    /// 0.005 s before the rover epoch; `max_age` is the `f64` value of the `f32` 0.005. The
+    /// `f32` age equals it, so there is no age event (the call goes on and ends with "no
+    /// common satellite"); the `f64` time difference is above it (the test asserts that, so
+    /// that a test of the `f64` difference would fail here). With `max_age` 0.0049 the age
+    /// event is the last event and the error has the `f32` value.
+    #[test]
+    fn the_age_test_uses_the_float_value_of_c() {
+        let base = epoch(start(), alloc::vec![record(sat(System::Gps, 3), 2.0e7)]);
+        let rover = epoch(
+            start() + 0.005,
+            alloc::vec![record(sat(System::Gps, 3), 2.0e7)],
+        );
+        let age = f64::from((rover.time - base.time) as f32);
+        assert!((rover.time - base.time) > f64::from(0.005_f32));
+        // the limit equals the `f32` age: no age error
+        let options = RtkOptions {
+            max_age: f64::from(0.005_f32),
+            ..gps_only()
+        };
+        let mut rtk = Rtk::new(options).unwrap();
+        let result = rtk.solve(&rover, &base, &BASE, &empty_nav());
+        assert_eq!(result, Err(Error::NoCommonSatellites));
+        assert_eq!(rtk.events().last(), Some(&RtkEvent::NoCommonSatellite));
+        assert!(
+            !rtk.events()
+                .iter()
+                .any(|event| matches!(event, RtkEvent::AgeOfDifferential { .. }))
+        );
+        // a smaller limit: the age error with the `f32` value
+        let options = RtkOptions {
+            max_age: 0.0049,
+            ..gps_only()
+        };
+        let mut rtk = Rtk::new(options).unwrap();
+        let result = rtk.solve(&rover, &base, &BASE, &empty_nav());
+        assert_eq!(result, Err(Error::AgeOfDifferential { age }));
+        assert_eq!(
+            rtk.events().last(),
+            Some(&RtkEvent::AgeOfDifferential { age })
+        );
+        assert_eq!(age, f64::from(0.005_f32));
     }
 }

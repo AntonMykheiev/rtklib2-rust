@@ -1062,4 +1062,36 @@ mod tests {
     fn validate_rejects_a_negative_error_ratio_of_the_first_frequency() {
         rejects(|o| o.error_ratio[0] = -300.0);
     }
+
+    /// `Rtk::new` takes the default options, rejects invalid options, and rejects each option
+    /// that a later task of the slice lifts (RR-70: the ionosphere and the troposphere;
+    /// RR-71: the baseline constraint and the base interpolation).
+    #[test]
+    fn new_accepts_the_default_and_rejects_the_options_of_later_tasks() {
+        assert!(Rtk::new(RtkOptions::default()).is_ok());
+        let rejected = |change: &dyn Fn(&mut RtkOptions)| {
+            let mut options = RtkOptions::default();
+            change(&mut options);
+            assert_eq!(Rtk::new(options).unwrap_err(), Error::InvalidOptions);
+        };
+        rejected(&|o| o.ionosphere = RtkIonosphere::IonoFree);
+        rejected(&|o| o.ionosphere = RtkIonosphere::Estimate);
+        rejected(&|o| o.troposphere = RtkTroposphere::Estimate);
+        rejected(&|o| o.troposphere = RtkTroposphere::EstimateGradient);
+        rejected(&|o| o.baseline = Some(BaselineConstraint::new(10.0, 0.1)));
+        rejected(&|o| o.interpolate_base = true);
+        rejected(&|o| o.frequencies = 0); // `validate` runs first
+    }
+
+    /// `Rtk::options` gives the options of `new`.
+    #[test]
+    fn options_gives_the_options_of_new() {
+        let options = RtkOptions {
+            dynamics: false,
+            ..RtkOptions::default()
+        };
+        let rtk = Rtk::new(options.clone()).unwrap();
+        assert_eq!(rtk.options(), &options);
+        assert!(rtk.events().is_empty());
+    }
 }
