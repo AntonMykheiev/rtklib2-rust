@@ -63,12 +63,33 @@ impl SppRun {
     }
 }
 
-/// The options of the live SPP: the defaults of the library with GPS only (decision of
-/// the coordinator on Q1 of RR-34: the live path is checked against C only with GPS).
-/// The elevation mask of 15 degrees and RAIM off stay as the library gives them.
+/// The systems of the live SPP, in the order of `System`: the five systems of run 5 of
+/// section 10 of `testdata/reference/commands.txt` (`rnx2rtkp -p 0 -sys G,R,E,J,C`; the
+/// letters are `case 'G'` to `case 'C'` at `app/consapp/rnx2rtkp/rnx2rtkp.c:145-149`).
+const LIVE_SYSTEMS: [System; 5] = [
+    System::Gps,
+    System::Glonass,
+    System::Galileo,
+    System::Qzss,
+    System::BeiDou,
+];
+
+/// The options of the live SPP: the defaults of the library with the five systems of run
+/// 5 (RR-78; GPS only before, RR-34). The list is fixed and has no user choice, because
+/// the live path is checked against C only with fixed lists (RR-35, runs 4 and 5). The
+/// elevation mask of 15 degrees and RAIM off stay as the library gives them.
+///
+/// A system without records does not block the others. In C the position of a satellite
+/// without a record stays 0 (`src/ephemeris.c:792-794`); `ephclk` finds no record, so
+/// there is no broadcast clock and `satposs` goes on (`:818-821`; `:825-829` is the other
+/// exit, a record exists and `satpos` fails). `rescode` skips the satellite
+/// (`src/pntpos.c:310`; `geodist` gives -1, `src/rtkcmn.c:3604`), and a clock group
+/// without a used satellite only gets a constraint row (`src/pntpos.c:361-367`). The
+/// library does the same; the test
+/// `a_system_without_ephemerides_does_not_block_the_others` checks it.
 pub(crate) fn spp_options() -> SppOptions {
     let mut options = SppOptions::default();
-    options.systems = vec![System::Gps];
+    options.systems = LIVE_SYSTEMS.to_vec();
     options
 }
 
@@ -580,9 +601,12 @@ fn pair_of(position: &[f64; 3], fix: &StoredFix, dt_s: f64) -> PairView {
 /// tests. No value of a real receiver.
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use rtklib2_core::spp::SolutionStatus;
+    use rtklib2_core::obs::ObsEpoch;
+    use rtklib2_core::spp::{SolutionStatus, Spp, TimeOffset};
+    use rtklib2_formats::rinex::{read_nav_file, read_obs_file};
     use rtklib2_formats::ubx::Message;
     use rtklib2_formats::ubx::nav::{NavPvt, Position};
 
@@ -639,10 +663,28 @@ pub(crate) mod tests {
 
     /// An epoch event with a solution.
     pub(crate) fn solved(tow: f64, position: [f64; 3]) -> SessionEvent {
+        solved_with_offsets(tow, position, &[])
+    }
+
+    /// An epoch event with a solution whose `time_offsets` hold these systems, in the
+    /// given order, each with a made-up offset. Made-up data.
+    pub(crate) fn solved_with_offsets(
+        tow: f64,
+        position: [f64; 3],
+        systems: &[System],
+    ) -> SessionEvent {
         let time = epoch_time(tow);
+        let mut made = solution(time, position);
+        made.time_offsets = systems
+            .iter()
+            .map(|&system| TimeOffset {
+                system,
+                offset: 1e-7,
+            })
+            .collect();
         SessionEvent::Epoch {
             time,
-            result: Ok(solution(time, position)),
+            result: Ok(made),
         }
     }
 
@@ -1077,14 +1119,145 @@ pub(crate) mod tests {
         assert_eq!(PAIR_GAP, Duration::from_micros(12_500));
     }
 
-    // The options of the live SPP: GPS only, 15 deg, RAIM off (decision on Q1).
+    // The options of the live SPP: the five systems of run 5 (`-sys G,R,E,J,C`, section 10
+    // of `testdata/reference/commands.txt`; letters at `rnx2rtkp.c:145-149`), 15 deg, RAIM
+    // off.
     #[test]
-    fn the_options_are_gps_only_with_the_library_defaults() {
+    fn the_options_are_the_systems_of_run_5_with_the_library_defaults() {
         let options = spp_options();
         let defaults = SppOptions::default();
-        assert_eq!(options.systems, [System::Gps]);
+        assert_eq!(
+            options.systems,
+            [
+                System::Gps,
+                System::Glonass,
+                System::Galileo,
+                System::Qzss,
+                System::BeiDou
+            ]
+        );
         assert_eq!(options.elevation_mask, defaults.elevation_mask);
         assert!((options.elevation_mask.to_degrees() - 15.0).abs() < 1e-9);
         assert!(!options.raim);
+    }
+
+    /// The folder `testdata/<folder>` of the workspace.
+    fn testdata(folder: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata")
+            .join(folder)
+    }
+
+    /// A copy of the store with the records of the listed systems only (the pattern of
+    /// `changed_nav` in `crates/rtklib2-formats/tests/spp_multi_reference.rs`).
+    fn store_of(nav: &Navigation, systems: &[System]) -> Navigation {
+        let records = nav
+            .ephemerides()
+            .iter()
+            .filter(|record| systems.contains(&record.satellite.system()))
+            .cloned()
+            .collect();
+        let mut store = Navigation::new(records, nav.klobuchar().cloned());
+        if systems.contains(&System::Glonass) {
+            for record in nav.glonass_ephemerides() {
+                store.insert_glonass(record.clone());
+            }
+        }
+        store
+    }
+
+    /// The options of the live SPP with another list of systems.
+    fn options_with(systems: &[System]) -> SppOptions {
+        let mut options = spp_options();
+        options.systems = systems.to_vec();
+        options
+    }
+
+    /// One `Spp` over the epochs in order.
+    fn run(
+        options: SppOptions,
+        epochs: &[ObsEpoch],
+        nav: &Navigation,
+    ) -> Vec<Result<Solution, Error>> {
+        let mut spp = Spp::new(options);
+        epochs.iter().map(|epoch| spp.solve(epoch, nav)).collect()
+    }
+
+    // A system without records does not block the others (RR-78). Public data: the
+    // station STR1 (`testdata/rinex`). The expected result of the run with the five
+    // systems of the GUI and a store of the subset S is the run with only the systems of
+    // S: a satellite without a record has position 0 (`src/ephemeris.c:792-794`) and no
+    // broadcast clock (`:818-821`), `rescode` skips it (`src/pntpos.c:310`, `geodist`
+    // gives -1 at `src/rtkcmn.c:3604`), and an empty clock group only gets a constraint
+    // row (`src/pntpos.c:361-367`). A system that is not listed is not read
+    // (`src/rtkcmn.c:540`). For S2 that run is the one that
+    // `four_systems_without_gps_agree_with_the_c_program` checks against the C output
+    // `testdata/reference/spp_nogps_str1.pos`.
+    #[test]
+    fn a_system_without_ephemerides_does_not_block_the_others() {
+        let epochs =
+            read_obs_file(testdata("rinex").join("STR100AUS_R_20263000000_01H_30S_MO.rnx"))
+                .expect("stored observation file")
+                .epochs;
+        let nav = read_nav_file(testdata("rinex").join("STR100AUS_R_20263000000_01D_MN.rnx"))
+            .expect("stored navigation file");
+        assert!(!epochs.is_empty(), "AS6A: the epochs are empty");
+        let subsets: [(&str, &[System]); 2] = [
+            ("S1 [Gps]", &[System::Gps]),
+            (
+                "S2 [Glonass, Galileo, Qzss, BeiDou]",
+                &[
+                    System::Glonass,
+                    System::Galileo,
+                    System::Qzss,
+                    System::BeiDou,
+                ],
+            ),
+        ];
+        for (name, subset) in subsets {
+            let store = store_of(&nav, subset);
+            assert!(
+                !store.ephemerides().is_empty() || !store.glonass_ephemerides().is_empty(),
+                "AS6A {name}: the store has no record"
+            );
+            let listed = spp_options().systems;
+            assert!(
+                epochs
+                    .iter()
+                    .any(|epoch| epoch.satellites.iter().any(|obs| {
+                        let system = obs.satellite.system();
+                        listed.contains(&system) && !subset.contains(&system)
+                    })),
+                "AS6A {name}: no satellite without a record in the epochs"
+            );
+            let a = run(spp_options(), &epochs, &store);
+            let b = run(options_with(subset), &epochs, &store);
+            let c = run(options_with(subset), &epochs, &nav);
+            assert_eq!(a.len(), epochs.len(), "AS6B {name}: length of a");
+            assert_eq!(b.len(), epochs.len(), "AS6B {name}: length of b");
+            assert_eq!(c.len(), epochs.len(), "AS6B {name}: length of c");
+            for k in 0..epochs.len() {
+                assert_eq!(a[k], b[k], "AS6B {name} k={k}: five systems against subset");
+                assert_eq!(
+                    b[k], c[k],
+                    "AS6C {name} k={k}: subset store against full store"
+                );
+            }
+            let solutions: Vec<&Solution> = a.iter().filter_map(|r| r.as_ref().ok()).collect();
+            assert!(
+                !solutions.is_empty(),
+                "AS6D {name}: no epoch has a solution"
+            );
+            for (k, solution) in a.iter().enumerate() {
+                if let Ok(solution) = solution {
+                    // S1 has no other system; S2 has at least one.
+                    assert_eq!(
+                        solution.time_offsets.is_empty(),
+                        subset == [System::Gps],
+                        "AS6E {name} k={k}: the other systems of the solution"
+                    );
+                }
+            }
+        }
     }
 }

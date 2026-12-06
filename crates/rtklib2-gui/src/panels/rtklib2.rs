@@ -46,6 +46,12 @@ const PLOT_EMPTY_TEXT: &str = "no pair yet";
 /// The id of the grid.
 const GRID_ID: &str = "rtklib2_spp_grid";
 
+/// The name of the row of the systems other than GPS that the solution used (RR-78).
+const OTHER_SYSTEMS_NAME: &str = "other systems";
+
+/// Its value when the solution used no system other than GPS and SBAS.
+const NO_OTHER_SYSTEM_TEXT: &str = "none";
+
 /// The unit of the plot and of the differences.
 const UNIT: &str = "m";
 
@@ -90,7 +96,8 @@ pub(crate) struct SppView {
     pub(crate) plot: bool,
 }
 
-/// The options as a text: "GPS, elevation mask 15 deg, RAIM off".
+/// The options as a text: "GPS, GLONASS, Galileo, QZSS, BeiDou, elevation mask 15 deg,
+/// RAIM off".
 fn options_text(options: &SppOptions) -> String {
     let systems: Vec<&str> = options
         .systems
@@ -223,12 +230,33 @@ fn state_text(newest: &Newest, spp: &SppModel, options: &SppOptions) -> String {
     }
 }
 
+/// The systems other than GPS and SBAS that the solution used (`Solution::time_offsets`),
+/// in the order of `System`: "GLONASS, Galileo, BeiDou", or "none". No field of the
+/// solution names GPS.
+fn other_systems_text(solution: &Solution) -> String {
+    let mut systems: Vec<System> = solution
+        .time_offsets
+        .iter()
+        .map(|offset| offset.system)
+        .collect();
+    systems.sort();
+    if systems.is_empty() {
+        return NO_OTHER_SYSTEM_TEXT.to_owned();
+    }
+    let names: Vec<&str> = systems
+        .into_iter()
+        .map(|system| system_name(Some(system)))
+        .collect();
+    names.join(", ")
+}
+
 /// The rows of the grid for the newest epoch.
 fn rows_of(newest: &Newest, spp: &SppModel) -> Vec<(&'static str, String)> {
     let (week, tow) = newest.time.to_gps_week();
     let mut rows = vec![("Epoch", format!("GPS week {week}, {tow:.TOW_DECIMALS$} s"))];
     if let Ok(solution) = &newest.result {
         rows.push(("rtklib2", solution_text(solution)));
+        rows.push((OTHER_SYSTEMS_NAME, other_systems_text(solution)));
         match &newest.pair {
             Some(pair) => {
                 rows.push((
@@ -400,7 +428,9 @@ mod tests {
 
     use super::*;
     use crate::live_spp::StoreSummary;
-    use crate::live_spp::tests::{ecef, failed, live, pvt, solved, started, update};
+    use crate::live_spp::tests::{
+        ecef, failed, live, pvt, solved, solved_with_offsets, started, update,
+    };
 
     /// An update with a GPS store of 9 satellites and a Galileo one of 4.
     fn with_store(
@@ -454,14 +484,26 @@ mod tests {
             spp_view(&model, true, true, now).state,
             "Waiting for RXM-RAWX"
         );
-        // An error and no GPS ephemeris: waiting for ephemerides.
+        // An error and no record of a listed system: waiting for ephemerides.
         let error = Error::TooFewSatellites { used: 3 };
         model.on_update(update(1, vec![failed(1.0, error.clone())], now));
         assert_eq!(
             spp_view(&model, true, true, now).state,
             "Waiting for ephemerides (RXM-SFRBX)"
         );
-        // A Galileo record is not a record of a used system (GPS only).
+        // A NavIC record is not a record of a listed system (RR-78 AS4).
+        let mut navic = update(1, vec![failed(1.5, error.clone())], now);
+        navic.store = StoreSummary {
+            systems: vec![(System::Navic, 2)],
+            klobuchar: false,
+        };
+        model.on_update(navic);
+        assert_eq!(
+            spp_view(&model, true, true, now).state,
+            "Waiting for ephemerides (RXM-SFRBX)"
+        );
+        // A Galileo record is a record of a listed system now (five systems, RR-78): the
+        // reason of the library, as `Display` gives it.
         let mut galileo = update(1, vec![failed(2.0, error.clone())], now);
         galileo.store = StoreSummary {
             systems: vec![(System::Galileo, 4)],
@@ -470,7 +512,7 @@ mod tests {
         model.on_update(galileo);
         assert_eq!(
             spp_view(&model, true, true, now).state,
-            "Waiting for ephemerides (RXM-SFRBX)"
+            "No solution: too few satellites: 3 used"
         );
         // GPS records: the reason of the library, as `Display` gives it.
         model.on_update(with_store(vec![failed(3.0, error)], now));
@@ -518,7 +560,11 @@ mod tests {
         let now = Instant::now();
         let mut model = started();
         let view = spp_view(&model, true, true, now);
-        assert_eq!(view.options, "GPS, elevation mask 15 deg, RAIM off");
+        // The five systems of run 5, in the order of `System` (RR-78 AS2).
+        assert_eq!(
+            view.options,
+            "GPS, GLONASS, Galileo, QZSS, BeiDou, elevation mask 15 deg, RAIM off"
+        );
         assert_eq!(view.ephemerides.as_deref(), Some("ephemerides: none"));
         assert_eq!(view.klobuchar.as_deref(), Some("Klobuchar: no"));
         model.on_update(with_store(vec![failed(1.0, Error::NoObservations)], now));
@@ -528,6 +574,25 @@ mod tests {
             Some("ephemerides: GPS 9, Galileo 4")
         );
         assert_eq!(view.klobuchar.as_deref(), Some("Klobuchar: yes"));
+        // AS3: a store with every listed system (made-up counts).
+        let mut all = update(1, vec![failed(2.0, Error::NoObservations)], now);
+        all.store = StoreSummary {
+            systems: vec![
+                (System::Gps, 9),
+                (System::Glonass, 7),
+                (System::Galileo, 4),
+                (System::Qzss, 2),
+                (System::BeiDou, 11),
+            ],
+            klobuchar: false,
+        };
+        model.on_update(all);
+        let view = spp_view(&model, true, true, now);
+        assert_eq!(
+            view.ephemerides.as_deref(),
+            Some("ephemerides: GPS 9, GLONASS 7, Galileo 4, QZSS 2, BeiDou 11")
+        );
+        assert_eq!(view.klobuchar.as_deref(), Some("Klobuchar: no"));
         // Off: only the options and the state text.
         let off = spp_view(&model, false, true, now);
         assert_eq!(off.ephemerides, None);
@@ -566,6 +631,20 @@ mod tests {
             "lat 0.0000100 deg, lon 0.0000000 deg, height 10.000 m, Q 5 single, ns 9, \
              sd E 0.900 N 1.200 U 2.800 m"
         );
+        let names: Vec<&str> = view.rows.iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            names,
+            [
+                "Epoch",
+                "rtklib2",
+                "other systems",
+                "receiver",
+                "difference",
+                "epochs",
+                "library"
+            ]
+        );
+        assert_eq!(row(&view, "other systems"), "none");
         assert_eq!(
             row(&view, "receiver"),
             "lat 0.0000000 deg, lon 0.0000000 deg, height 10.000 m, no fix, dt 0.0 ms"
@@ -582,6 +661,33 @@ mod tests {
             row(&view, "library"),
             "bad messages 0, RXM-RAWX without an epoch 0, dropped subframes 0"
         );
+    }
+
+    // AS5: the row "other systems" names the systems of `time_offsets` in the order of
+    // `System`, not in the order of the solution (GLONASS, Galileo, BeiDou, QZSS is the
+    // order of C); an empty list gives "none".
+    #[test]
+    fn the_other_systems_row_names_the_used_systems_in_the_order_of_the_list() {
+        let now = Instant::now();
+        let mut model = started();
+        let order = [
+            System::Glonass,
+            System::Galileo,
+            System::BeiDou,
+            System::Qzss,
+        ];
+        model.on_update(with_store(
+            vec![solved_with_offsets(1.0, ecef(0.0, 0.0, 0.0), &order)],
+            now,
+        ));
+        let view = spp_view(&model, true, true, now);
+        assert_eq!(
+            row(&view, "other systems"),
+            "GLONASS, Galileo, QZSS, BeiDou"
+        );
+        model.on_update(with_store(vec![solved(2.0, ecef(0.0, 0.0, 0.0))], now));
+        let view = spp_view(&model, true, true, now);
+        assert_eq!(row(&view, "other systems"), "none");
     }
 
     // No fix within the gap: the no-pair text with the gap of 12.5 ms, an empty
