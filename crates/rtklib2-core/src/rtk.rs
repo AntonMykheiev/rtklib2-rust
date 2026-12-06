@@ -11,7 +11,7 @@
 //! epoch is `rtkpos`, then `pntpos` for the rover (not when the variance of the first
 //! position state is negative or NaN, `src/rtkpos.c:2373`), then `relpos` with `udstate`, the
 //! iterations of `zdres`, `ddres` and `filter`, the post-fit `ddres` and `valpos`. A solution
-//! is a float solution ([`SolutionStatus::Float`] or [`SolutionStatus::Dgps`]); with
+//! is a float solution (`Float` or `Dgps` of [`crate::spp::SolutionStatus`]); with
 //! [`RtkOptions::output_single`] it can be a single point solution when `relpos` ends early.
 //!
 //! This module holds the engine [`Rtk`] and the types that the engine and its callers share:
