@@ -88,12 +88,18 @@ pub fn navsys_systems(mask: u32) -> Vec<System> {
 ///   (`timediff(base,rover)>-DTTOL`, 280); the index never moves back. When no base epoch is
 ///   left, the entry is `None` (C adds no base record, 298-299), also for every later epoch.
 ///
-/// Known limit: in C the base index `iobsr` starts at 0 (`src/postpos.c:67`, `1155`) and
-/// the first `dt` is taken from `obss.data[iobsr]` (286), the first record of the whole
-/// observation list, which can be a rover record. `nextobsf` then moves `iobsr` to the first
-/// base record (196-197, 298). So for the first rover epoch C can keep the first base epoch
-/// when the second one is closer. The harness starts with a normal closest search. The 20
-/// stored runs agree with the trace extract (rule 1 of `rtk_reference.rs` holds this).
+/// Known limit (without `interpolate`, first rover epoch only): in C the base index `iobsr`
+/// starts at 0 (`src/postpos.c:67`, `1155`) and the first `dt` is taken from
+/// `obss.data[iobsr]` (286), the first record of the sorted observation list. `cmpobs`
+/// (`src/rtkcmn.c:3097-3104`) sorts by time only when the times differ by more than `DTTOL`
+/// (3101), then by receiver (3102). So that first record is a rover record exactly when the
+/// first rover epoch is not more than `DTTOL` after the first base epoch. Then `dt` is 0 (286),
+/// the search stops at 290, and 298 takes the first base epoch. The second base epoch could be
+/// closer only when it is less than `2 * DTTOL` after the first. The harness always starts
+/// with a normal closest search. In the 20 stored runs rover and base start at the same time
+/// and the base epochs are 30 s or 60 s apart (first epochs of the stored files), so the
+/// harness gives the base epoch of C. Rule 3 of `rtk_reference.rs` checks the epoch for
+/// `gps_kin` (a wrong epoch would give an age of about 30 s).
 ///
 /// Each list is sorted by time. The command line tool of S6 moves this rule into the
 /// library; the harness then calls it.
@@ -148,14 +154,21 @@ impl RtkRun {
 }
 
 /// Reads a run of `RTK_RUNS`: the option file, the files of [`rtk_run_inputs`], the base
-/// position, the systems and the pairs. It asserts `ant2-postype=xyz`. The pairs use the
-/// time interpolation rule when `misc-timeinterp` is `on`.
+/// position, the systems and the pairs. It asserts `ant2-postype=xyz`. It asserts that
+/// `pos1-exclsats` is empty: C drops excluded satellites together with the system filter
+/// (`src/postpos.c:458-459`), and the harness does not. The pairs use the time interpolation
+/// rule when `misc-timeinterp` is `on`.
 pub fn read_rtk_run(run: &str) -> RtkRun {
     let conf = conf_entries(&read_rtk_run_file(run, ".conf"));
     assert_eq!(
         conf_value(&conf, "ant2-postype"),
         "xyz",
         "base position of {run}"
+    );
+    assert_eq!(
+        conf_value(&conf, "pos1-exclsats"),
+        "",
+        "the harness ignores excluded satellites of {run}"
     );
     let coordinate = |key: &str| -> f64 {
         conf_value(&conf, key)

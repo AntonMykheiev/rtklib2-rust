@@ -69,6 +69,7 @@ fn only_the_last_epoch_of_gps_intp_has_no_base_epoch() {
     for run_name in RTK_RUNS {
         let run = read_rtk_run(run_name);
         let last = run.rover.len() - 1;
+        assert_eq!(run.pairs.len(), run.rover.len(), "{run_name}: pairs");
         for (index, pair) in run.pairs.iter().enumerate() {
             let expected_none = run_name == "gps_intp" && index == last;
             assert_eq!(
@@ -80,9 +81,12 @@ fn only_the_last_epoch_of_gps_intp_has_no_base_epoch() {
     }
 }
 
-/// The age text of C for one epoch: the difference rover minus base as a 32-bit float
-/// (`rtk->sol.age=(float)dt`, `src/rtkpos.c:2030`; `float age`, `src/rtklib.h:934`), printed
-/// with `%.2f` (`src/solution.c:1259-1263`).
+/// The age text of one epoch, from the difference rover minus base. C stores the `double`
+/// difference in a `float` field (`rtk->sol.age=dt;`, `src/rtkpos.c:2030`; `float age`,
+/// `src/rtklib.h:934`) and prints it with `%6.2f` (`src/solution.c:1260`, the argument at
+/// 1263). The test compares the text without the padding of `%6.2f`. Returns two texts of
+/// the same difference: the first is made from the `f32` value (as C), the second from the
+/// `f64` value.
 fn age_text(run: &RtkRun, index: usize) -> (String, String) {
     let base = run.base_epoch(index).expect("base epoch");
     let dt = run.rover[index].time - base.time;
@@ -145,7 +149,10 @@ fn closest_base_epoch_picks_the_nearest_and_never_moves_back() {
         pair_base_epochs(&times(&[1.0, 28.0, 59.0]), &base, false),
         vec![Some(0), Some(1), Some(2)]
     );
-    // The third rover time is closer to the first base epoch, but the index stays.
+    // The list of rover times is not sorted on purpose (the harness asks for sorted lists):
+    // "never moves back" can only be seen with it. The second rover time (1 s) is closer to
+    // the first base epoch, but the index stays. C 286-295 gives the same: `iobsr` is only
+    // set forward.
     assert_eq!(
         pair_base_epochs(&times(&[59.0, 1.0]), &base, false),
         vec![Some(2), Some(2)]
