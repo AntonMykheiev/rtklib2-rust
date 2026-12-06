@@ -14,10 +14,11 @@
 use std::collections::BTreeMap;
 
 use crate::common::{
-    PosLine, RTK_RUNS, RtkTraceEpoch, RtkTraceLine, STAT_ACCELERATION_BOUND, STAT_ANGLE_BOUND,
-    STAT_BIAS_BOUND, STAT_POSITION_BOUND, STAT_RESIDUAL_BOUND, STAT_VARIANCE_BOUND,
-    STAT_VELOCITY_BOUND, StatEpoch, TRACE_RESIDUAL_BOUND, TRACE_STATE_BOUND, TRACE_VARIANCE_BOUND,
-    conf_entries, conf_value, read_rtk_run_file, satellite_of_c_number, testdata,
+    NANO, PosLine, RTK_RUNS, RtkTraceEpoch, RtkTraceLine, STAT_ACCELERATION_BOUND,
+    STAT_ANGLE_BOUND, STAT_BIAS_BOUND, STAT_CLOCK_BOUND, STAT_POSITION_BOUND, STAT_RESIDUAL_BOUND,
+    STAT_VARIANCE_BOUND, STAT_VELOCITY_BOUND, StatEpoch, TRACE_RESIDUAL_BOUND, TRACE_STATE_BOUND,
+    TRACE_VARIANCE_BOUND, conf_entries, conf_value, read_rtk_run_file, satellite_of_c_number,
+    testdata,
 };
 use rtklib2_core::coord::{covariance_to_ecef, ecef_to_enu, ecef_to_geodetic, geodetic_to_ecef};
 use rtklib2_core::ephemeris::Navigation;
@@ -286,11 +287,34 @@ fn assert_optional(
     );
 }
 
+/// The systems of the clock values `dtr[1]` to `dtr[5]` that `$CLK` prints, in this order: the
+/// time offsets GLONASS, Galileo, BeiDou, NavIC and QZSS from GPS (C `src/pntpos.c:443-448`;
+/// the QZSS value exists only with the C flag `QZSDT`, 447-449).
+const CLOCK_OFFSET_SYSTEMS: [System; 5] = [
+    System::Glonass,
+    System::Galileo,
+    System::BeiDou,
+    System::Navic,
+    System::Qzss,
+];
+
 /// The status views of `rtk` after a call that gave `solution`, against the status epoch `c`
-/// (rule R1 a to f of RR-75). The asserts are exact (`==`) for the identities of the float
-/// solution (C 2194, 2203, 501), and within the `STAT_*` bounds for the printed numbers.
-/// `$VELACC` is compared only with dynamics. Panics on a difference; `largest` gets every
+/// (rule R1 a to f of RR-75, with the changes a to d of rule R3 of RR-69). The asserts are
+/// exact (`==`) for the identities of the float solution (C 2194, 2203, 501), and within the
+/// `STAT_*` bounds for the printed numbers. Panics on a difference; `largest` gets every
 /// difference.
+///
+/// * a. Every view has `options.frequencies` entries (C 228-229 and 310).
+/// * b. `states.position` equals `solution.position` for every solution except
+///   `SolutionStatus::Single`: C 2030-2034 returns before the state update, and 2402-2404
+///   keeps the single point solution. `$POS` is compared with `states.position` in every case
+///   (C 239-240 prints the state).
+/// * c. `$VELACC` without dynamics (C 259-264): the velocity of the solution in east, north
+///   and up, at the position of the solution, against the C velocity (`None` pairs with 0.0
+///   exactly); the three C accelerations are 0.0 exactly (C 264).
+/// * d. `$CLK` (C 267-270, `src/pntpos.c:442-448`): the clock bias of the solution in ns
+///   against `dtr[0]`, and the offsets of the systems of [`CLOCK_OFFSET_SYSTEMS`] in ns
+///   against `dtr[1]` to `dtr[5]` (0.0 for a system that the solution does not list).
 pub fn assert_status_views(
     context: &str,
     index: usize,
@@ -303,11 +327,13 @@ pub fn assert_status_views(
     let options = rtk.options();
     let states = rtk.states();
     // a: the identities of the float solution
-    assert_eq!(
-        states.position,
-        Some(solution.position),
-        "{context}epoch {index}"
-    );
+    if solution.status != SolutionStatus::Single {
+        assert_eq!(
+            states.position,
+            Some(solution.position),
+            "{context}epoch {index}"
+        );
+    }
     if options.dynamics {
         let velocity = solution.velocity.map(|v| v.ecef);
         assert_eq!(
@@ -354,11 +380,49 @@ pub fn assert_status_views(
                 assert_within(place, field, (value - wanted).abs(), bound, largest);
             }
         }
+    } else {
+        // `$VELACC` without dynamics (C 259-264)
+        let geodetic = ecef_to_geodetic(&solution.position);
+        match solution.velocity {
+            Some(velocity) => {
+                let enu = ecef_to_enu(&geodetic, &velocity.ecef);
+                for (value, wanted) in enu.iter().zip(&c.velocity) {
+                    let difference = (value - wanted).abs();
+                    assert_within(
+                        place,
+                        "$VELACC velocity",
+                        difference,
+                        STAT_VELOCITY_BOUND,
+                        largest,
+                    );
+                }
+            }
+            None => assert_eq!(c.velocity, [0.0; 3], "{context}epoch {index}: velocity"),
+        }
+        assert_eq!(
+            c.acceleration, [0.0; 3],
+            "{context}epoch {index}: acceleration"
+        ); // C 264 prints the constant 0.0
+    }
+    // `$CLK` (C 267-270)
+    let [clock, offsets @ ..] = &c.clock;
+    let bias = (solution.clock_bias * NANO - clock).abs();
+    assert_within(place, "$CLK clock", bias, STAT_CLOCK_BOUND, largest);
+    for (system, wanted) in CLOCK_OFFSET_SYSTEMS.iter().zip(offsets) {
+        let offset = solution
+            .time_offsets
+            .iter()
+            .find(|entry| entry.system == *system)
+            .map_or(0.0, |entry| entry.offset);
+        let difference = (offset * NANO - wanted).abs();
+        assert_within(place, "$CLK offset", difference, STAT_CLOCK_BOUND, largest);
     }
     // d: the list of `$SAT` (C 306-310)
     let views = rtk.satellites();
     assert!(
-        views.iter().all(|view| view.frequencies.len() == 2),
+        views
+            .iter()
+            .all(|view| view.frequencies.len() == options.frequencies),
         "{context}epoch {index}"
     );
     let listed: Vec<_> = views

@@ -564,6 +564,69 @@ fn rtk_gps_static_agrees_with_the_c_program() {
     check_pair_run("gps_static", DEVIATION_BOUND);
 }
 
+/// Rule R2 (RR-69), the form of test A for the run `gps_l1` (kinematic, no dynamics, frequency `l1` (one frequency)): 115 `Ok` epochs (all Q2) and 5 `Err` epochs of C; 1 outage reset. The
+/// rules and the information are those of [`check_pair_run`]; the bound of the deviations is
+/// `RTK_KINEMATIC_DEVIATION_BOUND`. Source: the stored `rtk_gps_l1.pos` (115 lines (Q2), 5 "point pos error"), its trace extract and its
+/// option file (`commands.txt`, section 14).
+#[test]
+fn rtk_gps_l1_agrees_with_the_c_program() {
+    check_pair_run("gps_l1", RTK_KINEMATIC_DEVIATION_BOUND);
+}
+
+/// Rule R2 (RR-69), the form of test A for the run `gps_age` (kinematic, no dynamics, `pos2-maxage` 0.005, `out-outsingle` on): 115 `Ok` epochs (73 Q2 and 42 Q5, the single point solution of C 2402-2404 after the age error of C 2030-2034) and 5 `Err` epochs of C. The
+/// rules and the information are those of [`check_pair_run`]; the bound of the deviations is
+/// `RTK_KINEMATIC_DEVIATION_BOUND`. Source: the stored `rtk_gps_age.pos` (115 lines, 42 messages "age of differential error"), its trace extract and its
+/// option file (`commands.txt`, section 14).
+#[test]
+fn rtk_gps_age_agrees_with_the_c_program() {
+    check_pair_run("gps_age", RTK_KINEMATIC_DEVIATION_BOUND);
+}
+
+/// Rule R2 (RR-69), the form of test A for the run `gps_outage` (kinematic, no dynamics, `pos2-aroutcnt` 2): 115 `Ok` epochs (Q2) and 5 `Err` epochs of C; 2 outage resets. The
+/// rules and the information are those of [`check_pair_run`]; the bound of the deviations is
+/// `RTK_KINEMATIC_DEVIATION_BOUND`. Source: the stored `rtk_gps_outage.pos` (115 lines), its trace extract and its
+/// option file (`commands.txt`, section 14).
+#[test]
+fn rtk_gps_outage_agrees_with_the_c_program() {
+    check_pair_run("gps_outage", RTK_KINEMATIC_DEVIATION_BOUND);
+}
+
+/// Rule R2 (RR-69), the form of test A for the run `gps_reject` (kinematic, no dynamics, `pos2-rejphase` 0.02, `pos2-rejcode` 2): 115 `Ok` epochs (37 Q2 and 78 Q4, C 2128-2135) and 5 `Err` epochs of C. The
+/// rules and the information are those of [`check_pair_run`]; the bound of the deviations is
+/// `DEVIATION_BOUND`. Source: the stored `rtk_gps_reject.pos` (115 lines, 1751 outlier and 160 large residual messages), its trace extract and its
+/// option file (`commands.txt`, section 14).
+#[test]
+fn rtk_gps_reject_agrees_with_the_c_program() {
+    check_pair_run("gps_reject", DEVIATION_BOUND);
+}
+
+/// Rule R2 (RR-69), the form of test A for the run `gps_gf` (kinematic, no dynamics, `pos2-slipthres` 0.01): 115 `Ok` epochs (Q2) and 5 `Err` epochs of C; 28 geometry-free slips. The
+/// rules and the information are those of [`check_pair_run`]; the bound of the deviations is
+/// `RTK_KINEMATIC_DEVIATION_BOUND`. Source: the stored `rtk_gps_gf.pos` (115 lines), its trace extract and its
+/// option file (`commands.txt`, section 14).
+#[test]
+fn rtk_gps_gf_agrees_with_the_c_program() {
+    check_pair_run("gps_gf", RTK_KINEMATIC_DEVIATION_BOUND);
+}
+
+/// Rule R2 (RR-69), the form of test A for the run `gps_mask` (kinematic, no dynamics, `pos1-elmask` 30): 92 `Ok` epochs (Q2) and 28 `Err` epochs of C (all "gdop error"). The
+/// rules and the information are those of [`check_pair_run`]; the bound of the deviations is
+/// `RTK_KINEMATIC_DEVIATION_BOUND`. Source: the stored `rtk_gps_mask.pos` (92 lines), its trace extract and its
+/// option file (`commands.txt`, section 14).
+#[test]
+fn rtk_gps_mask_agrees_with_the_c_program() {
+    check_pair_run("gps_mask", RTK_KINEMATIC_DEVIATION_BOUND);
+}
+
+/// Rule R2 (RR-69), the form of test A for the run `gps_niter` (kinematic, no dynamics, `pos2-niter` 3): 115 `Ok` epochs (Q2) and 5 `Err` epochs of C. The
+/// rules and the information are those of [`check_pair_run`]; the bound of the deviations is
+/// `RTK_KINEMATIC_DEVIATION_BOUND`. Source: the stored `rtk_gps_niter.pos` (115 lines), its trace extract and its
+/// option file (`commands.txt`, section 14).
+#[test]
+fn rtk_gps_niter_agrees_with_the_c_program() {
+    check_pair_run("gps_niter", RTK_KINEMATIC_DEVIATION_BOUND);
+}
+
 /// Test C. Source: the 120 lines of the stored `rtk_gps_kin.pos` (kinematic, dynamics on).
 /// Rule: epoch 0 is `Ok` and its line passes the checks of `check_pair_run` with
 /// `DEVIATION_BOUND`. Why only epoch 0: with dynamics on and 30 s between the epochs the C
@@ -654,21 +717,41 @@ fn engine_spp(options: &RtkOptions, rover: &ObsEpoch, run: &RtkRun) -> Result<So
     Spp::new(spp).solve(rover, &run.nav)
 }
 
-/// Test T1, rule R1 (RR-75): the views of the engine against the status file of the two sound
-/// runs `gps_static` (120 `Ok` epochs, dynamics on, static) and `gps_nodyn` (115 `Ok` epochs).
-/// Source of the expected values: the stored `rtk_<run>.pos.stat` (C `rtkoutstat`,
-/// `src/rtkpos.c:217-323`), the identities of C 501, 2194 and 2203, and the bounds of
-/// `tests/common/mod.rs` (one print step of each C format). Information: the largest
-/// difference of each field with its epoch.
+/// The runs of test T1 with their count of status epochs (`$POS` lines of `rtk_<run>.pos.stat`,
+/// counted in the stored files, `commands.txt`, section 14), then the counts of the target
+/// cases of section 14: the solutions with the status `Single` (Q5), the solutions with the
+/// status `Dgps` (Q4) and the `$SAT` entries with a reject count of 2 or more (`rejc`, C 864-873).
+const STATUS_RUNS: [(&str, usize, usize, usize, usize); 9] = [
+    ("gps_static", 120, 0, 0, 0),
+    ("gps_nodyn", 115, 0, 0, 0),
+    ("gps_l1", 115, 0, 0, 0),
+    ("gps_age", 115, 42, 0, 0),
+    ("gps_outage", 115, 0, 0, 0),
+    ("gps_reject", 115, 0, 78, 764),
+    ("gps_gf", 115, 0, 0, 0),
+    ("gps_mask", 92, 0, 0, 0),
+    ("gps_niter", 115, 0, 0, 0),
+];
+
+/// Test T1, rule R1 (RR-75) and rule R3 (RR-69): the views of the engine against the status file
+/// of the nine sound runs of [`STATUS_RUNS`] (`gps_static` and `gps_nodyn` as in RR-75; for the
+/// other runs the status epochs are the `Ok` epochs). Source of the expected values: the
+/// stored `rtk_<run>.pos.stat` (C `rtkoutstat`, `src/rtkpos.c:217-323`), the identities of C
+/// 501, 2194 and 2203, and the bounds of `tests/common/mod.rs` (one print step of each C
+/// format). The fields are those of `assert_status_views`. The test also asserts the counts of
+/// [`STATUS_RUNS`], so that the comparison is not empty for the target cases: `gps_age` has 42
+/// `Single` solutions and `gps_reject` has 78 `Dgps` solutions and 764 `$SAT` entries with a
+/// reject count of 2 or more. Information: the largest difference of each field with its epoch.
 #[test]
 fn rtk_views_agree_with_the_c_status_file() {
-    for (name, epochs) in [("gps_static", 120), ("gps_nodyn", 115)] {
+    for (name, epochs, singles, dgps, rejects) in STATUS_RUNS {
         let run = read_rtk_run(name);
         let stat = parse_stat(&read_rtk_run_file(name, ".pos.stat"));
         assert_eq!(stat.len(), epochs, "{name}: status epochs");
         let mut rtk = Rtk::new(gps_pair_options(&run)).expect("valid options");
         let mut largest = FieldLargest::default();
         let mut next = 0;
+        let (mut single_count, mut dgps_count, mut reject_count) = (0, 0, 0);
         for (index, rover) in run.rover.iter().enumerate() {
             let base = run.base_epoch(index).expect("a base epoch");
             let Ok(solution) = rtk.solve(rover, base, &run.base_position, &run.nav) else {
@@ -696,8 +779,23 @@ fn rtk_views_agree_with_the_c_status_file() {
                 c,
                 &mut largest,
             );
+            single_count += usize::from(solution.status == SolutionStatus::Single);
+            dgps_count += usize::from(solution.status == SolutionStatus::Dgps);
+            reject_count += rtk
+                .satellites()
+                .iter()
+                .filter(|view| view.spp_valid)
+                .flat_map(|view| &view.frequencies)
+                .filter(|status| status.reject_count >= 2)
+                .count();
         }
         assert_eq!(next, epochs, "{name}: Ok epochs");
+        assert_eq!(single_count, singles, "{name}: Single solutions");
+        assert_eq!(dgps_count, dgps, "{name}: Dgps solutions");
+        assert_eq!(
+            reject_count, rejects,
+            "{name}: entries with 2 or more rejects"
+        );
         largest.print(name);
     }
 }
