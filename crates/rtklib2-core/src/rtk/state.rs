@@ -26,15 +26,18 @@ pub(crate) const MAX_FREQUENCIES: usize = 4;
 /// The key of a state. The derived order is the C index order (`src/rtkpos.c:88-92`):
 /// position block (`NP`), ionosphere by satellite (`II`), troposphere of the rover then the
 /// base (`IT`), phase bias by frequency then satellite (`IB(s,f)=NR+MAXSAT*f+s-1`).
-// Used first by RR-66, RR-67 and RR-68; the allow goes when all items are used.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum StateKey {
     /// Position 0 to 2, velocity 3 to 5, acceleration 6 to 8 (ECEF).
     Position(usize),
     /// Ionosphere delay of a satellite.
+    #[allow(dead_code, reason = "made by RR-70 (estimated ionosphere, C `udion`)")]
     Ionosphere(Satellite),
     /// Troposphere of a receiver: zenith wet delay (0) and the two gradients (1, 2).
+    #[allow(
+        dead_code,
+        reason = "made by RR-70 (estimated troposphere, C `udtrop`)"
+    )]
     Troposphere(Receiver, usize),
     /// Phase bias of a frequency (index from 0) and a satellite.
     Bias(usize, Satellite),
@@ -43,8 +46,6 @@ pub(crate) enum StateKey {
 /// The states in use with their values and covariance (C `rtk->x`, `rtk->P`). A key is held
 /// from [`States::init`] until C removes it (`initx(rtk, 0.0, 0.0, i)`); a key that is not
 /// held has the value 0.0, as in C, and may have a kept variance.
-// Used first by RR-66, RR-67 and RR-68; the allow goes when all items are used.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct States {
     keys: Vec<StateKey>,           // the held keys in key order
@@ -53,8 +54,6 @@ pub(crate) struct States {
     kept: BTreeMap<StateKey, f64>, // the variance of keys that are not held
 }
 
-// Used first by RR-66, RR-67 and RR-68; the allow goes when all items are used.
-#[allow(dead_code)]
 impl States {
     /// An empty store: every state has the value 0.0 and the variance 0.0.
     pub(crate) fn new() -> States {
@@ -65,6 +64,7 @@ impl States {
         &self.keys
     }
 
+    #[cfg(test)]
     pub(crate) fn contains(&self, key: StateKey) -> bool {
         self.keys.binary_search(&key).is_ok()
     }
@@ -245,8 +245,6 @@ impl States {
 /// saved loss of lock indicator of the rover is in the bits 7-6 of `slip` and the one of the
 /// base in the bits 5-4: C `getbitu` and `setbitu` count from the most significant bit
 /// (`src/rtkcmn.c:848-877`).
-// Used first by RR-66, RR-67 and RR-68; the allow goes when all fields are used.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SatTrack {
     pub(crate) system: System,                                   // C `sys`
@@ -302,22 +300,19 @@ impl SatTrack {
 /// and sets the lock count to `-minlock` once the counter is above `maxout`
 /// (`src/rtkpos.c:842-858`), so the counters of a satellite that never had a bias state
 /// follow from the number of calls; [`Tracks::track_mut`] makes a missing track so.
-// Used first by RR-66, RR-67 and RR-68; the allow goes when all items are used.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Tracks {
     tracks: BTreeMap<Satellite, SatTrack>,
     calls: u32,
 }
 
-// Used first by RR-66, RR-67 and RR-68; the allow goes when all items are used.
-#[allow(dead_code)]
 impl Tracks {
     pub(crate) fn new() -> Tracks {
         Tracks::default()
     }
 
     /// The number of calls of `udbias` so far (wraps as the C counter).
+    #[cfg(test)]
     pub(crate) fn calls(&self) -> u32 {
         self.calls
     }
@@ -333,6 +328,7 @@ impl Tracks {
     }
 
     /// The tracks in satellite order.
+    #[allow(dead_code, reason = "read by RR-75 (Rtk::satellites)")]
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&Satellite, &SatTrack)> {
         self.tracks.iter()
     }
@@ -369,8 +365,6 @@ impl Tracks {
 
 /// One observation record in the C slot layout (C `obsd_t`, `src/rtklib.h:588-603`). A value
 /// that C stores as 0.0 when missing is `None`.
-// Used first by RR-66 and RR-67 (tests) and RR-68 (the engine).
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ObsRecord {
     pub(crate) satellite: Satellite,                        // C `sat`

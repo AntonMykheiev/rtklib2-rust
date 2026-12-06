@@ -16,8 +16,9 @@
 //! infinite or NaN, C gets NaN (`0*inf`, `0*NaN`) and the port does not; this needs a `P`,
 //! `H` or `v` that is not finite, or a product that overflows to infinity.
 //!
-//! Known difference K11: the inverse of `H' P H + R` is the LU decomposition of `nalgebra`
-//! (`geometry::invert_finite`), not `matinv`; the last bits can differ.
+//! Known difference K11: the inverse of `H' P H + R` is C `matinv`
+//! (`geometry::invert_finite`); it gives `None` for an inverse with a value that is not
+//! finite, where C goes on.
 
 use super::state::{StateKey, States};
 use crate::coord::sum_products;
@@ -28,8 +29,6 @@ use alloc::vec::Vec;
 /// One row of the measurement: the innovation and the coefficients of the states.
 /// C: one element of `v` and one column of `H` (`H[i+j*n]`, the coefficient of the state
 /// `i` in the measurement `j`).
-// Used first by RR-66 (the residuals) and RR-68 (the engine).
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Measurement {
     /// The innovation (measured minus modelled, m). C: `v[j]`.
@@ -91,8 +90,6 @@ fn dot(len: usize, a: impl Fn(usize) -> f64, b: impl Fn(usize) -> f64) -> f64 {
 /// Memory: the matrices that are alive at the same time are counted in the module doc of
 /// `rtk`; a buffer is dropped when its last reader is done, which changes no float
 /// operation.
-// Used first by RR-68 (the engine).
-#[allow(dead_code)]
 pub(crate) fn update(states: &mut States, rows: &[Measurement], r: &[f64]) -> Result<(), Error> {
     let m = rows.len();
     if r.len() != m * m {
