@@ -193,6 +193,33 @@ pub fn covariance_to_enu(pos: &[f64; 3], p: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
     q
 }
 
+/// Transforms the covariance `q` of a local vector `[east, north, up]` to ECEF:
+/// `P = E'*Q*E` with the matrix `E` of [`enu_rotation`]. This is the inverse of
+/// [`covariance_to_enu`]. `q[i][j]` is the element in row `i` and column `j`.
+///
+/// C: `covecef`, `src/rtkcmn.c:2217-2224` with `matmul("TN",3,3,3,...)` and
+/// `matmul("NN",3,3,3,...)`; the loop order of the C `matmul` (`src/rtkcmn.c:1203`)
+/// is kept. Input that is not finite gives a result that is not finite; the function
+/// does not panic.
+pub fn covariance_to_ecef(pos: &[f64; 3], q: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let e = enu_rotation(pos);
+    // EQ = E' * Q
+    let mut eq = [[0.0; 3]; 3];
+    for (i, eq_row) in eq.iter_mut().enumerate() {
+        for (j, out) in eq_row.iter_mut().enumerate() {
+            *out = sum_products(e.iter().zip(q).map(|(e_row, q_row)| e_row[i] * q_row[j]));
+        }
+    }
+    // P = EQ * E
+    let mut p = [[0.0; 3]; 3];
+    for (p_row, eq_row) in p.iter_mut().zip(&eq) {
+        for (j, out) in p_row.iter_mut().enumerate() {
+            *out = sum_products(eq_row.iter().zip(&e).map(|(a, e_row)| a * e_row[j]));
+        }
+    }
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,6 +389,46 @@ mod tests {
         let p = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]];
         let q = covariance_to_enu(&[0.0, 0.0, 0.0], &p);
         assert_eq!(q, [[5.0, 6.0, 4.0], [8.0, 9.0, 7.0], [2.0, 3.0, 1.0]]);
+    }
+
+    /// `covecef` is the inverse of `covenu` because `E` is orthonormal: three made-up
+    /// symmetric matrices at three positions, relative error below 1e-12.
+    #[test]
+    fn covariance_to_ecef_inverts_covariance_to_enu() {
+        let matrices: [[[f64; 3]; 3]; 3] = [
+            [[4.0, 1.0, 0.5], [1.0, 3.0, -0.25], [0.5, -0.25, 2.0]],
+            [[100.0, -20.0, 5.0], [-20.0, 50.0, 10.0], [5.0, 10.0, 25.0]],
+            [
+                [0.01, 0.002, -0.003],
+                [0.002, 0.04, 0.001],
+                [-0.003, 0.001, 0.09],
+            ],
+        ];
+        let positions = [
+            [35.0 * D2R, 140.0 * D2R, 0.0],
+            [-80.0 * D2R, -170.0 * D2R, 1000.0],
+            [10.0 * D2R, 30.0 * D2R, 0.0],
+        ];
+        for (m, p) in matrices.iter().zip(&positions) {
+            let scale = m.iter().flatten().fold(0.0_f64, |a, x| a.max(x.abs()));
+            let back = covariance_to_ecef(p, &covariance_to_enu(p, m));
+            for (back_row, m_row) in back.iter().zip(m) {
+                for (a, b) in back_row.iter().zip(m_row) {
+                    assert!((a - b).abs() <= 1e-12 * scale, "{a} {b}");
+                }
+            }
+        }
+    }
+
+    /// `covecef` at latitude 0 and longitude 0: `E` has the rows (y, z, x) (from
+    /// `xyz2enu`, `src/rtkcmn.c:2159`), so `P[i][j] = sum E[a][i]*Q[a][b]*E[b][j]`
+    /// gives `P[1][1] = Q[0][0]`, `P[1][2] = Q[0][1]`, `P[2][0] = Q[1][2]` and so on.
+    /// Worked out by hand for a matrix that is not symmetric.
+    #[test]
+    fn covariance_to_ecef_at_origin_is_a_permutation() {
+        let q = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]];
+        let p = covariance_to_ecef(&[0.0, 0.0, 100.0], &q);
+        assert_eq!(p, [[9.0, 7.0, 8.0], [3.0, 1.0, 2.0], [6.0, 4.0, 5.0]]);
     }
 
     /// Derived: `geodetic_to_ecef` at known points (equator on the prime meridian,
