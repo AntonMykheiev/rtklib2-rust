@@ -22,10 +22,21 @@
 //!
 //! The store keeps only the states in use, with a dense covariance of these states; C keeps
 //! a dense matrix of all possible states (425 x 425 values, 1.44 MB, for two frequencies with
-//! dynamics). With `n` states and `m` double differences, one update needs about
-//! `8 * (2 n^2 + 3 n m + m^2)` bytes. This is an estimate, not a measured value: GPS only
-//! with 10 satellites, L1 and L2, with dynamics (n = 29, m = 36) about 50 KB; 40 satellites
-//! of four systems (n = 89, m = 144) about 600 KB.
+//! dynamics). With `n` states in use and `m` double differences, the measurement update
+//! (`filter::update`) frees each buffer when its last reader is done. This is a count from
+//! the code, not a measured value. The buffers alive at the same time are, in `f64` values:
+//!
+//! * `P`, `H`, `F`, `x`, `Q` and its inverse (at the inversion): `n^2 + 2nm + 2m^2 + n`;
+//! * `P`, `H`, `F`, the inverse, `K` and `x` (after `K`): `n^2 + 3nm + m^2 + n`;
+//! * `P`, `H`, `K`, the new `x` and `I - K H'`: `2n^2 + 2nm + n`;
+//! * `P`, `I - K H'`, the new `P` and the new `x`: `3n^2 + n`.
+//!
+//! One update needs `8 * max` of these four numbers in bytes. It does not count the store
+//! itself, the caller's rows and `R`, the key list, or the work memory of `nalgebra` in the
+//! inversion. GPS only with 10 satellites, L1 and L2, with dynamics (n = 29, m = 36): the
+//! first number is the largest, 5550 values, 44400 bytes (about 44 KB). 40 satellites of
+//! four systems (n = 89, m = 144): the first is again the largest, 75114 values, 600912
+//! bytes (about 600 KB).
 //!
 //! # Known differences from C
 //!
@@ -189,7 +200,9 @@ pub struct RtkOptions {
     /// Threshold of the geometry-free phase jump (m). `None` turns the test off (the C value 0).
     /// C: option `pos2-slipthres` (`src/options.c:116`), default 0.05 (`src/rtkcmn.c:219`).
     pub slip_threshold_gf: Option<f64>,
-    /// Threshold of the Doppler slip test (m). `None` turns the test off (the C value 0).
+    /// Threshold of the Doppler slip test (cycles/s, Hz: C `detslp_dop` compares a phase
+    /// rate with a Doppler, `src/rtkpos.c:775-796`; the "m" of `src/options.c:117` is a label).
+    /// `None` turns the test off (the C value 0).
     /// C: option `pos2-dopthres` (`src/options.c:117`), default off (0) (`src/rtkcmn.c:219`).
     pub slip_threshold_doppler: Option<f64>,
     /// Innovation limit of a phase double difference (m) (C `maxinno[0]`).
@@ -222,7 +235,8 @@ pub struct RtkOptions {
     /// Phase error, baseline part (m per 10 km) (C `err[3]`).
     /// C: option `stats-errphasebl` (`src/options.c:148`), default 0 (`src/rtkcmn.c:214`).
     pub phase_error_baseline: f64,
-    /// SNR above which the SNR error term is 0 (dB-Hz) (C `err[5]`).
+    /// SNR (dB-Hz) at and above which the SNR term of the variance has its smallest value, the
+    /// factor 1 for each receiver (C `err[5]`, `varerr`, `src/rtkpos.c:437-438`).
     /// C: option `stats-snrmax` (`src/options.c:150`), default 52 (`src/rtkcmn.c:214`).
     pub snr_max: f64,
     /// Factor of the SNR error term (m) (C `err[6]`).
@@ -231,28 +245,36 @@ pub struct RtkOptions {
     /// Stability of the satellite clock (s/s) (C `sclkstab`).
     /// C: option `stats-clkstab` (`src/options.c:162`), default 5e-12 (`src/rtkcmn.c:217`).
     pub clock_stability: f64,
-    /// Initial standard deviation of a phase bias (m) (C `std[0]`).
+    /// Initial standard deviation of a phase bias (cycles; m with `IonoFree`) (C `std[0]`,
+    /// `src/rtkpos.c:920`; the bias unit: `889` and `904`).
     /// C: option `stats-stdbias` (`src/options.c:153`), default 30 (`src/rtkcmn.c:215`).
     pub bias_std: f64,
-    /// Initial standard deviation of an ionosphere delay (m) (C `std[1]`).
+    /// Initial standard deviation of an ionosphere delay per 10 km of baseline length (m) (C
+    /// `std[1]*bl/1E4`, `src/rtkpos.c:590`).
     /// C: option `stats-stdiono` (`src/options.c:154`), default 0.03 (`src/rtkcmn.c:215`).
     pub ionosphere_std: f64,
     /// Initial standard deviation of a troposphere delay (m) (C `std[2]`).
     /// C: option `stats-stdtrop` (`src/options.c:155`), default 0.3 (`src/rtkcmn.c:215`).
     pub troposphere_std: f64,
-    /// Process noise of a phase bias (m) (C `prn[0]`).
+    /// Process noise of a phase bias (cycles per square root of s; m with `IonoFree`): the
+    /// variance grows by its square times the time step (C `prn[0]`, `src/rtkpos.c:862`).
     /// C: option `stats-prnbias` (`src/options.c:158`), default 1e-4 (`src/rtkcmn.c:216`).
     pub bias_noise: f64,
-    /// Process noise of an ionosphere delay (m) (C `prn[1]`).
+    /// Process noise of an ionosphere delay (m per 10 km of baseline length): the variance
+    /// grows by `(noise * bl/1E4 * cos(elevation))^2` times the time step (C `prn[1]`,
+    /// `src/rtkpos.c:596`).
     /// C: option `stats-prniono` (`src/options.c:159`), default 1e-3 (`src/rtkcmn.c:216`).
     pub ionosphere_noise: f64,
-    /// Process noise of a troposphere delay (m) (C `prn[2]`).
+    /// Process noise of a troposphere delay (m per square root of s): the variance grows by its
+    /// square times the time step (C `prn[2]`, `src/rtkpos.c:619`).
     /// C: option `stats-prntrop` (`src/options.c:160`), default 1e-4 (`src/rtkcmn.c:216`).
     pub troposphere_noise: f64,
-    /// Horizontal acceleration noise (m/s^2) (C `prn[3]`).
+    /// Horizontal acceleration noise ((m/s^2) per square root of s): the variance of the
+    /// acceleration grows by its square times the time step (C `prn[3]`, `src/rtkpos.c:561`).
     /// C: option `stats-prnaccelh` (`src/options.c:156`), default 0.1 (`src/rtkcmn.c:216`).
     pub acceleration_noise_horizontal: f64,
-    /// Vertical acceleration noise (m/s^2) (C `prn[4]`).
+    /// Vertical acceleration noise ((m/s^2) per square root of s), as above (C `prn[4]`,
+    /// `src/rtkpos.c:562`).
     /// C: option `stats-prnaccelv` (`src/options.c:157`), default 0.01 (`src/rtkcmn.c:216`).
     pub acceleration_noise_vertical: f64,
     /// Position variance below which the time update has the acceleration term (m^2) (C `thresar[1]`; the test is `src/rtkpos.c:537`).
@@ -273,7 +295,7 @@ impl Default for RtkOptions {
             dynamics: true,
             ionosphere: RtkIonosphere::Off,
             troposphere: RtkTroposphere::Model,
-            raim: false,
+            raim: spp.raim,
             max_outage: DEFAULT_MAX_OUTAGE,
             min_lock: DEFAULT_MIN_LOCK,
             max_age: DEFAULT_MAX_AGE,
@@ -311,6 +333,12 @@ impl RtkOptions {
     /// Gives [`Error::InvalidOptions`] when `frequencies` is not 1 to 4, `iterations` is 0,
     /// a number is not finite, or a standard deviation, noise, ratio, limit or threshold is
     /// below 0.
+    ///
+    /// Three fields may be negative: `elevation_mask` (rad, a mask below the horizon is
+    /// valid), `snr_max` (dB-Hz, only its difference to the SNR is used, `src/rtkpos.c:437`)
+    /// and `min_lock` (the lock count of a new bias is `-min_lock`, `src/rtkpos.c:856`).
+    /// A value of 0 passes for the ratios and standard deviations; what a ratio of 0 does
+    /// is the rule of C `varerr` (`src/rtkpos.c:401-447`), ported by RR-66.
     // Used first by `Rtk::new` of task RR-68.
     #[allow(dead_code)]
     pub(crate) fn validate(&self) -> Result<(), Error> {
@@ -353,94 +381,95 @@ pub enum RtkEvent {
     },
     /// The code of a signal changed (a slip). C: "slip detected, code change", `src/rtkpos.c:668`.
     SlipCodeChange {
-        /// The satellite.
+        /// The satellite (C `sat`).
         satellite: Satellite,
-        /// The receiver.
+        /// The receiver (C `rcv`).
         receiver: Receiver,
-        /// Frequency index.
+        /// Frequency index from 0 (C `F=%d` prints `f`, also from 0, line 668-669).
         frequency: usize,
-        /// The code before.
+        /// The code before (C `ccode`).
         from: Code,
-        /// The code now.
+        /// The code now (C `code`).
         to: Code,
     },
     /// The loss of lock indicator reports a slip. C: "slip detected forward" and "backward",
     /// `src/rtkpos.c:695` and `702`.
     SlipLossOfLock {
-        /// The satellite.
+        /// The satellite (C `sat`).
         satellite: Satellite,
-        /// The receiver.
+        /// The receiver (C `rcv`).
         receiver: Receiver,
-        /// Frequency index.
+        /// Frequency index from 0 (C prints `f+1`, lines 695-696 and 702-703).
         frequency: usize,
-        /// The indicator bits: of the observation going forward, the saved ones backward.
+        /// The indicator bits (C `LLI`): of the observation going forward (`obs[i].LLI[f]`,
+        /// 696), the saved ones backward (`LLI`, 703).
         lli: u8,
         /// The time step was negative (backward run).
         backward: bool,
     },
     /// The half-cycle flag changed. C: "slip detected half-cyc", `src/rtkpos.c:710`.
     SlipHalfCycle {
-        /// The satellite.
+        /// The satellite (C `sat`).
         satellite: Satellite,
-        /// The receiver.
+        /// The receiver (C `rcv`).
         receiver: Receiver,
-        /// Frequency index.
+        /// Frequency index from 0 (C prints `f+1`, line 711).
         frequency: usize,
-        /// The indicator bits of the epoch before.
+        /// The saved indicator bits of the epoch before (C `LLI`, first `%x`, line 711).
         previous: u8,
-        /// The indicator bits now.
+        /// The indicator bits now (C `obs[i].LLI[f]`, second `%x`, line 711).
         current: u8,
     },
     /// The geometry-free phase jumped. C: "slip detected GF jump", `src/rtkpos.c:747`.
     SlipGeometryFree {
-        /// The satellite.
+        /// The satellite (C `sat`).
         satellite: Satellite,
-        /// Index of the second frequency (the first is 0).
+        /// Index `k` of the second frequency, from 0 (C prints `L%d` with `k+1`, line 748).
         frequency: usize,
-        /// Previous minus current geometry-free phase (m), C `dGF`.
+        /// Previous minus current geometry-free phase (m) (C `dGF=gf0-gf1`, line 748).
         jump: f64,
     },
     /// The Doppler test found a slip. C: "slip detected doppler", `src/rtkpos.c:798`.
     SlipDoppler {
-        /// The satellite.
+        /// The satellite (C `sat`).
         satellite: Satellite,
-        /// The receiver.
+        /// The receiver (C `rcv`).
         receiver: Receiver,
-        /// Frequency index.
+        /// Frequency index from 0 (C prints `dL%d` with `f+1`, line 799).
         frequency: usize,
-        /// Doppler difference minus the mean (m), C `dL`.
+        /// Doppler difference minus the mean (cycles/s) (C `dL`, `dopdif-mean_dop`, 799).
         difference: f64,
-        /// The mean Doppler difference (m), C `off`.
+        /// The mean Doppler difference (cycles/s) (C `off`, `mean_dop`, 799).
         offset: f64,
-        /// Time since the saved phase (s), C `tt`.
+        /// Time since the saved phase (s) (C `tt`, 799).
         interval: f64,
     },
     /// A double difference was rejected. C: "outlier rejected", `src/rtkpos.c:1378`.
     OutlierRejected {
-        /// The reference satellite.
+        /// The reference satellite (C `sat[i]`, line 1379).
         reference: Satellite,
-        /// The other satellite.
+        /// The other satellite (C `sat[j]`, line 1379).
         satellite: Satellite,
-        /// Phase or code.
+        /// Phase (C `L`) or code (C `P`), line 1379.
         kind: ResidualKind,
-        /// Frequency index.
+        /// Frequency index from 0 (C prints `frq+1`, line 1379).
         frequency: usize,
-        /// The residual (m).
+        /// The double difference residual (m) (C `v[nv]`, line 1379).
         residual: f64,
     },
     /// A residual after the update is large. C: "large residual", `src/rtkpos.c:1965`.
     LargeResidual {
-        /// The reference satellite; `None` for the baseline constraint.
+        /// The reference satellite (C `sat1`); `None` for the baseline constraint.
         reference: Option<Satellite>,
-        /// The other satellite; `None` for the baseline constraint.
+        /// The other satellite (C `sat2`); `None` for the baseline constraint.
         satellite: Option<Satellite>,
-        /// The kind of the residual.
+        /// Phase (C `L`), code (C `P`) or the baseline constraint (C `C`), line 1964.
         kind: ResidualKind,
-        /// Frequency index.
+        /// Frequency index from 0 (C prints `freq+1`, line 1966).
         frequency: usize,
-        /// The residual (m).
+        /// The residual (m) (C `v[i]`, line 1966).
         residual: f64,
-        /// The standard deviation of the residual (m).
+        /// The standard deviation of the residual (m) (C `sig`, `SQRT(R[i+i*nv])`, 1966).
         sigma: f64,
     },
     /// The base position is not known. C: "initial base station position error", `src/rtkpos.c:2016`.
@@ -456,7 +485,7 @@ pub enum RtkEvent {
     RoverPositionError,
     /// Fewer than 4 double differences. C: "not enough double-differenced residual", `src/rtkpos.c:2097`.
     TooFewDoubleDifferences {
-        /// Number of double differences.
+        /// Number of double differences (C `nv`).
         count: usize,
     },
     /// The filter update failed. C: "filter error", `src/rtkpos.c:2107`.
@@ -466,17 +495,17 @@ pub enum RtkEvent {
     /// The position states were set again because their variance is too large. C: "reset rtk
     /// position due to large variance", `src/rtkpos.c:521`.
     PositionReset {
-        /// Mean variance of the three position states (m^2).
+        /// Mean variance of the three position states (m^2) (C `var`).
         variance: f64,
     },
     /// A phase bias was reset after an outage. C: "udbias : obs outage counter overflow",
     /// `src/rtkpos.c:851`.
     OutageReset {
-        /// The satellite.
+        /// The satellite (C `i`, the satellite number).
         satellite: Satellite,
-        /// Frequency index.
+        /// Frequency index from 0 (C prints `k+1`, line 852).
         frequency: usize,
-        /// The outage counter, as C prints it.
+        /// The outage counter (C `outc[k]`, 852), which C sets to 0 afterwards.
         count: u32,
     },
 }
@@ -505,8 +534,10 @@ pub struct FrequencyStatus {
     /// Number of rejected double differences. C: `rejc` (`$SAT`, `src/rtkpos.c:316`).
     pub reject_count: u32,
     /// Phase bias state. C: `x[IB]` (`$SAT`, `src/rtkpos.c:316`); `None` where C prints 0.
+    /// In cycles; in m with `IonoFree` (`src/rtkpos.c:889` and `904`).
     pub bias: Option<f64>,
-    /// Variance of the phase bias. C: `P[IB,IB]` (`$SAT`, `src/rtkpos.c:317`); `None` where C prints 0.
+    /// Variance of the phase bias, in cycles^2 (m^2 with `IonoFree`). C: `P[IB,IB]` (`$SAT`,
+    /// `src/rtkpos.c:317`); `None` where C prints 0.
     pub bias_variance: Option<f64>,
 }
 
@@ -525,7 +556,8 @@ pub struct SatelliteStatus {
     pub elevation: Option<f64>,
     /// One entry for each frequency.
     pub frequencies: Vec<FrequencyStatus>,
-    /// Ionosphere delay state (m). C: `x[II]` (`$ION`, `src/rtkpos.c:282`); `None` without the state.
+    /// Ionosphere delay state (m, at the frequency L1: C scales it by `(FREQL1/freq)^2`,
+    /// `src/rtkpos.c:1294-1303`). C: `x[II]` (`$ION`, `src/rtkpos.c:282`); `None` without the state.
     pub ionosphere: Option<f64>,
 }
 
@@ -540,8 +572,11 @@ pub struct RtkStates {
     pub velocity: Option<[f64; 3]>,
     /// Acceleration (ECEF, m/s^2). C: `x[6..8]` (`$VELACC`, `src/rtkpos.c:252`); `None` without dynamics.
     pub acceleration: Option<[f64; 3]>,
-    /// Zenith wet delay and the two gradients (m) of the rover and of the base, in this
-    /// order. C: `x[IT]` (`$TROP`, `src/rtkpos.c:291`); `None` without the state.
+    /// Troposphere states of the rover and of the base, in this order: the zenith wet delay
+    /// (m), then the two gradients (north, east; C `grad_n` and `grad_e` scale a mapping
+    /// value and have no unit, `src/rtkpos.c:1172-1174`). C: `x[IT]` to `x[IT+2]`; `$TROP`
+    /// prints only the zenith wet delay (`src/rtkpos.c:291`), so the gradients have no
+    /// `rtkoutstat` source. `None` without the state.
     pub troposphere: [Option<[f64; 3]>; 2],
 }
 
@@ -811,5 +846,17 @@ mod tests {
     #[test]
     fn validate_rejects_a_negative_baseline_sigma() {
         rejects(|o| o.baseline = Some(BaselineConstraint::new(1.0, -1.0)));
+    }
+
+    /// Rule 2: a negative infinity in a field that may be negative.
+    #[test]
+    fn validate_rejects_a_negative_infinite_elevation_mask() {
+        rejects(|o| o.elevation_mask = f64::NEG_INFINITY);
+    }
+
+    /// Rule 2: a negative error ratio of the first frequency.
+    #[test]
+    fn validate_rejects_a_negative_error_ratio_of_the_first_frequency() {
+        rejects(|o| o.error_ratio[0] = -300.0);
     }
 }
