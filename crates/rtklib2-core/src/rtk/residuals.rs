@@ -6,12 +6,12 @@
 //! `selsat`, `validobs`, `ddres`, `varerr` and `ddcov` of `src/rtkpos.c`, for the float
 //! solution with the model troposphere or ionosphere, or the estimated ones.
 //!
-//! The parts that later tasks add are named in a comment at their C place: the
-//! ionosphere-free combination (S4-8c, RR-81), the baseline constraint (S4-9, RR-71). Not ported here: the antenna correction (`antmodel` gives 0
-//! without antenna data, S6), the SNR mask (`testsnr`, S6), the excluded satellites of the
-//! options (`exsats`, S6), the receiver standard deviation term of `varerr` (`err[7]`,
-//! open question Q4 of epic RR-62), the `icbias` terms of GLONASS and SBAS (S5), and the
-//! earth tide (`tidecorr`, outside milestone 1).
+//! The parts that later tasks add are named in a comment at their C place: the ionosphere-free
+//! combination (S4-8c, RR-81), the baseline constraint (S4-9, RR-71). Not ported here: the antenna
+//! correction (`antmodel` gives 0 without antenna data, S6), the SNR mask (`testsnr`, S6), the
+//! excluded satellites of the options (`exsats`, S6), the receiver standard deviation term of
+//! `varerr` (`err[7]`, open question Q4 of epic RR-62), the `icbias` terms of GLONASS and SBAS
+//! (S5), and the earth tide (`tidecorr`, outside milestone 1).
 //!
 //! # Notes on the C arrays
 //!

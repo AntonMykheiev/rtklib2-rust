@@ -302,13 +302,12 @@ const CLOCK_OFFSET_SYSTEMS: [System; 5] = [
     System::Qzss,
 ];
 
-/// The status views of `rtk` after a call that gave `solution`, against the status epoch `c`
-/// (rule R1 a to f of RR-75, with the changes a to d of rule R3 of RR-69, and bullet g of rule
-/// R7 of RR-70 and bullet h of rule R7 of RR-80). The asserts are exact (`==`) for the identities
-/// of the float solution (C 2194, 2203, 501) and for the values that C prints as the constant
-/// 0.0 (bullets c, g and h), and within
-/// the `STAT_*` bounds for the other printed numbers. Panics on a difference; `largest` gets
-/// every difference.
+/// The status views of `rtk` after a call that gave `solution`, against the status epoch `c` (rule
+/// R1 a to f of RR-75, with the changes a to d of rule R3 of RR-69, and bullet g of rule R7 of
+/// RR-70 and bullet h of rule R7 of RR-80). The asserts are exact (`==`) for the identities of the
+/// float solution (C 2194, 2203, 501) and for the values that C prints as the constant 0.0 (bullets
+/// c, g and h), and within the `STAT_*` bounds for the other printed numbers. Panics on a
+/// difference; `largest` gets every difference.
 ///
 /// Limit: with dynamics on, the velocity identity (`states.velocity` is the velocity of the
 /// solution) holds only for a solution that passed C line 2203; the `Single` solution after the age

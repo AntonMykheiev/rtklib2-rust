@@ -97,8 +97,8 @@ pub(super) struct TimeUpdate<'a> {
 }
 
 impl TimeUpdate<'_> {
-    /// The satellites of the common satellites: the satellite of the rover record of each, in
-    /// order. C: the list `sat` of `udstate` (`src/rtkpos.c:930-950`).
+    /// The satellite of the rover record of each common satellite, in order. C: the list
+    /// `sat` of `udstate` (`src/rtkpos.c:930-950`).
     pub(super) fn satellites(&self) -> Vec<Satellite> {
         self.rover.iter().map(|&u| self.obs[u].satellite).collect()
     }

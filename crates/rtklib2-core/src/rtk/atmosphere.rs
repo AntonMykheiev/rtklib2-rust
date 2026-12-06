@@ -7,8 +7,9 @@
 //! mapping function `ionmapf` and the ionosphere terms of `ddres` (`1241-1244` and
 //! `1294-1303`).
 //!
-//! The ionosphere has one state for each satellite, the slant delay of the first frequency
-//! (`StateKey::Ionosphere`); a state that is not held has the value 0.0.
+//! The ionosphere has one state for each satellite, the vertical delay at the frequency L1
+//! (`StateKey::Ionosphere`); the mapping function gives the slant delay and the factor
+//! `(FREQL1/freq)^2` the delay of another frequency. A state that is not held has the value 0.0.
 //!
 //! The states of a receiver are the zenith wet delay (key index 0) and, with
 //! [`RtkTroposphere::EstimateGradient`], the north and east gradients (1 and 2). With

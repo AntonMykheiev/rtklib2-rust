@@ -356,7 +356,8 @@ impl Rtk {
                     azimuth: track.azel.map(|azel| azel[0]),
                     elevation: track.azel.map(|azel| azel[1]),
                     frequencies,
-                    ionosphere: nonzero(self.states.value(StateKey::Ionosphere(satellite))), // $ION 282
+                    // $ION 282: `x[II]`
+                    ionosphere: nonzero(self.states.value(StateKey::Ionosphere(satellite))),
                 }
             })
             .collect()
