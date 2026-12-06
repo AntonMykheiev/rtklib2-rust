@@ -19,7 +19,7 @@ use common::Largest;
 use common::{
     PosLine, RaimEpochBlock, VELOCITY_BOUND, VELOCITY_DEVIATION_BOUND, VelocityLargest,
     VelocityLine, assert_pos_line, compare_velocity_line, parse_pos_lines, print_largest,
-    read_raim_trace_extract, read_velocity_lines, testdata,
+    read_raim_trace_extract, read_velocity_lines, rounding_steps, testdata,
 };
 use rtklib2_core::Error;
 use rtklib2_core::ephemeris::Navigation;
@@ -106,6 +106,9 @@ struct Compared {
     epochs: usize,
     without_velocity: usize,
     largest: VelocityLargest,
+    /// Per axis (north, east, up): the values that rounded to 5 decimals are one print step
+    /// away from the printed C value. Information for the tester, not a rule.
+    one_step: [usize; 3],
 }
 
 /// Rules 1 and 2: the premise that the 15 fields of the velocity file equal those of the file
@@ -137,6 +140,7 @@ fn compare_velocity(
         epochs: 0,
         without_velocity: 0,
         largest: VelocityLargest::default(),
+        one_step: [0; 3],
     };
     for (index, (result, (pos, velocity))) in results.iter().zip(lines).enumerate() {
         let solution = result
@@ -149,6 +153,16 @@ fn compare_velocity(
             continue;
         };
         compared.largest.add(index, &difference);
+        // The values after rounding to 5 decimals (half away from zero; a tie is not
+        // expected): none is more than one print step from the printed value (the bound).
+        let steps = rounding_steps(solution, velocity).expect("a velocity");
+        for (axis, (count, step)) in compared.one_step.iter_mut().zip(steps).enumerate() {
+            assert!(
+                step <= 1,
+                "{name}: epoch {index}: axis {axis}: {step} print steps"
+            );
+            *count += step;
+        }
         for (axis, value) in difference.velocity.iter().enumerate() {
             assert!(
                 *value <= VELOCITY_BOUND,
@@ -168,6 +182,11 @@ fn compare_velocity(
         compared.epochs, compared.without_velocity
     );
     compared.largest.print();
+    println!(
+        "{name}: values one print step away after rounding to 5 decimals (north, east, up): \
+         {:?}",
+        compared.one_step
+    );
     assert_eq!(
         compared.without_velocity, 0,
         "{name}: C has a velocity in every epoch"

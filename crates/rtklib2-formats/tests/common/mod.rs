@@ -829,16 +829,21 @@ pub fn read_raim_trace_extract(name: &str) -> Vec<RaimEpochBlock> {
 // section 9, run `spp_vel_str1`, and section 12.
 
 /// Bound of one east, north or up component of the velocity (m/s): one print step of the
-/// `.pos` file, 1e-5 m/s (`%10.5f`), as `DEVIATION_BOUND`; 1e-9 is a float margin. The first
-/// start value was half a print step, 5e-6 m/s; it failed on the stored hour: the measured
-/// largest differences are 5.132e-6 (north, epoch 45), 4.980e-6 (east, epoch 13) and 5.047e-6
-/// m/s (up, epoch 42), so the print rounding (at most 5e-6) is not the whole difference. The
-/// cause of the rest (at most 1.3e-7 m/s) is not isolated. `untested` on other data.
+/// `.pos` file, 1e-5 m/s (`%10.5f`), as `DEVIATION_BOUND`; 1e-9 is a float margin. Half a step
+/// is not enough because of the known difference K14: the satellite velocity is a difference
+/// over 1 ms, so a last-bit difference of a satellite position is about 1000 times larger
+/// there. Measured on the stored hour (`spp_vel_str1.pos`), the largest differences are
+/// 5.132e-6 (north, epoch 45), 4.980e-6 (east, epoch 13) and 5.047e-6 m/s (up, epoch 42).
+/// Rounded to 5 decimals, 357 of the 360 values equal the printed C value and 3 are one print
+/// step away (none more); all 60 values of the RAIM run equal it. The means show no bias.
+/// Not proven directly: the satellite velocities of C are in no stored output. `untested` on
+/// other data.
 pub const VELOCITY_BOUND: f64 = 1e-5 + 1e-9;
 
 /// Start value of the bound of a standard deviation of the velocity (m/s): one print step,
 /// 1e-5 m/s (`%9.5f` and `%8.5f`), as `DEVIATION_BOUND` for the position; the margin covers
-/// the `float` storage of C (K10 extended). `untested`.
+/// the `float` storage of C (K10 extended). The measured largest difference is 5.006e-6 m/s
+/// (`sdvne`, epoch 14 of the stored hour). `untested` on other data.
 pub const VELOCITY_DEVIATION_BOUND: f64 = 1e-5 + 1e-9;
 
 /// Number of velocity columns after the 15 fields of a solution line.
@@ -991,4 +996,23 @@ impl VelocityLargest {
             );
         }
     }
+}
+
+/// Counts, for each of north, east and up, the values of a solution whose rounding to 5
+/// decimals differs from the printed C value by one print step, and the values that differ by
+/// more than one. The rounding is half away from zero, as C `%10.5f` of a double does for
+/// these sizes; a tie is not expected. `None` when the solution has no velocity. The count is
+/// information, not a rule: the rule is `VELOCITY_BOUND`.
+pub fn rounding_steps(solution: &Solution, line: &VelocityLine) -> Option<[usize; 3]> {
+    const PRINT_STEP: f64 = 1e-5;
+    let [east, north, up] = solution.velocity_enu()?;
+    let mut steps = [0; 3];
+    for (out, (got, printed)) in steps
+        .iter_mut()
+        .zip([north, east, up].iter().zip([line.vn, line.ve, line.vu]))
+    {
+        let rounded = (got * 1e5).round() / 1e5;
+        *out = ((rounded - printed).abs() / PRINT_STEP).round() as usize;
+    }
+    Some(steps)
 }
