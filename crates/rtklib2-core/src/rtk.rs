@@ -222,8 +222,8 @@ impl Rtk {
     /// the C `ns`, `age` is the time difference of rover and base in s as a 32-bit value
     /// (the C `float`), `ratio` is `None` (there is no ambiguity resolution), and
     /// `velocity` is the filter velocity (without a clock drift) with dynamics, else the
-    /// single point velocity, else `None`. The covariance is the one of the filter. `time` is the C `sol.time`: the observation time
-    /// minus the clock bias of the single point position of this call when it converged, else
+    /// single point velocity, else `None`. The covariance is the one of the filter. `time` is the
+    /// C `sol.time`: the observation time minus the clock bias of the single point position of this call when it converged, else
     /// the observation time (`src/pntpos.c:441` and `663`). `clock_bias` and `time_offsets`
     /// are those of the last single point position that converged, in this call or an earlier
     /// one (C `dtr`, `src/pntpos.c:442-448`).
