@@ -2148,23 +2148,22 @@ cause is rounding after the position is set again in every epoch (src/rtkpos.c l
 507 to 511: without dynamics every epoch starts the position with VAR_POS, 900 m2,
 line 66, and the update must bring the variance of the best axis from 900 m2 to the
 mm level; the result is a difference of numbers of size 900, so the rounding comes
-near a variance of 1e-6 m2; this reading is the planner's, not measured here). The
-break is small and is only where sdn is at the mm
-level. Measured on the stored files: lines with sdn below 0.0025 m (grep -v '^%' file |
-awk '$8<0.0025' | wc -l): multi_kin 10 of 120, multi_l3 18 of 120. Later rules (planner
-decision of 2026-12-06 on the task RR-76) use, on every line of these two runs, the
-time, Q, ns, age, ratio and the position (the position within POSITION_BOUND) as
-rules, and use their six deviations only as information. gps_kin (with dynamics):
-only its epoch 0 is a rule of the engine comparison (RR-68, test C); the rest is
-information. The runs gps_static, multi_static, gps_nodyn and the 14 other runs of
-list L are sound by (a) and (b). A deviation of a kinematic run is a rule only after
-the second gate of epic RR-62, section 8 (comment 19556). Comment 19554 measured it
-below the bound for gps_nodyn, gps_l1, gps_age, gps_outage, gps_reject, gps_gf,
-gps_mask, gps_niter and multi_dop. It is open for gps_iono, gps_iflc, gps_ztd,
-gps_ztdgrad, gps_intp and gps_baselen. The table that measures how far the
-deviations of each run move when the last bit of the input changes is in the Jira
-issue RR-76 (planner decision, comment 19554; it is a measure of the port, not of
-the C output).
+near a variance of 1e-6 m2; this reading is the planner's, not measured here). The break
+is small and is only where sdn is at the mm level. Measured on the stored files: lines
+with sdn below 0.0025 m (grep -v '^%' file | awk '$8<0.0025' | wc -l): multi_kin 10 of
+120, multi_l3 18 of 120. Later rules (planner decision of 2026-12-06 on the task RR-76)
+use, on every line of these two runs, the time, Q, ns, age, ratio and the position (the
+position within POSITION_BOUND) as rules, and use their six deviations only as
+information. gps_kin (with dynamics): only its epoch 0 is a rule of the engine
+comparison (RR-68, test C); the rest is information. The runs gps_static, multi_static,
+gps_nodyn and the 14 other runs of list L are sound by (a) and (b). A deviation of a
+kinematic run is a rule only after the second gate of epic RR-62, section 8 (comment
+19556). Comment 19554 measured it below the bound for gps_nodyn, gps_l1, gps_age,
+gps_outage, gps_reject, gps_gf, gps_mask, gps_niter and multi_dop. It is open for
+gps_iono, gps_iflc, gps_ztd, gps_ztdgrad, gps_intp and gps_baselen. The table that
+measures how far the deviations of each run move when the last bit of the input changes
+is in the Jira issue RR-76 (planner decision, comment 19554; it is a measure of the
+port, not of the C output).
 
 Size of the new data files of the task RR-63 (bytes, without commands.txt):
   testdata/rinex/30400920.05o                  74854
@@ -2349,15 +2348,14 @@ the text of satno2id (Gnn, Rnn, Enn, Jnn, Cnn, Inn; src/rtkcmn.c lines 508 to 52
         count; it is set to -minlock when a bias state starts and counts up to 0
         (lines 856, 873, 923, 2225 and 2226); pos2-arlockcnt (minlock) is 0 in all runs,
         so it is 0 in every line of the 20 runs. outc: the epoch counter of the data
-        outage of the phase bias. slipc: the count of cycle
-        slips. rejc: the count of rejected double differences of this satellite and
-        frequency (the outlier test, line 1377); the value 2 or more resets the bias
-        state in the next epoch (lines 869 to 876) and the count goes back to 0. bias:
-        the phase bias state x[IB] (cycles, or m for the ionosphere-free combination),
-        2 decimals; 0.00 when the state is not held. var: its variance P[IB,IB]
-        (cycles2 or m2), 6 decimals. icbias: the inter-channel bias of the satellite
-        (GLONASS), 5 decimals; 0.00000 in these runs. Order of the file: the epochs in
-        time order.
+        outage of the phase bias. slipc: the count of cycle slips. rejc: the count of
+        rejected double differences of this satellite and frequency (the outlier test,
+        line 1377); the value 2 or more resets the bias state in the next epoch (lines
+        869 to 876) and the count goes back to 0. bias: the phase bias state x[IB]
+        (cycles, or m for the ionosphere-free combination), 2 decimals; 0.00 when the
+        state is not held. var: its variance P[IB,IB] (cycles2 or m2), 6 decimals.
+        icbias: the inter-channel bias of the satellite (GLONASS), 5 decimals; 0.00000
+        in these runs. Order of the file: the epochs in time order.
         Epochs of Q5 (run gps_age, relpos returned at line 2034, before udstate and
         ddres). Checked on the 42 epochs and their 502 lines $SAT: vsat is 0 in every
         line (relpos clears vsat at line 2003 and ddres did not run). The lines of the
@@ -2386,24 +2384,22 @@ the text of satno2id (Gnn, Rnn, Enn, Jnn, Cnn, Inn; src/rtkcmn.c lines 508 to 52
     rtk" (line 2413) and nothing else: relpos does not run, so none of the following
     lines is in the group (no stored run has this case since task RR-76; the old run
     gps_intp with dynamics had it in its last epoch: (a), "point pos error" and this
-    message); otherwise, of
-    relpos, the messages (b) of the base ("initial base station position
-    error"), of the age ("age of differential error"), of the satellite selection ("no
-    common satellite"), then in udstate the line (c) of udpos (line 521), then in
-    udbias the messages (b) of the slip detectors in the order of the calls (doppler,
-    then for each satellite code change, LLI, GF jump; lines 819 to 832) and the lines
-    (d), then the passes of the measurement update; then the post-fit pass and the
-    messages "large residual" (valpos, line 1965). A pass is one call of ddres. Its
-    lines (e) are in the order of the C loops: the system group (GPS and SBAS,
-    GLONASS, Galileo, BeiDou, QZSS, NavIC), then the phases L1 to Lnf, then the codes
-    P1 to Pnf, and for each the satellites j in the order of the common satellite list
-    (the reference satellite i, which has the highest elevation, is first in every
-    pair "i-j"); a double difference that fails the outlier test (line 1375) writes the
+    message); otherwise, of relpos, the messages (b) of the base ("initial base station
+    position error"), of the age ("age of differential error"), of the satellite
+    selection ("no common satellite"), then in udstate the line (c) of udpos (line 521),
+    then in udbias the messages (b) of the slip detectors in the order of the calls
+    (doppler, then for each satellite code change, LLI, GF jump; lines 819 to 832) and
+    the lines (d), then the passes of the measurement update; then the post-fit pass and
+    the messages "large residual" (valpos, line 1965). A pass is one call of ddres. Its
+    lines (e) are in the order of the C loops: the system group (GPS and SBAS, GLONASS,
+    Galileo, BeiDou, QZSS, NavIC), then the phases L1 to Lnf, then the codes P1 to Pnf,
+    and for each the satellites j in the order of the common satellite list (the
+    reference satellite i, which has the highest elevation, is first in every pair
+    "i-j"); a double difference that fails the outlier test (line 1375) writes the
     message (b) "outlier rejected" and no line (e). The lines (f) of a pass stand after
     the lines (e) of that pass. A pass has no marker in the file: the passes of one
-    epoch
-    are the niter passes of the iteration loop (lines 2065 to 2113) and then the one
-    post-fit pass (lines 2115 to 2119), and a pass begins when the system group, the
+    epoch are the niter passes of the iteration loop (lines 2065 to 2113) and then the
+    one post-fit pass (lines 2115 to 2119), and a pass begins when the system group, the
     frequency and the satellite order start again. An epoch ends early when the
     iteration loop stops with a message (the messages "rover initial position error",
     "not enough double-differenced residual" and "filter error", lines 2080, 2097 and
@@ -2530,14 +2526,12 @@ the text of satno2id (Gnn, Rnn, Enn, Jnn, Cnn, Inn; src/rtkcmn.c lines 508 to 52
       health 16 (the health is data[24] of the record, src/rinex.c line 1259).
       satexclude returns 1 for a health that is not 0 (src/rtkcmn.c lines 548 to
       550) and zdres skips such a satellite (src/rtkpos.c line 1057), so E14 is in no
-      double difference ("sat=" rows of multi_kin: 0 lines) and line 2131 never
-      clears its
-      counter; it has no $SAT line either (0 lines in the 4 runs).
+      double difference ("sat=" rows of multi_kin: 0 lines) and line 2131 never clears
+      its counter; it has no $SAT line either (0 lines in the 4 runs).
       (7) At the epoch 70 the counter is 70 (it counted once in each epoch from 1)
       and, if the epoch 69 started the state (lines 919 and 920; see "Not shown"
-      below), the state is not 0: so the line is written with n=70. This is the
-      stored line (the epoch index of the
-      line was counted in all 4 runs).
+      below), the state is not 0: so the line is written with n=70. This is the stored
+      line (the epoch index of the line was counted in all 4 runs).
       (8) The lines with n=21 of satellite 73 are in the epochs 91 and 112 of all 4
       runs (counted on the extracts). The same rule gives them: the counter was set to
       0 at the line of the epoch 70 and the epoch 70 started the state again (E14 is
@@ -2559,14 +2553,14 @@ the text of satno2id (Gnn, Rnn, Enn, Jnn, Cnn, Inn; src/rtkcmn.c lines 508 to 52
       phase bias, GLONASS bias). R=<a> <b>: the variances of the two single
       differences (m2, varerr, src/rtkpos.c lines 401 to 447, called at lines 1384 to
       1391, with the half-cycle addition of lines 1393 and 1394); the first number is
-      the one of the reference satellite. icb: the inter-channel bias term of the
-      two satellites (m; 0.000 in
-      these runs, lines 1406 to 1411). lock: the lock count of the satellite j. x and
-      P: the phase bias state x[IB] and its variance P[IB,IB] of the satellite j and
-      frequency of the line (cycles and cycles2, or m and m2 for the ionosphere-free
-      combination), as the matrices that this pass gets (so the first pass of an epoch
-      has the predicted state and the last pass the updated state); the code lines (P)
-      have the state of the same frequency; both are 0.000 in the modes up to DGPS.
+      the one of the reference satellite. icb: the inter-channel bias term of the two
+      satellites (m; 0.000 in these runs, lines 1406 to 1411). lock: the lock count of
+      the satellite j. x and P: the phase bias state x[IB] and its variance P[IB,IB] of
+      the satellite j and frequency of the line (cycles and cycles2, or m and m2 for the
+      ionosphere-free combination), as the matrices that this pass gets (so the first
+      pass of an epoch has the predicted state and the last pass the updated state); the
+      code lines (P) have the state of the same frequency; both are 0.000 in the modes
+      up to DGPS.
       The time of the epoch is the one of the line (a) above.
   (f) 3 constbl : baseline len   v=<%13.3f> R=<%8.6f>
       line 1153 (only in filter C, and only with pos2-baselen above 0). v: the

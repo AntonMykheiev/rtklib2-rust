@@ -568,11 +568,13 @@ fn gps_base_file_has_the_records_of_section_13() {
 // No stored extract has this message, so the lines below are built from that format: sat 5 is
 // `%3d` = "  5", the code numbers are `%2d`, the names are `%2s`.
 
-/// The format of line 668 with two code names (satellite 5, rover, F=0, code 1 `1C` to code 20
-/// `2W`). The numbers and names are the ones of the C table `obscodes` (`src/rtkcmn.c:259-262`:
-/// index 1 is `1C`, index 20 is `2W`), so C can print this line.
+/// The format of line 668 with two code names (satellite 5, rover, F=0, code 1 `1C` to code 12
+/// `1X`). The numbers and names are the ones of the C table `obscodes` (`src/rtkcmn.c:260-261`:
+/// index 1 is `1C`, index 12 is `1X`). Both names start with `1`, so `code2freq_GPS` gives both
+/// codes the slot 0 (`src/rtkcmn.c:611-616`), and `detslp_code` (`src/rtkpos.c:659-669`) can
+/// print this line for F=0.
 const CODE_CHANGE_TWO_NAMES: &str =
-    "slip detected, code change (sat=  5 rcv=1 F=0 code= 1 1C to 20 2W)";
+    "slip detected, code change (sat=  5 rcv=1 F=0 code= 1 1C to 12 1X)";
 
 /// The same with a blank `%2s` name for the old code. C cannot print this line from line 668
 /// (the name of code 0 is blank, but line 666 and line 661 exclude code 0); it only checks that
@@ -594,8 +596,8 @@ fn code_change_message_keeps_the_two_code_names() {
             frequency: 0,
             old_code: 1,
             old_code_name: "1C".to_string(),
-            new_code: 20,
-            new_code_name: "2W".to_string(),
+            new_code: 12,
+            new_code_name: "1X".to_string(),
         }
     );
 }

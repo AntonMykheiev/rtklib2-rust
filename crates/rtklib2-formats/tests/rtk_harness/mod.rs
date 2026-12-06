@@ -14,16 +14,20 @@
 use std::collections::BTreeMap;
 
 use crate::common::{
-    PosLine, RTK_RUNS, RtkTraceEpoch, RtkTraceLine, STAT_ACCELERATION_BOUND, STAT_ANGLE_BOUND,
-    STAT_BIAS_BOUND, STAT_POSITION_BOUND, STAT_RESIDUAL_BOUND, STAT_VARIANCE_BOUND,
-    STAT_VELOCITY_BOUND, StatEpoch, TRACE_RESIDUAL_BOUND, TRACE_STATE_BOUND, TRACE_VARIANCE_BOUND,
-    conf_entries, conf_value, read_rtk_run_file, satellite_of_c_number, testdata,
+    NANO, PointErrorMessage, PosLine, RTK_RUNS, RtkMessage, RtkTraceEpoch, RtkTraceLine,
+    STAT_ACCELERATION_BOUND, STAT_ANGLE_BOUND, STAT_BIAS_BOUND, STAT_CLOCK_BOUND,
+    STAT_POSITION_BOUND, STAT_RESIDUAL_BOUND, STAT_VARIANCE_BOUND, STAT_VELOCITY_BOUND, StatEpoch,
+    TRACE_RESIDUAL_BOUND, TRACE_STATE_BOUND, TRACE_VARIANCE_BOUND, conf_entries, conf_value,
+    read_rtk_run_file, satellite_of_c_number, testdata,
 };
+use rtklib2_core::Error;
 use rtklib2_core::coord::{covariance_to_ecef, ecef_to_enu, ecef_to_geodetic, geodetic_to_ecef};
 use rtklib2_core::ephemeris::Navigation;
 use rtklib2_core::obs::ObsEpoch;
-use rtklib2_core::rtk::{DoubleDifference, DoubleDifferencePass, ResidualKind, Rtk, RtkMode};
-use rtklib2_core::sat::System;
+use rtklib2_core::rtk::{
+    DoubleDifference, DoubleDifferencePass, ResidualKind, Rtk, RtkEvent, RtkMode,
+};
+use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::spp::{Solution, SolutionStatus};
 use rtklib2_core::time::Time;
 use rtklib2_formats::pos::{PosHeader, PosWriter};
@@ -286,11 +290,41 @@ fn assert_optional(
     );
 }
 
+/// The systems of the clock values `dtr[1]` to `dtr[5]` that `$CLK` prints, in this order: the
+/// time offsets GLONASS, Galileo, BeiDou, NavIC and QZSS from GPS (C `src/pntpos.c:443-448`;
+/// the QZSS value exists only with the C flag `QZSDT`, 447-449; `QZSDT` is defined at line 34).
+const CLOCK_OFFSET_SYSTEMS: [System; 5] = [
+    System::Glonass,
+    System::Galileo,
+    System::BeiDou,
+    System::Navic,
+    System::Qzss,
+];
+
 /// The status views of `rtk` after a call that gave `solution`, against the status epoch `c`
-/// (rule R1 a to f of RR-75). The asserts are exact (`==`) for the identities of the float
-/// solution (C 2194, 2203, 501), and within the `STAT_*` bounds for the printed numbers.
-/// `$VELACC` is compared only with dynamics. Panics on a difference; `largest` gets every
-/// difference.
+/// (rule R1 a to f of RR-75, with the changes a to d of rule R3 of RR-69). The asserts are
+/// exact (`==`) for the identities of the float solution (C 2194, 2203, 501) and for the values
+/// that C prints as the constant 0.0 (bullet c), and within the `STAT_*` bounds for the other
+/// printed numbers. Panics on a difference; `largest` gets every difference.
+///
+/// Limit: with dynamics on, the velocity identity (`states.velocity` is the velocity of the
+/// solution) holds only for a solution that passed C line 2203; the `Single` solution after the age
+/// error returns at line 2034, before it, so the identity would not hold for it. No run of rule R3
+/// has dynamics on with a `Single` solution.
+///
+/// * a. Every view has `options.frequencies` entries (C 228-229 and 310). With the
+///   ionosphere-free combination C counts 1 frequency (`NF`, `src/rtkpos.c:79`); no run of
+///   this task uses it.
+/// * b. `states.position` equals `solution.position` for every solution except
+///   `SolutionStatus::Single`: C 2030-2034 returns before the state update, and 2402-2404
+///   keeps the single point solution. `$POS` is compared with `states.position` in every case
+///   (C 239-240 prints the state).
+/// * c. `$VELACC` without dynamics (C 259-264): the velocity of the solution in east, north
+///   and up, at the position of the solution, against the C velocity (`None` pairs with 0.0
+///   exactly); the three C accelerations are 0.0 exactly (C 264).
+/// * d. `$CLK` (C 267-270, `src/pntpos.c:442-448`): the clock bias of the solution in ns
+///   against `dtr[0]`, and the offsets of the systems of [`CLOCK_OFFSET_SYSTEMS`] in ns
+///   against `dtr[1]` to `dtr[5]` (0.0 for a system that the solution does not list).
 pub fn assert_status_views(
     context: &str,
     index: usize,
@@ -303,11 +337,13 @@ pub fn assert_status_views(
     let options = rtk.options();
     let states = rtk.states();
     // a: the identities of the float solution
-    assert_eq!(
-        states.position,
-        Some(solution.position),
-        "{context}epoch {index}"
-    );
+    if solution.status != SolutionStatus::Single {
+        assert_eq!(
+            states.position,
+            Some(solution.position),
+            "{context}epoch {index}"
+        );
+    }
     if options.dynamics {
         let velocity = solution.velocity.map(|v| v.ecef);
         assert_eq!(
@@ -354,11 +390,49 @@ pub fn assert_status_views(
                 assert_within(place, field, (value - wanted).abs(), bound, largest);
             }
         }
+    } else {
+        // `$VELACC` without dynamics (C 259-264)
+        let geodetic = ecef_to_geodetic(&solution.position);
+        match solution.velocity {
+            Some(velocity) => {
+                let enu = ecef_to_enu(&geodetic, &velocity.ecef);
+                for (value, wanted) in enu.iter().zip(&c.velocity) {
+                    let difference = (value - wanted).abs();
+                    assert_within(
+                        place,
+                        "$VELACC velocity",
+                        difference,
+                        STAT_VELOCITY_BOUND,
+                        largest,
+                    );
+                }
+            }
+            None => assert_eq!(c.velocity, [0.0; 3], "{context}epoch {index}: velocity"),
+        }
+        assert_eq!(
+            c.acceleration, [0.0; 3],
+            "{context}epoch {index}: acceleration"
+        ); // C 264 prints the constant 0.0
+    }
+    // `$CLK` (C 267-270)
+    let [clock, offsets @ ..] = &c.clock;
+    let bias = (solution.clock_bias * NANO - clock).abs();
+    assert_within(place, "$CLK clock", bias, STAT_CLOCK_BOUND, largest);
+    for (system, wanted) in CLOCK_OFFSET_SYSTEMS.iter().zip(offsets) {
+        let offset = solution
+            .time_offsets
+            .iter()
+            .find(|entry| entry.system == *system)
+            .map_or(0.0, |entry| entry.offset);
+        let difference = (offset * NANO - wanted).abs();
+        assert_within(place, "$CLK offset", difference, STAT_CLOCK_BOUND, largest);
     }
     // d: the list of `$SAT` (C 306-310)
     let views = rtk.satellites();
     assert!(
-        views.iter().all(|view| view.frequencies.len() == 2),
+        views
+            .iter()
+            .all(|view| view.frequencies.len() == options.frequencies),
         "{context}epoch {index}"
     );
     let listed: Vec<_> = views
@@ -553,6 +627,227 @@ pub fn assert_double_differences(
             TRACE_STATE_BOUND,
             largest,
         );
+    }
+}
+
+/// The events of one call against the message, reset and outage lines of the trace epoch `c`
+/// (rule R5 of RR-69). C side: the lines of `c.lines` that are `Message`, `PositionReset` or
+/// `OutageReset`, in file order. Port side: all `events`, in order. The counts are equal and
+/// the pairs have the same kind. The kinds with a field rule (the six that the stored runs
+/// of RR-69 have), the printed frequency being the port frequency plus 1 in each:
+///
+/// * `PointPositionFailed` with `GdopError`: the gdop with one decimal is the same text
+///   (C `src/pntpos.c:395`, `src/rtkpos.c:2375`).
+/// * `AgeOfDifferential`: the age with one decimal is the same text (C 2032).
+/// * `SlipGeometryFree`: satellite, frequency, and the jump within `TRACE_RESIDUAL_BOUND`
+///   (C 747-748).
+/// * `OutlierRejected`: both satellites, the kind (`P` is `Code`), frequency, and the
+///   residual within `TRACE_RESIDUAL_BOUND` (C 1378-1379).
+/// * `LargeResidual`: both satellites (`None` pairs with 0), the kind (`L` is `Phase`, `P`
+///   is `Code`, `C` is `BaselineLength`), frequency, the residual and sigma within
+///   `TRACE_RESIDUAL_BOUND` (C 1964-1966).
+/// * `OutageReset`: satellite, frequency and count (C 851-852).
+///
+/// Any other kind on either side panics with both items and the text "no field rule in
+/// RR-69". `largest` gets each number difference, and the absolute differences of gdop and
+/// age as information. Panics on a difference.
+pub fn assert_events(
+    context: &str,
+    index: usize,
+    events: &[RtkEvent],
+    c: &RtkTraceEpoch,
+    largest: &mut FieldLargest,
+) {
+    let lines: Vec<&RtkTraceLine> = c
+        .lines
+        .iter()
+        .filter(|line| {
+            matches!(
+                line,
+                RtkTraceLine::Message { .. }
+                    | RtkTraceLine::PositionReset { .. }
+                    | RtkTraceLine::OutageReset { .. }
+            )
+        })
+        .collect();
+    assert_eq!(
+        events.len(),
+        lines.len(),
+        "{context}epoch {index}: the number of events {events:?} against {lines:?}"
+    );
+    let place = (context, index);
+    for (event, line) in events.iter().zip(lines) {
+        let what =
+            |name: &str| format!("{context}epoch {index}: {event:?} against {line:?}: {name}");
+        // a port satellite equals the satellite of a C number
+        let same_satellite = |port: &Satellite, number: u8, name: &str| {
+            assert_eq!(Some(*port), satellite_of_c_number(number), "{}", what(name));
+        };
+        // the port frequency (from 0) plus 1 is the printed frequency
+        let same_frequency = |frequency: usize, printed: u8| {
+            assert_eq!(frequency + 1, usize::from(printed), "{}", what("frequency"));
+        };
+        let message = match line {
+            RtkTraceLine::Message { message, .. } => Some(message),
+            _ => None,
+        };
+        match (event, message, line) {
+            (
+                RtkEvent::PointPositionFailed {
+                    error: Error::BadGeometry { gdop: Some(got) },
+                },
+                Some(RtkMessage::PointPositionError(PointErrorMessage::GdopError { gdop, .. })),
+                _,
+            ) => {
+                assert_eq!(
+                    format!("{got:.1}"),
+                    format!("{gdop:.1}"),
+                    "{}",
+                    what("gdop")
+                );
+                largest.add("event gdop", index, (got - gdop).abs());
+            }
+            (
+                RtkEvent::AgeOfDifferential { age },
+                Some(RtkMessage::AgeOfDifferentialError { age: wanted }),
+                _,
+            ) => {
+                assert_eq!(
+                    format!("{age:.1}"),
+                    format!("{wanted:.1}"),
+                    "{}",
+                    what("age")
+                );
+                largest.add("event age", index, (age - wanted).abs());
+            }
+            (
+                RtkEvent::SlipGeometryFree {
+                    satellite: port_satellite,
+                    frequency,
+                    jump,
+                },
+                Some(RtkMessage::SlipGeometryFree {
+                    satellite: number,
+                    frequency: printed,
+                    jump: wanted,
+                }),
+                _,
+            ) => {
+                same_satellite(port_satellite, *number, "satellite");
+                same_frequency(*frequency, *printed);
+                let difference = (jump - wanted).abs();
+                assert_within(
+                    place,
+                    "event jump",
+                    difference,
+                    TRACE_RESIDUAL_BOUND,
+                    largest,
+                );
+            }
+            (
+                RtkEvent::OutlierRejected {
+                    reference,
+                    satellite: port_satellite,
+                    kind,
+                    frequency,
+                    residual,
+                },
+                Some(RtkMessage::OutlierRejected {
+                    reference: c_reference,
+                    satellite: number,
+                    code,
+                    frequency: printed,
+                    residual: wanted,
+                }),
+                _,
+            ) => {
+                same_satellite(reference, *c_reference, "reference");
+                same_satellite(port_satellite, *number, "satellite");
+                let wanted_kind = if *code {
+                    ResidualKind::Code
+                } else {
+                    ResidualKind::Phase
+                };
+                assert_eq!(*kind, wanted_kind, "{}", what("kind"));
+                same_frequency(*frequency, *printed);
+                let difference = (residual - wanted).abs();
+                assert_within(
+                    place,
+                    "event residual",
+                    difference,
+                    TRACE_RESIDUAL_BOUND,
+                    largest,
+                );
+            }
+            (
+                RtkEvent::LargeResidual {
+                    reference,
+                    satellite: port_satellite,
+                    kind,
+                    frequency,
+                    residual,
+                    sigma,
+                },
+                Some(RtkMessage::LargeResidual {
+                    reference: c_reference,
+                    satellite: number,
+                    kind: letter,
+                    frequency: printed,
+                    residual: wanted,
+                    sigma: wanted_sigma,
+                }),
+                _,
+            ) => {
+                let pairs = |port: &Option<_>, number: u8| match port {
+                    Some(port) => satellite_of_c_number(number) == Some(*port),
+                    None => number == 0,
+                };
+                assert!(pairs(reference, *c_reference), "{}", what("reference"));
+                assert!(pairs(port_satellite, *number), "{}", what("satellite"));
+                let wanted_kind = match letter {
+                    'L' => ResidualKind::Phase,
+                    'P' => ResidualKind::Code,
+                    'C' => ResidualKind::BaselineLength,
+                    other => panic!("{}", what(&format!("kind letter {other:?}"))),
+                };
+                assert_eq!(*kind, wanted_kind, "{}", what("kind"));
+                same_frequency(*frequency, *printed);
+                let difference = (residual - wanted).abs();
+                assert_within(
+                    place,
+                    "event residual",
+                    difference,
+                    TRACE_RESIDUAL_BOUND,
+                    largest,
+                );
+                let difference = (sigma - wanted_sigma).abs();
+                assert_within(
+                    place,
+                    "event sigma",
+                    difference,
+                    TRACE_RESIDUAL_BOUND,
+                    largest,
+                );
+            }
+            (
+                RtkEvent::OutageReset {
+                    satellite: port_satellite,
+                    frequency,
+                    count,
+                },
+                _,
+                RtkTraceLine::OutageReset {
+                    satellite: number,
+                    frequency: printed,
+                    count: wanted,
+                },
+            ) => {
+                same_satellite(port_satellite, *number, "satellite");
+                same_frequency(*frequency, *printed);
+                assert_eq!(count, wanted, "{}", what("count"));
+            }
+            _ => panic!("{}", what("no field rule in RR-69 (or the kinds differ)")),
+        }
     }
 }
 
