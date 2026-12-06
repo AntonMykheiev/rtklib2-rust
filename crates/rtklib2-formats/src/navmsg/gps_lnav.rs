@@ -1,14 +1,17 @@
 // Derived from RTKLIB-EX (commit 62d4677), Copyright (c) 2007-2020, T. Takasu. BSD 2-Clause license, see LICENSE.
 
-//! Decoder of the GPS legacy navigation message (LNAV).
+//! Decoder of the GPS and QZSS legacy navigation message (LNAV).
 //!
 //! [`GpsLnav`] keeps the last five subframes of every satellite. [`GpsLnav::push`]
 //! takes the ten data words of one subframe as a receiver delivers them and gives a
-//! [`NavEvent`] when a new ephemeris or the ionosphere parameters are complete.
+//! [`NavEvent`] when a new ephemeris or the ionosphere parameters are complete. The
+//! message of a QZSS satellite has the layout of GPS and goes through the same decoder, as in
+//! C (`decode_nav` serves both, `src/rcv/ublox.c:1217-1218`, `decode_frame_eph` has the `sys`
+//! argument, `src/rcvraw.c:1015`); the QZSS differences are in the list below.
 //!
 //! It ports these functions of the reference commit (RTKLIB-EX `62d4677`):
 //!
-//! - `decode_nav` (`src/rcv/ublox.c:892-924`): the CNAV preamble is skipped, the ten
+//! - `decode_nav` (`src/rcv/ublox.c:892-924`, GPS and QZSS): the CNAV preamble is skipped, the ten
 //!   words lose their six parity bits, the subframe id (bits 43 to 45) selects the
 //!   slot of the subframe buffer, subframe 3 starts the ephemeris decoder and
 //!   subframes 4 and 5 start the ionosphere decoder;
@@ -54,7 +57,21 @@
 //!   is an error in both (see `SfrbxDecoder`).
 //! - The UTC parameters of the ionosphere page are not read: no type of the library
 //!   holds them.
-//! - Only GPS is decoded. C also decodes QZSS with this path.
+//! - KQ1: the ionosphere and UTC values of a QZSS satellite are not given. C keeps them in
+//!   `ion_qzs` and `utc_qzs` (`src/rcv/ublox.c:881-884`), and C SPP reads `ion_qzs` only with
+//!   the option `IONOOPT_QZS` (`src/pntpos.c:225-229`), which the library does not have. A
+//!   subframe 4 or 5 of a QZSS satellite gives `None`, and its slot is cleared after the
+//!   try as C does (`src/rcv/ublox.c:918-921`).
+//! - KQ2: a QZSS message of exactly 9 words (the length 52 of the frame, L1S) is not decoded
+//!   here: `SfrbxDecoder` gives `Ok(None)`. C sends it to the SBAS decoder
+//!   (`src/rcv/ublox.c:1212-1215`, out of scope).
+//! - KQ3: the week of a QZSS record is made with the `time` argument, as for GPS; C uses the
+//!   computer clock (`src/rcvraw.c:1084`).
+//!
+//! A QZSS record has the `fit` of C `src/rcvraw.c:1053-1054`: 4 h with the fit flag 1 and 2 h
+//! with the flag 0 (GPS: 6 h and 4 h, `src/rcvraw.c:1051-1052`). The state is keyed by the PRN;
+//! the GPS PRNs 1 to 32 and the QZSS PRNs 193 to 202 do not overlap
+//! (`crates/rtklib2-core/src/sat.rs`).
 //!
 //! # Example
 //!
@@ -181,6 +198,13 @@ const FIT_SHORT_H: f64 = 4.0;
 /// Fit interval (h) of GPS when the fit flag is 1 (`src/rcvraw.c:1052`).
 const FIT_LONG_H: f64 = 6.0;
 
+/// Fit interval (h) of QZSS when the fit flag is 0 (C: `getbitu(buff,i,1)?4:2`,
+/// `src/rcvraw.c:1054`).
+const QZSS_FIT_SHORT_H: f64 = 2.0;
+
+/// Fit interval (h) of QZSS when the fit flag is 1 (`src/rcvraw.c:1054`).
+const QZSS_FIT_LONG_H: f64 = 4.0;
+
 /// The page of subframe 4 or 5 with the ionosphere parameters: SV id 56 (C:
 /// `getbitu(buff,50,6)!=56`, `src/rcvraw.c:1223`).
 const ION_PAGE_SV_ID: u32 = 56;
@@ -262,7 +286,7 @@ fn read_how(cursor: &mut Cursor<'_>) -> Option<(f64, u32)> {
 
 /// Decodes the ephemeris of `satellite` from the subframes 1 to 3.
 ///
-/// C: `decode_frame_eph`, `src/rcvraw.c:1015-1093`, for GPS. Gives `None` when the
+/// C: `decode_frame_eph`, `src/rcvraw.c:1015-1093`, for GPS and QZSS. Gives `None` when the
 /// subframe ids of the slots are not 1, 2 and 3, or when the IODE of subframe 2, the
 /// IODE of subframe 3 and the low eight bits of the IODC are not equal (C: `return
 /// 0`, `src/rcvraw.c:1074-1083`). `time` resolves the 10-bit week number, see the
@@ -298,10 +322,12 @@ fn decode_ephemeris(subframes: &Subframes, satellite: Satellite, time: Time) -> 
     let cus = f64::from(c.signed(16)?) * P2_29;
     let sqrt_a = f64::from(c.unsigned(32)?) * P2_19;
     let toes = f64::from(c.unsigned(16)?) * TOC_TOE_UNIT;
-    let fit = if c.unsigned(1)? == 1 {
-        FIT_LONG_H
-    } else {
-        FIT_SHORT_H
+    let fit_flag = c.unsigned(1)? == 1;
+    let fit = match (satellite.system(), fit_flag) {
+        (System::Qzss, true) => QZSS_FIT_LONG_H,
+        (System::Qzss, false) => QZSS_FIT_SHORT_H,
+        (_, true) => FIT_LONG_H,
+        (_, false) => FIT_SHORT_H,
     };
 
     // Subframe 3 (`src/rcvraw.c:1056-1067`).
@@ -401,8 +427,9 @@ fn decode_klobuchar(subframes: &Subframes) -> Option<Klobuchar> {
     None
 }
 
-/// Decoder state of the GPS LNAV message: the subframe buffer and the last
-/// ephemeris of every satellite.
+/// Decoder state of the GPS and QZSS LNAV message: the subframe buffer and the last
+/// ephemeris of every satellite. The state is keyed by the PRN; the PRNs of GPS and of QZSS do
+/// not overlap, so one decoder serves both.
 #[derive(Clone, Debug, Default)]
 pub struct GpsLnav {
     /// C: `raw->subfrm`, indexed here by the PRN.
@@ -417,7 +444,8 @@ impl GpsLnav {
         GpsLnav::default()
     }
 
-    /// Takes the ten words of one subframe of `satellite`.
+    /// Takes the ten words of one subframe of `satellite` (GPS or QZSS; a satellite of another
+    /// system gives `None`).
     ///
     /// Each word is a 32-bit value that holds the 24 data bits and the six parity bits
     /// of the message word in its low 30 bits, as UBX-RXM-SFRBX delivers it. C:
@@ -435,7 +463,8 @@ impl GpsLnav {
     /// - Subframe 4 or 5 starts the ionosphere decoder: the result is a
     ///   [`NavEvent::Klobuchar`] when a slot holds the page with SV id 56. The slot of
     ///   the subframe that came in is cleared after the try, with or without a result
-    ///   (`src/rcv/ublox.c:918-921`).
+    ///   (`src/rcv/ublox.c:918-921`). A QZSS satellite gives `None` and its slot is cleared
+    ///   (KQ1).
     ///
     /// `time` resolves the 10-bit week number, see the module documentation.
     pub fn push(
@@ -444,7 +473,7 @@ impl GpsLnav {
         words: &[u32; WORDS_PER_SUBFRAME],
         time: Time,
     ) -> Option<NavEvent> {
-        if satellite.system() != System::Gps {
+        if satellite.system() != System::Gps && satellite.system() != System::Qzss {
             return None;
         }
         if words[0] >> PREAMBLE_SHIFT == PREAMBLE_CNAV {
@@ -484,7 +513,12 @@ impl GpsLnav {
             return Some(NavEvent::Ephemeris(eph));
         }
         if id == SUBFRAME_ID_ION_A || id == SUBFRAME_ID_ION_B {
-            let klobuchar = decode_klobuchar(buffer);
+            // KQ1: no ionosphere values of QZSS; the slot is cleared as C does.
+            let klobuchar = if satellite.system() == System::Gps {
+                decode_klobuchar(buffer)
+            } else {
+                None
+            };
             buffer[slot..slot + SUBFRAME_BYTES].fill(0);
             return klobuchar.map(NavEvent::Klobuchar);
         }
@@ -1243,12 +1277,94 @@ pub(crate) mod tests {
         }
     }
 
-    /// The decoder takes only GPS satellites.
+    /// The decoder takes only GPS and QZSS satellites: a Galileo and a BeiDou satellite give
+    /// nothing, also for subframe 3.
     #[test]
     fn other_systems_are_ignored() {
         let p = params();
         let mut d = GpsLnav::new();
-        let sat = Satellite::new(System::Qzss, 193).unwrap();
-        assert!(d.push(sat, &p.sf1(), now()).is_none());
+        for system in [System::Galileo, System::BeiDou] {
+            let sat = Satellite::new(system, 5).unwrap();
+            for words in [p.sf1(), p.sf2(), p.sf3()] {
+                assert!(d.push(sat, &words, now()).is_none());
+            }
+        }
+        // nothing was stored for the PRN 5 of GPS either
+        assert!(d.push(gps(5), &p.sf3(), now()).is_none());
+    }
+
+    fn qzss(prn: u8) -> Satellite {
+        Satellite::new(System::Qzss, prn).unwrap()
+    }
+
+    fn push_all_qzss(decoder: &mut GpsLnav, prn: u8, p: &Params) -> Option<NavEvent> {
+        assert!(decoder.push(qzss(prn), &p.sf1(), now()).is_none());
+        assert!(decoder.push(qzss(prn), &p.sf2(), now()).is_none());
+        decoder.push(qzss(prn), &p.sf3(), now())
+    }
+
+    /// Outcome rule A9: the subframes of the GPS tests, pushed for the QZSS satellite 193, give
+    /// every field as for GPS (the same layout, `src/rcvraw.c:1015-1093` for both) except `fit`:
+    /// 4 h with the fit flag 1 and 2 h with the flag 0 (C `getbitu(buff,i,1)?4:2`,
+    /// `src/rcvraw.c:1053-1054`; GPS 6 h and 4 h). `assert_fields` checks all other values
+    /// against the integers.
+    #[test]
+    fn qzss_gives_the_fields_of_gps_and_its_own_fit() {
+        for (fit_flag, fit) in [(1, 4.0), (0, 2.0)] {
+            let p = Params {
+                fit_flag,
+                ..params()
+            };
+            let eph = ephemeris(push_all_qzss(&mut GpsLnav::new(), 193, &p));
+            assert_eq!(eph.satellite, qzss(193));
+            assert_eq!(eph.fit, fit);
+            let mut as_gps = eph.clone();
+            as_gps.fit = if fit_flag == 1 { 6.0 } else { 4.0 };
+            assert_fields(&as_gps, &p, 2447);
+        }
+        // The GPS tests keep their values: 6 h and 4 h.
+        let eph = ephemeris(push_all(&mut GpsLnav::new(), 5, &params()));
+        assert_eq!(eph.fit, 6.0);
+        let p = Params {
+            fit_flag: 0,
+            ..params()
+        };
+        assert_eq!(ephemeris(push_all(&mut GpsLnav::new(), 5, &p)).fit, 4.0);
+    }
+
+    /// Outcome rule A9: a QZSS ionosphere page gives `None` (KQ1) and its slot is cleared (C
+    /// `src/rcv/ublox.c:918-921`, as `the_slot_is_cleared_after_the_try`), also the page that
+    /// GPS would decode (subframe 4, data id 2, SV id 56). The page of GPS gives the values.
+    #[test]
+    fn a_qzss_ionosphere_page_gives_none_and_clears_its_slot() {
+        let mut d = GpsLnav::new();
+        for id in [4, 5] {
+            let page = ion_page(id, 2, 56, ALPHA, BETA);
+            assert!(d.push(qzss(193), &page, now()).is_none());
+            let slot = usize::try_from(id - 1).unwrap() * 30;
+            assert!(
+                d.subframes[&193][slot..slot + 30]
+                    .iter()
+                    .all(|byte| *byte == 0)
+            );
+            assert!(d.push(gps(5), &page, now()).is_some());
+        }
+    }
+
+    /// A GPS and a QZSS satellite pushed in turn keep their own subframes and last record:
+    /// each gives its event once, and the same words again give nothing for each.
+    #[test]
+    fn gps_and_qzss_keep_their_own_state() {
+        let p = params();
+        let mut d = GpsLnav::new();
+        for words in [p.sf1(), p.sf2()] {
+            assert!(d.push(gps(5), &words, now()).is_none());
+            assert!(d.push(qzss(193), &words, now()).is_none());
+        }
+        let first = ephemeris(d.push(gps(5), &p.sf3(), now()));
+        let second = ephemeris(d.push(qzss(193), &p.sf3(), now()));
+        assert_eq!((first.satellite, second.satellite), (gps(5), qzss(193)));
+        assert!(d.push(gps(5), &p.sf3(), now()).is_none());
+        assert!(d.push(qzss(193), &p.sf3(), now()).is_none());
     }
 }
