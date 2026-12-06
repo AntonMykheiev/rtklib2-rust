@@ -489,4 +489,16 @@ mod tests {
         assert_eq!(invert(2, &[1.0; 5]), None);
         assert_eq!(invert(3, &[]), None);
     }
+
+    #[test]
+    fn invert_gives_a_result_of_the_exact_capacity() {
+        // Rule 9 (b): the buffer of the inverse has the capacity of its length.
+        let n = 36;
+        let identity: Vec<f64> = (0..n * n)
+            .map(|k| if k / n == k % n { 1.0 } else { 0.0 })
+            .collect();
+        let inverse = invert(n, &identity).unwrap();
+        assert_eq!(inverse.len(), 1296);
+        assert_eq!(inverse.capacity(), 1296);
+    }
 }

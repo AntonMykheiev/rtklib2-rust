@@ -50,10 +50,13 @@ struct Matrix {
 impl Matrix {
     /// A matrix with the element `(i, j)` from `element`, written column by column.
     fn from_fn(rows: usize, cols: usize, element: impl Fn(usize, usize) -> f64) -> Matrix {
-        let element = &element;
-        let data = (0..cols)
-            .flat_map(|j| (0..rows).map(move |i| element(i, j)))
-            .collect();
+        // `with_capacity` and `push` give the capacity `rows * cols`, no more
+        let mut data = Vec::with_capacity(rows * cols);
+        for j in 0..cols {
+            for i in 0..rows {
+                data.push(element(i, j));
+            }
+        }
         Matrix { rows, data }
     }
 
@@ -100,7 +103,7 @@ pub(crate) fn update(states: &mut States, rows: &[Measurement], r: &[f64]) -> Re
     }
     let keys = states.filter_keys();
     let n = keys.len();
-    let x: Vec<f64> = keys.iter().map(|key| states.value(*key)).collect();
+    let x = Matrix::from_fn(n, 1, |i, _| states.value(keys[i]));
     let p = Matrix::from_fn(n, n, |i, j| states.covariance(keys[i], keys[j]));
     // C `H_[i+j*k]=H[ix[i]+j*n]`: the coefficients of the used states
     let h = Matrix::from_fn(n, m, |i, j| {
@@ -115,23 +118,21 @@ pub(crate) fn update(states: &mut States, rows: &[Measurement], r: &[f64]) -> Re
     let f = Matrix::from_fn(n, m, |i, j| dot(n, |t| p.get(i, t), |t| h.get(t, j)));
     // Q=R, then Q+=H'*F, `matmulp("TN",m,m,n,H,F,Q)`, lines 1466 and 1469. Q is made row
     // after row: the layout that `invert_finite` takes, with the element (i, j) at i*m+j.
-    let q: Vec<f64> = (0..m)
-        .flat_map(|i| (0..m).map(move |j| (i, j)))
-        .map(|(i, j)| r[i + j * m] + dot(n, |t| h.get(t, i), |t| f.get(t, j)))
-        .collect();
+    // The builder puts the call `(j, i)` at `j + i * m` and calls it with `i` outer.
+    let q = Matrix::from_fn(m, m, |j, i| {
+        r[i + j * m] + dot(n, |t| h.get(t, i), |t| f.get(t, j))
+    });
     // `matinv(Q,m)`, line 1470; the inverse has the layout of its input
-    let inverse = invert_finite(m, &q).ok_or(Error::SingularMatrix)?;
+    let inverse = invert_finite(m, &q.data).ok_or(Error::SingularMatrix)?;
     drop(q);
     // K=F*Q, `matmul("NN",n,m,m,F,Q,K)`, line 1471
     let k = Matrix::from_fn(n, m, |i, j| dot(m, |t| f.get(i, t), |t| inverse[t * m + j]));
     drop(f);
     drop(inverse);
     // xp=x+K*v, `matmulp("NN",n,1,m,K,v,xp)`, lines 1467 and 1472
-    let x_new: Vec<f64> = x
-        .iter()
-        .enumerate()
-        .map(|(i, xi)| xi + dot(m, |t| k.get(i, t), |t| rows[t].v))
-        .collect();
+    let x_new = Matrix::from_fn(n, 1, |i, _| {
+        x.get(i, 0) + dot(m, |t| k.get(i, t), |t| rows[t].v)
+    });
     drop(x);
     // I=I-K*H', `matmulm("NT",n,n,m,K,H,I)`, line 1473
     let identity_minus = Matrix::from_fn(n, n, |i, j| {
@@ -145,8 +146,9 @@ pub(crate) fn update(states: &mut States, rows: &[Measurement], r: &[f64]) -> Re
         dot(n, |t| identity_minus.get(i, t), |t| p.get(t, j))
     });
     drop(identity_minus);
+    drop(p);
     // copy back, lines 1497-1500
-    for (key, value) in keys.iter().zip(&x_new) {
+    for (key, value) in keys.iter().zip(&x_new.data) {
         states.set_value(*key, *value);
     }
     for (j, b) in keys.iter().enumerate() {
@@ -310,5 +312,19 @@ mod tests {
         s.init(key(0), 1.0, 4.0);
         update(&mut s, &[row(2.0, &[(key(0), 5.0), (key(0), 1.0)])], &[4.0]).unwrap();
         assert_eq!((s.value(key(0)), s.variance(key(0))), (2.0, 2.0));
+    }
+
+    #[test]
+    fn the_buffers_have_the_exact_capacity() {
+        // Rule 9 (b): each buffer of `update` has the capacity of its length, and the
+        // builder writes column by column.
+        for (rows, cols) in [(29, 29), (29, 36), (36, 36), (3, 1)] {
+            let matrix = Matrix::from_fn(rows, cols, |i, j| (i + j * rows) as f64);
+            assert_eq!(matrix.data.len(), rows * cols);
+            assert_eq!(matrix.data.capacity(), rows * cols);
+            for (k, value) in matrix.data.iter().enumerate() {
+                assert_eq!(*value, k as f64);
+            }
+        }
     }
 }
