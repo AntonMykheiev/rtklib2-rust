@@ -43,8 +43,6 @@ pub(crate) enum StateKey {
 /// The states in use with their values and covariance (C `rtk->x`, `rtk->P`). A key is held
 /// from [`States::init`] until C removes it (`initx(rtk, 0.0, 0.0, i)`); a key that is not
 /// held has the value 0.0, as in C, and may have a kept variance.
-// Used first by RR-66, RR-67 and RR-68; the allow goes when all items are used.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct States {
     keys: Vec<StateKey>,           // the held keys in key order
@@ -239,8 +237,6 @@ impl States {
 /// saved loss of lock indicator of the rover is in the bits 7-6 of `slip` and the one of the
 /// base in the bits 5-4: C `getbitu` and `setbitu` count from the most significant bit
 /// (`src/rtkcmn.c:848-877`).
-// Used first by RR-66, RR-67 and RR-68; the allow goes when all fields are used.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SatTrack {
     pub(crate) system: System,                                   // C `sys`
@@ -296,8 +292,6 @@ impl SatTrack {
 /// and sets the lock count to `-minlock` once the counter is above `maxout`
 /// (`src/rtkpos.c:842-858`), so the counters of a satellite that never had a bias state
 /// follow from the number of calls; [`Tracks::track_mut`] makes a missing track so.
-// Used first by RR-66, RR-67 and RR-68; the allow goes when all items are used.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Tracks {
     tracks: BTreeMap<Satellite, SatTrack>,
@@ -363,8 +357,6 @@ impl Tracks {
 
 /// One observation record in the C slot layout (C `obsd_t`, `src/rtklib.h:588-603`). A value
 /// that C stores as 0.0 when missing is `None`.
-// Used first by RR-66 and RR-67 (tests) and RR-68 (the engine).
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ObsRecord {
     pub(crate) satellite: Satellite,                        // C `sat`
