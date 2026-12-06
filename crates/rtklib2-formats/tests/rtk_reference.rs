@@ -659,14 +659,15 @@ fn rtk_gps_niter_agrees_with_the_c_program() {
 /// Test C. Source: the 120 lines of the stored `rtk_gps_kin.pos` (kinematic, dynamics on), and the
 /// first epoch of `rtk_gps_kin.pos.stat` and of `rtk_gps_kin_trace.txt`. Rules: epoch 0 is `Ok` and
 /// its line passes the checks of `check_pair_run` with `DEVIATION_BOUND`; at epoch 0 (rule R6 of
-/// RR-69) the views agree with the first status epoch (`assert_status_views`), the 48 double
-/// differences (24 of `Iteration(0)`, 24 of `PostFit`) agree with the `3 sat=` lines of epoch 0
-/// (`assert_double_differences`), and the engine has no event, as the trace has no message line
-/// (`assert_events`). Why only epoch 0: with dynamics on and 30 s between the epochs the C filter
-/// of this run is ill-conditioned (condition number 2e13 at epoch 2), 69 of its 120 lines print a
-/// deviation 0.0000 (a negative variance), and a last bit of the input changes the later epochs.
-/// Information (printed, not asserted): the number of `Ok` and `Err` epochs with the kinds of
-/// error, the first epoch with a value outside the bounds, the largest difference of each column
+/// RR-69) the solution pairs with the first status epoch (`assert_status_pairing`: week, time of
+/// week within `TIME_BOUND`, status) and the views agree with it (`assert_status_views`), the 48
+/// double differences (24 of `Iteration(0)`, 24 of `PostFit`) agree with the `3 sat=` lines of
+/// epoch 0 (`assert_double_differences`), and the engine has no event, as the trace has no message
+/// line (`assert_events`). Why only epoch 0: with dynamics on and 30 s between the epochs the C
+/// filter of this run is ill-conditioned (condition number 2e13 at epoch 2), 69 of its 120 lines
+/// print a deviation 0.0000 (a negative variance), and a last bit of the input changes the later
+/// epochs. Information (printed, not asserted): the number of `Ok` and `Err` epochs with the kinds
+/// of error, the first epoch with a value outside the bounds, the largest difference of each column
 /// over the `Ok` epochs 1 to 119 with its epoch, and the event counts.
 #[test]
 fn rtk_gps_kin_agrees_at_the_first_epoch() {
@@ -771,10 +772,10 @@ fn engine_spp(options: &RtkOptions, rover: &ObsEpoch, run: &RtkRun) -> Result<So
     Spp::new(spp).solve(rover, &run.nav)
 }
 
-/// The pairing of a solution with a status epoch: C prints `time2gpst(rtk->sol.time)` with
-/// `%.3f` (C 230, 239) and the status of the solution (C 219). The week and the status are
-/// equal, and the time of week is within `TIME_BOUND` (information: `largest` gets it as
-/// `$POS time`). Panics on a difference.
+/// The pairing of a solution with a status epoch: C prints `time2gpst(rtk->sol.time)` with `%.3f`
+/// (C 230, 239) and the status of the solution (C 240), and writes no status epoch for the status
+/// `SOLQ_NONE` (C 219). The week and the status are equal, and the time of week is within
+/// `TIME_BOUND` (information: `largest` gets it as `$POS time`). Panics on a difference.
 fn assert_status_pairing(
     name: &str,
     index: usize,
@@ -790,7 +791,7 @@ fn assert_status_pairing(
         difference <= TIME_BOUND,
         "{name}: epoch {index}: time {difference}"
     );
-    assert_eq!(c.stat, solution.status.q(), "{name}: epoch {index}: stat"); // C 219
+    assert_eq!(c.stat, solution.status.q(), "{name}: epoch {index}: stat"); // C 240
 }
 
 /// The runs of test T1 with their count of status epochs (`$POS` lines of `rtk_<run>.pos.stat`,
@@ -809,15 +810,15 @@ const STATUS_RUNS: [(&str, usize, usize, usize, usize); 9] = [
     ("gps_niter", 115, 0, 0, 0),
 ];
 
-/// Test T1, rule R1 (RR-75) and rule R3 (RR-69): the views of the engine against the status file
-/// of the nine sound runs of [`STATUS_RUNS`] (`gps_static` and `gps_nodyn` as in RR-75; for every
-/// run the status epochs are the `Ok` epochs, in order). Source of the expected values: the
-/// stored `rtk_<run>.pos.stat` (C `rtkoutstat`, `src/rtkpos.c:217-323`), the identities of C
-/// 501, 2194 and 2203, and the bounds of `tests/common/mod.rs` (one print step of each C
-/// format). The fields are those of `assert_status_views`. The test also asserts the counts of
+/// Test T1, rule R1 (RR-75) and rule R3 (RR-69): the views of the engine against the status file of
+/// the nine sound runs of [`STATUS_RUNS`] (`gps_static` and `gps_nodyn` as in RR-75; for every run
+/// the status epochs are the `Ok` epochs, in order). Source of the expected values: the stored
+/// `rtk_<run>.pos.stat` (C `rtkoutstat`, `src/rtkpos.c:217-323`), the identities of C 501, 2194 and
+/// 2203, and the bounds of `tests/common/mod.rs` (one print step of each C format). The fields are
+/// those of `assert_status_pairing` and `assert_status_views`. The test also asserts the counts of
 /// [`STATUS_RUNS`], so that the comparison is not empty for the target cases: `gps_age` has 42
-/// `Single` solutions and `gps_reject` has 78 `Dgps` solutions and 764 `$SAT` entries with a
-/// reject count of 2 or more. Information: the largest difference of each field with its epoch.
+/// `Single` solutions and `gps_reject` has 78 `Dgps` solutions and 764 `$SAT` entries with a reject
+/// count of 2 or more. Information: the largest difference of each field with its epoch.
 #[test]
 fn rtk_views_agree_with_the_c_status_file() {
     for (name, epochs, singles, dgps, rejects) in STATUS_RUNS {
@@ -935,11 +936,11 @@ const EVENT_TOTALS: [(&str, [usize; 7]); 9] = [
 
 /// Test T10, rule R5 (RR-69): the events of every call (`Ok` or `Err`) of the nine sound runs
 /// (helper `run_engine`) against the message, reset and udbias lines of the same epoch of the
-/// stored trace extract (helper `assert_events`: kind, order, satellites, frequency, numbers),
-/// and the totals of each run equal [`EVENT_TOTALS`]. The totals follow from the per-epoch
-/// pairs; they show that each kind is in the compared data. Source: the stored
-/// `rtk_<run>_trace.txt` and `commands.txt`, section 14. Information: the largest difference
-/// of each field.
+/// stored trace extract (helper `assert_events`: kind, order, satellites, frequency, numbers), and
+/// the totals of each run equal [`EVENT_TOTALS`]. The totals follow from the per-epoch pairs; they
+/// show that each kind except the position reset (0 in the nine runs) is in the compared data.
+/// Source: the stored `rtk_<run>_trace.txt` and `commands.txt`, section 14. Information: the
+/// largest difference of each field.
 #[test]
 fn rtk_events_agree_with_the_c_trace_messages() {
     for (name, expected) in EVENT_TOTALS {

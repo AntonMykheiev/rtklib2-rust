@@ -308,9 +308,9 @@ const CLOCK_OFFSET_SYSTEMS: [System; 5] = [
 /// printed numbers. Panics on a difference; `largest` gets every difference.
 ///
 /// Limit: with dynamics on, the velocity identity (`states.velocity` is the velocity of the
-/// solution) holds only for a solution that passed C line 2203; a `Single` solution returned at
-/// line 2034 before it, so the identity would not hold for it. No run of rule R3 has dynamics on
-/// with a `Single` solution.
+/// solution) holds only for a solution that passed C line 2203; the `Single` solution after the age
+/// error returns at line 2034, before it, so the identity would not hold for it. No run of rule R3
+/// has dynamics on with a `Single` solution.
 ///
 /// * a. Every view has `options.frequencies` entries (C 228-229 and 310). With the
 ///   ionosphere-free combination C counts 1 frequency (`NF`, `src/rtkpos.c:79`); no run of
