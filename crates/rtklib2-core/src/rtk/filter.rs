@@ -9,7 +9,7 @@
 //! the same order.
 //!
 //! Every sum has the loop order of the C functions `matmul`, `matmulp` and `matmulm`
-//! (`src/rtkcmn.c:1203-1330`): the sum starts at 0.0, the inner index runs up, and the
+//! (`src/rtkcmn.c:1203-1334`): the sum starts at 0.0, the inner index runs up, and the
 //! result is then stored, added to or subtracted from the target. A term whose factor is
 //! exactly 0.0 is skipped: for a finite other factor it is 0.0 and does not change a sum
 //! that starts at 0.0.
