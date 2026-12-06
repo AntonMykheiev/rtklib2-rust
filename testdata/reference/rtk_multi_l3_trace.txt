@@ -39,9 +39,9 @@
 2 00:16:00.00: slip detected forward (sat=18 rcv=2 F=1 LLI=1)
 2 00:16:00.00: slip detected forward (sat=28 rcv=2 F=1 LLI=1)
 2 00:16:00.00: slip detected forward (sat=98 rcv=2 F=1 LLI=1)
-2 00:16:00.00: large residual (sat=25-13 L2 v=-0.226 sig=0.009)
+2 00:16:00.00: large residual (sat=25-13 L2 v=-0.225 sig=0.009)
 2 00:16:00.00: large residual (sat=25-18 L2 v=-0.240 sig=0.016)
-2 00:16:00.00: large residual (sat=25-28 L2 v= 0.217 sig=0.017)
+2 00:16:00.00: large residual (sat=25-28 L2 v= 0.211 sig=0.017)
 3 rtkpos  : time=2026/10/27 00:16:30.000 n=94
 2 00:16:30.00: slip detected GF jump (sat=13 L1-L2 dGF=0.051)
 2 00:16:30.00: slip detected GF jump (sat=13 L1-L3 dGF=-0.194)

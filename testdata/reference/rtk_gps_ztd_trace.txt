@@ -2,7 +2,6 @@
 3 rtkpos  : time=2005/04/02 00:00:30.000 n=17
 3 rtkpos  : time=2005/04/02 00:01:00.000 n=17
 3 rtkpos  : time=2005/04/02 00:01:30.000 n=17
-2 reset rtk position due to large variance: var=9466.793
 3 rtkpos  : time=2005/04/02 00:02:00.000 n=17
 3 rtkpos  : time=2005/04/02 00:02:30.000 n=17
 3 rtkpos  : time=2005/04/02 00:03:00.000 n=17
