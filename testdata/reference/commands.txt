@@ -2357,9 +2357,8 @@ the text of satno2id (Gnn, Rnn, Enn, Jnn, Cnn, Inn; src/rtkcmn.c lines 508 to 52
     pair "i-j"); a double difference that fails the outlier test (line 1375) writes the
     message (b) "outlier rejected" and no line (e). The lines (f) of a pass stand after
     the lines (e) of that pass. A pass has no marker in the file: the passes of one
-    epoch
-    are the niter passes of the iteration loop (lines 2065 to 2113) and then the one
-    post-fit pass (lines 2115 to 2119), and a pass begins when the system group, the
+    epoch are the niter passes of the iteration loop (lines 2065 to 2113) and then the
+    one post-fit pass (lines 2115 to 2119), and a pass begins when the system group, the
     frequency and the satellite order start again. An epoch ends early when the
     iteration loop stops with a message (the messages "rover initial position error",
     "not enough double-differenced residual" and "filter error", lines 2080, 2097 and
@@ -2486,9 +2485,8 @@ the text of satno2id (Gnn, Rnn, Enn, Jnn, Cnn, Inn; src/rtkcmn.c lines 508 to 52
       health 16 (the health is data[24] of the record, src/rinex.c line 1259).
       satexclude returns 1 for a health that is not 0 (src/rtkcmn.c lines 548 to
       550) and zdres skips such a satellite (src/rtkpos.c line 1057), so E14 is in no
-      double difference ("sat=" rows of multi_kin: 0 lines) and line 2131 never
-      clears its
-      counter; it has no $SAT line either (0 lines in the 4 runs).
+      double difference ("sat=" rows of multi_kin: 0 lines) and line 2131 never clears
+      its counter; it has no $SAT line either (0 lines in the 4 runs).
       (7) At the epoch 70 the counter is 70 (it counted once in each epoch from 1)
       and, if the epoch 69 started the state (lines 919 and 920; see "Not shown"
       below), the state is not 0: so the line is written with n=70. This is the
