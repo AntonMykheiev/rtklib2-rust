@@ -997,10 +997,10 @@ impl Spp {
     /// * K13: in a RAIM trial with two records of one satellite side by side, C also reads
     ///   the slot of the second record for `nvsat`, the rms, the GDOP and the velocity
     ///   (`estvel` takes `vsat` and `azel` of the kept trial, `src/pntpos.c:523-528`).
-    ///   `rescode` does not write that slot (`src/pntpos.c:300-305`), so `vsat_e` and `resp_e` hold the values of
-    ///   an earlier trial or were never set (`src/pntpos.c:487`, `506-510`), and `azel_e` holds
-    ///   zero or the values of an earlier trial (`src/pntpos.c:486`, `387-393`). This function
-    ///   uses only the rows of the trial.
+    ///   `rescode` does not write that slot (`src/pntpos.c:300-305`), so `vsat_e` and `resp_e`
+    ///   hold the values of an earlier trial or were never set (`src/pntpos.c:487`,
+    ///   `506-510`), and `azel_e` holds zero or the values of an earlier trial (`src/pntpos.c:486`,
+    ///   `387-393`). This function uses only the rows of the trial.
     ///
     /// The satellites are taken in the order of `epoch.satellites`. C sorts the
     /// observations by time and satellite and removes duplicates before `pntpos`
