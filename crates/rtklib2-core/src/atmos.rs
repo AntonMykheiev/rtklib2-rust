@@ -837,11 +837,16 @@ mod tests {
     /// This proves the formula, not the bits.
     #[test]
     fn ionospheric_mapping_follows_the_single_layer_formula() {
-        for (height, elevation) in [(0.0, 0.0), (100.0, 30.0 * D2R), (-50.0, 0.25), (1000.0, 1.2)] {
+        for (height, elevation) in [
+            (0.0, 0.0),
+            (100.0, 30.0 * D2R),
+            (-50.0, 0.25),
+            (1000.0, 1.2),
+        ] {
             let pos = [35.0 * D2R, 135.0 * D2R, height];
             let r = (RE_WGS84 + height) / (RE_WGS84 + HION);
-            let s = r * elevation.cos();
-            let want = 1.0 / (1.0 - s * s).sqrt();
+            let s = r * math::cos(elevation);
+            let want = 1.0 / math::sqrt(1.0 - s * s);
             let got = ionospheric_mapping(&pos, elevation);
             assert!(
                 (got - want).abs() <= 1e-12 * want.abs(),
