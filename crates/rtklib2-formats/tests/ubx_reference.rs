@@ -64,7 +64,7 @@ fn counts_per_system(
 }
 
 /// Rule R4: the block of the data set passes the rules P1 to P11 with the table, it
-/// lists the 9 files of section 10 of `testdata/reference/commands.txt`, and each file
+/// lists the 12 files of section 10 of `testdata/reference/commands.txt`, and each file
 /// is in the local folder with the size of its line. The SHA-256 values are checked by
 /// the tester, not by a test.
 ///
@@ -1016,11 +1016,11 @@ fn local_qzss_records() {
     }
 }
 
-/// What differs between the runs 3, 4 and 5 of section 10 of
+/// What differs between the runs 3, 4, 5, 7 and 8 of section 10 of
 /// `testdata/reference/commands.txt` in the record and in the files: the place of the run in
 /// the counts N01 (the 2.11 file is the first value, the 3.04 file the second), N11 and N12
 /// (one value for each run, in the order of the runs), the id of the count of the solutions
-/// of each Q (N13, N14, N15), and the name of the solution file.
+/// of each Q (N13 to N15, N17, N18), and the name of the solution file.
 struct SppRunRecord {
     /// The place in N01 of the observation file that the run reads.
     epochs_at: usize,
@@ -1057,7 +1057,7 @@ const RUN_5: SppRunRecord = SppRunRecord {
 };
 
 /// The counts of a run from the record: N01 (epochs of the file), N11 (solutions), N12
-/// (epochs without a solution) and the count of the solutions of each Q (N13, N14 or N15);
+/// (epochs without a solution) and the count of the solutions of each Q (N13 to N15, N17 or N18);
 /// each id has the length of its entry in `ZEDF9P_20261205_COUNTS`.
 fn spp_counts(record: &LocalRecord, run: &SppRunRecord) -> SppCounts {
     let per_q = record.count(run.per_q_id);
@@ -1343,11 +1343,11 @@ fn local_observations_304() {
     }
 }
 
-/// Rules M0 to M5 (RR-35, RR-77, Link C): the SPP engine with `systems`, on the 3.04
-/// observation file of run 2 and the navigation file `nav_run` (run 2, 3.04, or run 6, 3.05)
-/// read by the library, against the `.pos` file and the counts of `run` (4, 5, 7 or 8).
-/// The pattern is `local_spp_rinex`. `shown` lists the systems that the solutions must use
-/// (M4). M5A and M5 run only for the 3.05 file; the reader sets the code selection.
+/// Rules M0 to M5 (RR-35, RR-77, Link C): the SPP engine with `systems`, on the 3.04 observation
+/// file of run 2 and the navigation file `nav_run` (run 2, 3.04, or run 6, 3.05), against the
+/// `.pos` file and the counts of `run` (4, 5, 7 or 8). The pattern is `local_spp_rinex`. `shown`
+/// lists the systems that M4 needs. M5A and M5 run for the 3.05 file only. The reader sets the code
+/// selection and sorts the satellites, so the engine reads the files as `rnx2rtkp` does.
 fn check_spp_304(run: &SppRunRecord, nav_run: &NavRun, systems: &[System], shown: &[System]) {
     quiet_panics();
     let folder = common::local_testdata_dir();
@@ -1637,8 +1637,8 @@ fn local_spp_305nav_all() {
 /// Rules GF0 to GF4B (RR-77, bridge GF): the GLONASS events of the log against the GLONASS
 /// records of the 3.05 navigation file of run 6, read by `read_nav_file`. Each event pairs
 /// with the record of the same satellite and the same whole seconds of `toe` (GF1A to GF1E:
-/// the file has one record for each event, `src/convrnx.c:1132-1136`, and the decoder `toe`
-/// is a multiple of 900 s, `src/rcvraw.c:967-970`, so the file keeps its seconds). Then
+/// the file has one record for each event, `src/convrnx.c:1132-1136`; the decoder `toe` is a
+/// multiple of 900 s in UTC, `src/rcvraw.c:967-969`, then `utc2gpst` at `:970`). Then
 /// `dtaun` equals the value that C reads back from its own print (GF2B, exact: derivation
 /// D6 of RR-77), the health is the one that the 3.05 writer keeps (GF3A,
 /// `glonass_file_svh`) and the decoder sets no bit above 3 (GF3B), and `sva` and `flags`
