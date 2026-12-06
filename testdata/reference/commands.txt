@@ -1412,12 +1412,12 @@ of the files is the whole name of its entry. Line ends LF.
   resolution (pos2-armode=off, pos2-gloarmode=off, pos2-bdsarmode=off), the position
   of the base ant2-postype=xyz with the XYZ of the header of testdata/rinex/30400920.05o
   (ant2-pos1, ant2-pos2, ant2-pos3), and the other values of the record.
-  rtk_multi_kin.conf differs from it in four lines: pos1-navsys=61 (GPS, GLONASS,
-  Galileo, QZSS, BeiDou: 1+4+8+16+32) and ant2-pos1, ant2-pos2, ant2-pos3 with the XYZ
-  of the header of the STR2 file.
+  rtk_multi_kin.conf differs from it in five lines: pos1-dynamics=off (task RR-76, see
+  section 14), pos1-navsys=61 (GPS, GLONASS, Galileo, QZSS, BeiDou: 1+4+8+16+32) and
+  ant2-pos1, ant2-pos2, ant2-pos3 with the XYZ of the header of the STR2 file.
   Every other file differs from rtk_gps_kin.conf (GPS runs) or from rtk_multi_kin.conf
   (multi runs) only in the lines that section 14 lists for the run.
-The 20 files have 1981 to 1996 bytes each (39718 bytes in all).
+The 20 files have 1981 to 1996 bytes each (39733 bytes in all).
 
 Size of the new files of the task (bytes): see the end of section 14.
 
@@ -1503,15 +1503,8 @@ extracts are byte equal (cmp, 51 files). Every run was also made once more witho
 the filter B pattern). The 16 option files of list L have the line
 "pos1-dynamics      =off" in place of "pos1-dynamics      =on" (same column); the file
 rtk_gps_baselen.conf also has "pos2-basesig       =0.01" in place of "=0.001"
-(Targets). Section 13 (c) was written before this change: rtk_multi_kin.conf now
-differs from rtk_gps_kin.conf in five lines (pos1-dynamics=off, pos1-navsys=61 and
-the three lines ant2-pos1 to ant2-pos3) and not in four; every run of list L except
-multi_dop and multi_l3 differs from its common file (rtk_gps_kin.conf for the GPS
-runs, rtk_multi_kin.conf for the multi runs) in the lines that its block names below;
-multi_dop and multi_l3 now differ from rtk_multi_kin.conf only in their own lines, as
-before; rtk_multi_static.conf differs from rtk_multi_kin.conf in pos1-posmode=static
-and pos1-dynamics=on. The 20 option files have 1981 to 1996 bytes each (39733 bytes
-in all).
+(Targets). Section 13 (c) was updated by task RR-76 (the five lines in which rtk_multi_kin.conf
+differs from rtk_gps_kin.conf, and the sizes of the option files).
 
 Targets. Five runs have a start value that may change (the record of RR-63, rule 5;
 the run gps_baselen was added by task RR-76). This table lists every value that was
@@ -1967,7 +1960,7 @@ Run rtk_gps_intp
 Run rtk_multi_kin
   Purpose:    five systems (GPS, GLONASS, Galileo, QZSS, BeiDou), kinematic, station STR1 as rover and STR2 as base.
   Files:      rover, base, navigation = STR1_OBS, STR2_OBS, STR_NAV
-  Differences from the common option file (section 13): pos1-dynamics=off (pos1-navsys=61, the STR2 position and pos1-dynamics=off are in every multi file except multi_static, which has pos1-dynamics=on)
+  Differences from the common option file (section 13): none (it is the common option file of the multi runs; it differs from rtk_gps_kin.conf in the five lines of section 13 (c), pos1-dynamics=off among them)
   Filter:     B
   Used by:    S4-9 (RR-71)
   Exit code:  0
@@ -1989,7 +1982,7 @@ Run rtk_multi_kin
 Run rtk_multi_static
   Purpose:    five systems, static mode.
   Files:      rover, base, navigation = STR1_OBS, STR2_OBS, STR_NAV
-  Differences from the common option file (section 13): pos1-posmode=static (pos1-dynamics=on, as in rtk_gps_kin.conf; the other multi files have pos1-dynamics=off)
+  Differences from the common option file (section 13): pos1-posmode=static, pos1-dynamics=on
   Filter:     A
   Used by:    S4-9 (RR-71)
   Exit code:  0
