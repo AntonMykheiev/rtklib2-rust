@@ -542,6 +542,48 @@ struct UsedRecord {
     azel: (f64, f64),
 }
 
+/// What C keeps in `sol`, `azel`, `vsat` and `resp` after an estimate, also a failed one.
+#[derive(Default)]
+struct Kept {
+    /// The solution that C writes at convergence, before `valsol` (`src/pntpos.c:440-456`).
+    estimate: Option<Solution>,
+    /// The look angles of the last `rescode` pass, one for each record.
+    looks: Vec<Option<(f64, f64)>>,
+    /// The used records of the last `rescode` pass with their residuals.
+    rows: Vec<(usize, f64)>,
+}
+
+/// What the RTK engine reads from the SPP of its rover (C: `pntpos` with `sol`, `azel_`,
+/// `vsat` and `resp`, `src/pntpos.c:646-715`). The start of the C code is `sol->rr`.
+#[allow(dead_code)] // the RTK engine of RR-66 to RR-68 reads it
+pub(crate) struct SppForRtk {
+    /// What [`Spp::solve`] returns for the same epoch and start.
+    pub result: Result<Solution, Error>,
+    /// C `sol->time` after `pntpos`: the observation time (`src/pntpos.c:663`), or the time
+    /// of the converged estimate that C keeps (`src/pntpos.c:441`).
+    pub time: Time,
+    /// The converged estimate that C keeps in `sol`, also when its validation failed (C
+    /// writes before `valsol`, `src/pntpos.c:440-459`): the first estimate or a kept RAIM
+    /// trial. `None` when none converged. The status is `Single` and the velocity `None`.
+    pub estimate: Option<Solution>,
+    /// One entry for each record of the systems of the options, in the input order.
+    pub records: Vec<RecordForRtk>,
+}
+
+/// The look angles, the use and the residual of one record, see [`SppForRtk`].
+#[allow(dead_code)] // the RTK engine of RR-66 to RR-68 reads it
+pub(crate) struct RecordForRtk {
+    pub satellite: Satellite,
+    /// C `azel_`: set when the record reached `satazel` in the last iteration of the
+    /// estimate that C keeps (also below the mask); `None` is C 0. After a kept RAIM trial
+    /// the dropped record keeps the value of the first estimate (`src/pntpos.c:523-528`).
+    pub azel: Option<(f64, f64)>,
+    /// C `vsat`.
+    pub used: bool,
+    /// C `resp` of a used record, else 0.0.
+    pub residual: f64,
+}
+
 /// Least squares by the normal equation. `rows` holds the design row (`n` values) and the
 /// residual of each equation. Gives the update `dx` and the inverse `q` of the normal
 /// matrix (rows one after the other), or `None` when the normal matrix cannot be inverted or
@@ -687,6 +729,7 @@ fn carrier_frequency(sat: &SatData, code: Code) -> Option<f64> {
 /// atmosphere terms and their variances are 0 (C: `iter>0`, `src/pntpos.c:313`). The
 /// constraint rows of C (`src/pntpos.c:362-367`) are not built: they only fix the states
 /// of groups without a used satellite.
+#[cfg(test)]
 fn rescode(
     iteration: usize,
     sats: &[SatData],
@@ -695,6 +738,32 @@ fn rescode(
     klobuchar: Option<&Klobuchar>,
     elevation_mask: f64,
 ) -> (Vec<Row>, Vec<(f64, f64)>) {
+    let mut looks = vec![None; sats.len()];
+    rescode_with_looks(
+        iteration,
+        sats,
+        x,
+        time,
+        klobuchar,
+        elevation_mask,
+        &mut looks,
+    )
+}
+
+/// [`rescode`] that also gives the look angles of every record that reached `satazel` in
+/// this pass (C: `azel`, set at `src/pntpos.c:311`, also for a record below the mask and
+/// for one that a later test skips; the array is cleared at the start, `:294`). `looks`
+/// has one place for each record; the places of the other records are `None` (C: 0).
+fn rescode_with_looks(
+    iteration: usize,
+    sats: &[SatData],
+    x: &[f64; NX],
+    time: Time,
+    klobuchar: Option<&Klobuchar>,
+    elevation_mask: f64,
+    looks: &mut [Option<(f64, f64)>],
+) -> (Vec<Row>, Vec<(f64, f64)>) {
+    looks.fill(None);
     let rr = [x[0], x[1], x[2]];
     let dtr = x[3];
     let pos = ecef_to_geodetic(&rr);
@@ -729,6 +798,7 @@ fn rescode(
             continue;
         }
         let (az, el) = azimuth_elevation(&pos, &e);
+        looks[record] = Some((az, el));
         if el < elevation_mask {
             continue;
         }
@@ -1023,6 +1093,16 @@ impl Spp {
     /// [`SatObs::transmission_pseudorange`]: crate::obs::SatObs::transmission_pseudorange
     /// [`CodeSelection`]: crate::obs::CodeSelection
     pub fn solve(&mut self, epoch: &ObsEpoch, nav: &Navigation) -> Result<Solution, Error> {
+        let sats = self.records(epoch, nav);
+        if sats.is_empty() {
+            return Err(Error::NoObservations);
+        }
+        self.solve_records(epoch.time, sats, nav.klobuchar())
+    }
+
+    /// The records of the systems of the options with the data that `satposs` and `prange`
+    /// give, in the order of the epoch.
+    fn records(&self, epoch: &ObsEpoch, nav: &Navigation) -> Vec<SatData> {
         let selection = epoch.code_selection.as_ref();
         let mut sats = Vec::new();
         for obs in &epoch.satellites {
@@ -1040,10 +1120,31 @@ impl Spp {
                 doppler: obs.doppler(0, selection).map(|(_, doppler)| doppler),
             });
         }
+        sats
+    }
+
+    /// [`Spp::solve`] for the RTK engine: it sets the start position (C: `sol->rr`), runs the
+    /// same solve and also gives what C keeps in `sol`, `azel_`, `vsat` and `resp` (see
+    /// [`SppForRtk`]). An epoch without records of the systems gives
+    /// [`Error::NoObservations`] and no records.
+    #[allow(dead_code)] // the RTK engine of RR-66 to RR-68 calls it
+    pub(crate) fn solve_for_rtk(
+        &mut self,
+        start: [f64; 3],
+        epoch: &ObsEpoch,
+        nav: &Navigation,
+    ) -> SppForRtk {
+        self.position = start;
+        let sats = self.records(epoch, nav);
         if sats.is_empty() {
-            return Err(Error::NoObservations);
+            return Self::for_rtk(
+                epoch.time,
+                &sats,
+                Err(Error::NoObservations),
+                Kept::default(),
+            );
         }
-        self.solve_records(epoch.time, sats, nav.klobuchar())
+        self.solve_detail(epoch.time, sats, nav.klobuchar())
     }
 
     /// The first solve of an epoch and, when it fails and [`SppOptions::raim`] is set, the
@@ -1054,21 +1155,36 @@ impl Spp {
     fn solve_records(
         &mut self,
         time: Time,
-        mut sats: Vec<SatData>,
+        sats: Vec<SatData>,
         klobuchar: Option<&Klobuchar>,
     ) -> Result<Solution, Error> {
+        self.solve_detail(time, sats, klobuchar).result
+    }
+
+    /// [`Spp::solve_records`] with the data that C keeps (see [`SppForRtk`]). After a kept
+    /// RAIM trial the look angles of every record but the dropped one, and the used records,
+    /// are those of the trial; the dropped record keeps its look angles (C:
+    /// `src/pntpos.c:523-534`).
+    fn solve_detail(
+        &mut self,
+        time: Time,
+        mut sats: Vec<SatData>,
+        klobuchar: Option<&Klobuchar>,
+    ) -> SppForRtk {
         let mask = self.options.elevation_mask;
-        let first = Self::estimate(&mut self.position, mask, time, &sats, klobuchar);
+        let mut kept = Kept::default();
+        let first =
+            Self::estimate_into(&mut self.position, mask, time, &sats, klobuchar, &mut kept);
         let error = match first {
             Ok((mut solution, _, used)) => {
                 // C: `estvel` after a valid `estpos`, `src/pntpos.c:693-695`.
                 solution.velocity = estimate_velocity(&solution.position, &sats, &used);
-                return Ok(solution);
+                return Self::for_rtk(time, &sats, Ok(solution), kept);
             }
             Err(error) => error,
         };
         if !(self.options.raim && sats.len() >= RAIM_MIN_RECORDS) {
-            return Err(error);
+            return Self::for_rtk(time, &sats, Err(error), kept);
         }
         // C: `raim_fde`, `src/pntpos.c:471-547`. `sol_e` is zero once per call
         // (`src/pntpos.c:478`): the first trial starts at (0, 0, 0) and a later trial at the
@@ -1079,7 +1195,9 @@ impl Spp {
         for i in 0..sats.len() {
             // The trial drops the record i (`src/pntpos.c:489-499`).
             let dropped = sats.remove(i);
-            let trial = Self::estimate(&mut chain, mask, time, &sats, klobuchar);
+            let mut trial_kept = Kept::default();
+            let trial =
+                Self::estimate_into(&mut chain, mask, time, &sats, klobuchar, &mut trial_kept);
             sats.insert(i, dropped);
             let Ok((mut solution, residuals, mut used)) = trial else {
                 continue;
@@ -1108,12 +1226,57 @@ impl Spp {
                     record.record += 1;
                 }
             }
+            kept.estimate = trial_kept.estimate;
+            // C copies `azel` of every record but `i` (the record `i` keeps its angles);
+            // the trial list lacks the record `i`.
+            let places = (0..sats.len()).filter(|&j| j != i);
+            for (place, look) in places.zip(trial_kept.looks) {
+                kept.looks[place] = look;
+            }
+            kept.rows = used
+                .iter()
+                .zip(&residuals)
+                .map(|(record, &residual)| (record.record, residual))
+                .collect();
             best = Some((solution, used));
         }
         // C: `estvel` after the kept trial, `src/pntpos.c:693-695`.
-        let (mut solution, used) = best.ok_or(error)?;
+        let Some((mut solution, used)) = best else {
+            return Self::for_rtk(time, &sats, Err(error), kept);
+        };
         solution.velocity = estimate_velocity(&solution.position, &sats, &used);
-        Ok(solution)
+        Self::for_rtk(time, &sats, Ok(solution), kept)
+    }
+
+    /// Joins the result and the kept data to the output of [`Spp::solve_for_rtk`].
+    fn for_rtk(
+        time: Time,
+        sats: &[SatData],
+        result: Result<Solution, Error>,
+        kept: Kept,
+    ) -> SppForRtk {
+        let records = sats
+            .iter()
+            .zip(&kept.looks)
+            .enumerate()
+            .map(|(i, (sat, &azel))| {
+                let row = kept.rows.iter().find(|(record, _)| *record == i);
+                RecordForRtk {
+                    satellite: sat.satellite,
+                    azel,
+                    used: row.is_some(),
+                    residual: row.map_or(0.0, |&(_, residual)| residual),
+                }
+            });
+        SppForRtk {
+            result,
+            time: kept
+                .estimate
+                .as_ref()
+                .map_or(time, |solution| solution.time),
+            records: records.collect(),
+            estimate: kept.estimate,
+        }
     }
 
     /// The iteration of C `estpos` (`src/pntpos.c:401-470`) and the check of `valsol` for the
@@ -1125,6 +1288,7 @@ impl Spp {
     /// value lists the used records of the last iteration with their look angles, in record
     /// order (C: `vsat` and `azel`, `src/pntpos.c:294` and `353`); the velocity estimate
     /// needs them. The velocity of the returned solution is `None`.
+    #[cfg(test)]
     fn estimate(
         position: &mut [f64; POSITION_STATES],
         elevation_mask: f64,
@@ -1132,10 +1296,43 @@ impl Spp {
         sats: &[SatData],
         klobuchar: Option<&Klobuchar>,
     ) -> Result<(Solution, Vec<f64>, Vec<UsedRecord>), Error> {
+        Self::estimate_into(
+            position,
+            elevation_mask,
+            time,
+            sats,
+            klobuchar,
+            &mut Kept::default(),
+        )
+    }
+
+    /// [`Spp::estimate`] that also stores in `kept` the data that C keeps in `sol`, `azel`,
+    /// `vsat` and `resp`, also when the estimate fails (see [`Kept`]).
+    fn estimate_into(
+        position: &mut [f64; POSITION_STATES],
+        elevation_mask: f64,
+        time: Time,
+        sats: &[SatData],
+        klobuchar: Option<&Klobuchar>,
+        kept: &mut Kept,
+    ) -> Result<(Solution, Vec<f64>, Vec<UsedRecord>), Error> {
+        *kept = Kept {
+            looks: vec![None; sats.len()],
+            ..Kept::default()
+        };
         let mut x = [0.0; NX];
         x[..POSITION_STATES].copy_from_slice(position);
         for iteration in 0..MAX_ITERATIONS {
-            let (rows, azels) = rescode(iteration, sats, &x, time, klobuchar, elevation_mask);
+            let (rows, azels) = rescode_with_looks(
+                iteration,
+                sats,
+                &x,
+                time,
+                klobuchar,
+                elevation_mask,
+                &mut kept.looks,
+            );
+            kept.rows = rows.iter().map(|row| (row.record, row.v)).collect();
             let mut used_groups = [false; CLOCK_GROUPS];
             for row in &rows {
                 used_groups[row.group] = true;
@@ -1172,10 +1369,6 @@ impl Spp {
                 // C sets the position before it validates the solution (`src/pntpos.c:450`).
                 *position = [x[0], x[1], x[2]];
                 let gdop = dops(&azels, elevation_mask).map(|d| d.gdop);
-                match gdop {
-                    Some(g) if g > 0.0 && g <= MAX_GDOP => {}
-                    _ => return Err(Error::BadGeometry { gdop }),
-                }
                 let time_offsets = OFFSET_SYSTEMS
                     .iter()
                     .enumerate()
@@ -1203,6 +1396,12 @@ impl Spp {
                     raim_excluded: None,
                     velocity: None,
                 };
+                // C writes `sol` before `valsol` (`src/pntpos.c:440-456`).
+                kept.estimate = Some(solution.clone());
+                match gdop {
+                    Some(g) if g > 0.0 && g <= MAX_GDOP => {}
+                    _ => return Err(Error::BadGeometry { gdop }),
+                }
                 let residuals = rows.iter().map(|row| row.v).collect();
                 let used = rows
                     .iter()
@@ -3233,5 +3432,146 @@ mod tests {
         assert_eq!(d.up_north, 0.125f64.sqrt());
         // The position deviations of the same solution are those of the position covariance.
         assert_eq!(solution.enu_deviations().north, 0.0);
+    }
+
+    // Rule tests of the data for the RTK engine, C `pntpos`, `estpos`, `rescode` and
+    // `raim_fde` (`src/pntpos.c:277-547`, `646-715`): the angles are those of `satazel`
+    // (`:311`), the use and the residual those of `vsat` and `resp` (`:353`).
+
+    fn near(angles: Option<(f64, f64)>, want: (f64, f64)) {
+        let (az, el) = angles.expect("look angles");
+        let turn = (az - want.0).rem_euclid(2.0 * PI);
+        assert!(
+            turn.min(2.0 * PI - turn) < 1e-4 && (el - want.1).abs() < 1e-4,
+            "{az} {el}"
+        );
+    }
+
+    /// The start is the given position, the result is the one of `solve`, and a record
+    /// without a state has no angles (C: `rs` is 0, `geodist` gives -1, `:310`).
+    #[test]
+    fn solve_for_rtk_gives_the_result_of_solve() {
+        let nav = Navigation::new(Vec::new(), None);
+        let record = SatObs {
+            satellite: gps(5),
+            signals: Vec::new(),
+        };
+        let epoch = ObsEpoch {
+            time: epoch_time(),
+            satellites: vec![record],
+            code_selection: None,
+        };
+        let mut spp = Spp::new(SppOptions::default());
+        let out = spp.solve_for_rtk(receiver(), &epoch, &nav);
+        assert_eq!(spp.position, receiver());
+        assert_eq!(out.result, Err(Error::TooFewSatellites { used: 0 }));
+        assert_eq!(
+            out.result,
+            raim_engine(false, receiver()).solve(&epoch, &nav)
+        );
+        assert!(out.estimate.is_none());
+        assert_eq!(out.time, epoch_time());
+        assert_eq!(out.records.len(), 1);
+        assert!(out.records[0].azel.is_none() && !out.records[0].used);
+        let empty = ObsEpoch {
+            satellites: Vec::new(),
+            ..epoch
+        };
+        let out = spp.solve_for_rtk(receiver(), &empty, &nav);
+        assert_eq!(out.result, Err(Error::NoObservations));
+        assert!(out.records.is_empty());
+    }
+
+    /// Records below the mask have angles and are not used (`:311`); an unhealthy record
+    /// (`satexclude`, `:307`) and a record without a state have none. The residual of an
+    /// unused record is 0.
+    #[test]
+    fn angles_are_set_for_every_record_that_reaches_satazel() {
+        let mut sats = synthetic(&RAIM_PLAN);
+        // a satellite above the horizon but below the mask
+        let low_rs = satellite_above(35.0, -139.0);
+        sats.push(sat_in(
+            System::Gps,
+            7,
+            Some(healthy_state(low_rs)),
+            Some(2.1e7),
+        ));
+        let mut unhealthy = healthy_state(satellite_above(45.0, 150.0));
+        unhealthy.health = 1;
+        sats.push(sat_in(System::Gps, 8, Some(unhealthy), Some(2.1e7)));
+        sats.push(sat_in(System::Gps, 9, None, Some(2.1e7)));
+        let rs: Vec<_> = sats.iter().map(|s| s.state.map(|s| s.position)).collect();
+        let out = raim_engine(false, receiver()).solve_detail(epoch_time(), sats, None);
+        assert_eq!(out.result.map(|s| s.satellites), Ok(6));
+        for (i, record) in out.records.iter().enumerate() {
+            if i <= 6 {
+                let want = look(&receiver(), &rs[i].unwrap());
+                near(record.azel, (want.1, want.2));
+                // only the record 6 is above the horizon and below the mask
+                assert_eq!(record.azel.unwrap().1 < MASK, i == 6);
+            } else {
+                assert!(record.azel.is_none());
+            }
+            assert_eq!(record.used, i < 6);
+            assert_eq!(record.residual != 0.0, i < 6, "{i}");
+        }
+    }
+
+    /// A converged estimate whose GDOP test fails: `estpos` writes `sol` before `valsol`
+    /// (`:440-459`), so the position, clock and time are the converged ones, and the start
+    /// of the next epoch is that position.
+    #[test]
+    fn a_failed_geometry_still_gives_the_converged_estimate() {
+        let rr = receiver();
+        let close: Vec<SatData> = [(35.0, 139.0), (36.0, 140.0), (35.5, 139.8), (34.5, 138.4)]
+            .iter()
+            .zip(1..)
+            .map(|(&(lat, lon), prn)| {
+                let rs = satellite_above(lat, lon);
+                sat_in(
+                    System::Gps,
+                    prn,
+                    Some(healthy_state(rs)),
+                    Some(look(&rr, &rs).0),
+                )
+            })
+            .collect();
+        let mut spp = Spp::new(SppOptions::default());
+        let out = spp.solve_detail(epoch_time(), close, None);
+        assert!(matches!(out.result, Err(Error::BadGeometry { .. })));
+        let estimate = out.estimate.unwrap();
+        assert_eq!(estimate.position, spp.position);
+        assert_eq!(
+            (estimate.satellites, estimate.status),
+            (4, SolutionStatus::Single)
+        );
+        assert_eq!(out.time, estimate.time);
+        assert_eq!(out.time, epoch_time() + (-estimate.clock_bias));
+        assert!(out.records.iter().all(|r| r.used && r.azel.is_some()));
+    }
+
+    /// After a kept RAIM trial (`:523-534`) the records have the angles and the use of the
+    /// trial, and the dropped record has the angles of the first estimate, which fails at the
+    /// start (the antipode, where the record has another elevation) and is not used. The
+    /// estimate is the one of the trial.
+    #[test]
+    fn a_kept_raim_trial_gives_its_records_and_the_dropped_record_keeps_its_angles() {
+        let mut sats = synthetic(&RAIM_PLAN);
+        with_model_atmosphere(&mut sats);
+        add_error(&mut sats[2], 3000.0);
+        let rs: Vec<_> = sats.iter().map(|s| s.state.unwrap().position).collect();
+        let mut spp = raim_engine(true, antipode());
+        let out = spp.solve_detail(epoch_time(), sats, None);
+        let solution = out.result.unwrap();
+        assert_eq!(solution.raim_excluded, Some(gps(3)));
+        let estimate = out.estimate.unwrap();
+        assert_eq!(estimate.position, solution.position);
+        for (i, (record, rs)) in out.records.iter().zip(&rs).enumerate() {
+            let at = if i == 2 { antipode() } else { receiver() };
+            let want = look(&at, rs);
+            near(record.azel, (want.1, want.2));
+            assert_eq!(record.used, i != 2);
+        }
+        assert!(out.records[2].azel.unwrap().1 < 0.0);
     }
 }
