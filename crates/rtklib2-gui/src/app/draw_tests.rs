@@ -11,9 +11,10 @@
 //! at the `mod draw_tests;` line in `app.rs`.
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
+use rtklib2_core::sat::System;
 use rtklib2_formats::ubx::mon::MonRf;
 use rtklib2_formats::ubx::nav::{HpPosition, NavDop, NavHpPosLlh, NavPvt, Position};
 use rtklib2_formats::ubx::nav_sat::{NavSat, NavSig};
@@ -23,6 +24,8 @@ use super::tests::ver_decoded;
 use super::*;
 use crate::config_model::tests::loaded;
 use crate::config_model::{Confirm, ItemStatus, confirm_text, reset_name};
+use crate::live_spp::tests::{ecef, failed, solved, update};
+use crate::live_spp::{SppRun, StoreSummary};
 use crate::message::Decoded;
 use crate::panels::config::show as show_config;
 use crate::session::{ResetKind, StreamStats, TagIssuer};
@@ -613,4 +616,186 @@ fn the_configuration_screen_and_every_dialog_draw_with_accesskit_on() {
         assert_dialog_drawn(&drawn, &model);
         assert!(drawn.accesskit, "no AccessKit update for a dialog");
     }
+}
+
+// ---- the view "rtklib2" (RR-34) -----------------------------------------------------
+
+// The states of the view D1 to D8. Each is drawn with AccessKit on for `FRAMES` frames
+// with made-up data. The app has no session, queues no request and keeps its status text;
+// a frame with no input never changes the switch.
+
+/// A window on the view "rtklib2": the switch is `on`; with `connected` a port is
+/// taken as open (the model only) and a run exists.
+fn spp_app(on: bool, connected: bool) -> App {
+    let mut app = App::new(egui::Context::default());
+    app.view = View::Rtklib2;
+    assert!(
+        app.spp_switch.set(on, false).is_empty(),
+        "no session: no step"
+    );
+    assert_eq!(app.spp_switch.is_on(), on);
+    if connected {
+        app.model.begin_connect("/dev/x", TagIssuer::default(), &[]);
+        app.model.apply(Event::Opened);
+        app.model.spp.start(SppRun::test(1));
+    }
+    app
+}
+
+/// The made-up NAV-PVT of the pair: iTOW 1000 ms, latitude 0.
+fn spp_fix(at: Instant) -> Event {
+    Event::Message(Decoded::NavPvt(Box::new(pvt(1000, 0.0))), at)
+}
+
+/// A solution at latitude 1e-5 deg, longitude 0, height 10 m, at 1.0 s of the week.
+fn spp_solution(at: Instant, store: StoreSummary) -> Event {
+    let mut update = update(1, vec![solved(1.0, ecef(1e-5, 0.0, 10.0))], at);
+    update.store = store;
+    Event::Spp(update)
+}
+
+fn gps_store() -> StoreSummary {
+    StoreSummary {
+        systems: vec![(System::Gps, 9)],
+        klobuchar: true,
+    }
+}
+
+/// Draws the view for `FRAMES` frames with AccessKit on. Returns the last frame.
+fn draw_spp(app: &mut App) -> Drawn {
+    app.ctx.enable_accesskit();
+    let ctx = app.ctx.clone();
+    let status = app.model.status.clone();
+    let switch = app.spp_switch.is_on();
+    let mut accesskit = false;
+    let mut last = None;
+    for _ in 0..FRAMES {
+        let drawn = frame(&ctx, Vec::new(), |ui| app.draw(ui));
+        accesskit |= drawn.accesskit;
+        last = Some(drawn);
+    }
+    let mut last: Drawn = last.expect("FRAMES is not zero");
+    assert!(accesskit, "no AccessKit update");
+    last.accesskit = accesskit;
+    assert!(last.has("rtklib2 SPP"), "the switch is not drawn");
+    assert!(app.session.is_none(), "drawing opened a session");
+    assert!(
+        app.model.take_outbox().is_empty(),
+        "drawing queued a request"
+    );
+    assert_eq!(app.model.status, status, "drawing changed the status");
+    assert_eq!(app.spp_switch.is_on(), switch, "drawing changed the switch");
+    last
+}
+
+// D1.
+#[test]
+fn the_rtklib2_view_draws_with_the_switch_off() {
+    let mut app = spp_app(false, false);
+    let drawn = draw_spp(&mut app);
+    assert!(drawn.has("rtklib2 SPP is off."));
+    assert!(!drawn.has("rtklib2 minus receiver"), "no plot while off");
+}
+
+// D2.
+#[test]
+fn the_rtklib2_view_draws_with_the_switch_on_and_no_port() {
+    let mut app = spp_app(true, false);
+    let drawn = draw_spp(&mut app);
+    assert!(drawn.has("rtklib2 SPP is on. It starts when a port is open."));
+}
+
+// D3.
+#[test]
+fn the_rtklib2_view_draws_while_it_waits_for_rawx() {
+    let mut app = spp_app(true, true);
+    let drawn = draw_spp(&mut app);
+    assert!(drawn.has("Waiting for RXM-RAWX"));
+    assert!(drawn.has("ephemerides: none"));
+    assert!(drawn.has("rtklib2 minus receiver"), "the plot is drawn");
+}
+
+// D4.
+#[test]
+fn the_rtklib2_view_draws_while_it_waits_for_ephemerides() {
+    let mut app = spp_app(true, true);
+    let at = Instant::now();
+    app.model.apply(Event::Spp(update(
+        1,
+        vec![failed(1.0, rtklib2_core::Error::NoObservations)],
+        at,
+    )));
+    let drawn = draw_spp(&mut app);
+    assert!(drawn.has("Waiting for ephemerides (RXM-SFRBX)"));
+    assert!(drawn.has("0 with a solution, 1 without, 0 paired"));
+}
+
+// D5.
+#[test]
+fn the_rtklib2_view_draws_the_reason_of_an_error() {
+    let mut app = spp_app(true, true);
+    let mut event = update(
+        1,
+        vec![failed(
+            1.0,
+            rtklib2_core::Error::TooFewSatellites { used: 3 },
+        )],
+        Instant::now(),
+    );
+    event.store = gps_store();
+    app.model.apply(Event::Spp(event));
+    let drawn = draw_spp(&mut app);
+    assert!(drawn.has("No solution: too few satellites: 3 used"));
+    assert!(drawn.has("ephemerides: GPS 9"));
+}
+
+// D6.
+#[test]
+fn the_rtklib2_view_draws_a_solution_with_a_pair() {
+    let mut app = spp_app(true, true);
+    let at = Instant::now();
+    app.model.apply(spp_fix(at));
+    app.model.apply(spp_solution(at, gps_store()));
+    let drawn = draw_spp(&mut app);
+    assert!(drawn.has("Solution"));
+    // The point is 1e-5 deg north of the receiver: 1.1057 m (T7 of `history.rs`).
+    assert!(drawn.has("N 1.106 m"), "{}", drawn.text);
+    assert!(drawn.has("rtklib2 minus receiver"));
+    assert!(drawn.has("1 with a solution, 0 without, 1 paired"));
+    assert_eq!(app.model.history.differences(at).count(), 1);
+}
+
+// D7.
+#[test]
+fn the_rtklib2_view_draws_a_solution_without_a_pair() {
+    let mut app = spp_app(true, true);
+    app.model.apply(spp_solution(Instant::now(), gps_store()));
+    let drawn = draw_spp(&mut app);
+    assert!(drawn.has("Solution"));
+    assert!(drawn.has("No NAV-PVT with gnssFixOK within 12.5 ms of this epoch"));
+    assert!(
+        drawn.has("no pair yet"),
+        "the plot says that no pair exists"
+    );
+}
+
+// D8: the values of D6 that arrived 4 s ago are stale: the view says grey, and the
+// texts are still drawn.
+#[test]
+fn the_rtklib2_view_draws_stale_values() {
+    let mut app = spp_app(true, true);
+    let old = Instant::now()
+        .checked_sub(Duration::from_secs(4))
+        .expect("the clock is older than 4 s");
+    app.model.apply(spp_fix(old));
+    app.model.apply(spp_solution(old, gps_store()));
+    let view = crate::panels::rtklib2::spp_view(&app.model.spp, true, true, Instant::now());
+    assert!(
+        view.grey,
+        "premise: the values are older than the stale limit"
+    );
+    assert!(!app.model.spp.any_fresh(Instant::now()));
+    let drawn = draw_spp(&mut app);
+    assert!(drawn.has("N 1.106 m"));
+    assert!(drawn.has("rtklib2 minus receiver"));
 }
