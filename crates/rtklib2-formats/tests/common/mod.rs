@@ -669,7 +669,7 @@ pub fn assert_pos_line(
 /// The asserts for one RTK solution and its line of the `.pos` file: the values of
 /// [`assert_pos_values`] with the bound `deviation_bound` of the six deviations; the age text
 /// (`%.2f`, the width of `%6.2f` left out) equals the text of the file; `ratio` is `None` and
-/// the line prints 0.0.
+/// the line prints 0.0. It gives the difference of the line.
 pub fn assert_rtk_pos_line(
     context: &str,
     index: usize,
@@ -677,8 +677,8 @@ pub fn assert_rtk_pos_line(
     line: &PosLine,
     largest: &mut Largest,
     deviation_bound: f64,
-) {
-    assert_pos_values(context, index, solution, line, largest, deviation_bound);
+) -> PosDifference {
+    let d = assert_pos_values(context, index, solution, line, largest, deviation_bound);
     let age = solution.age.expect("an RTK solution has an age");
     assert_eq!(
         format!("{age:.2}"),
@@ -689,6 +689,7 @@ pub fn assert_rtk_pos_line(
         solution.ratio.is_none() && line.ratio == 0.0,
         "{context}epoch {index}: ratio"
     );
+    d
 }
 
 /// Prints the largest differences of a comparison.
@@ -1880,10 +1881,11 @@ pub fn conf_value<'a>(entries: &'a [(String, String)], key: &str) -> &'a str {
         .1
 }
 
-/// Bound of the six deviations of a kinematic RTK run (m), start value. Measured on macOS on
-/// the run `gps_nodyn` by the planner of RR-68: with the exact C inverse the largest
-/// difference is 5.0e-5, with the LU of `nalgebra` it was 1.95e-4, and a change of `R` by one
-/// unit in the last place gives 1.71e-4. The filter of a kinematic run is ill-conditioned, so
-/// a last bit of the input moves the print by more than one print step. `untested` on Linux
-/// and Windows.
+/// Bound of the six deviations of a kinematic RTK run (m), start value. Measured on the run
+/// `gps_nodyn`. Planner of RR-68, macOS: LU of `nalgebra` 1.95e-4, a change of `R` by one
+/// unit in the last place 1.71e-4. Implementer of RR-68, with the exact C inverse, macOS
+/// ARM64, local stable: debug build 1.833e-4 (sdn, epoch 97), release build 4.999e-5. The
+/// check passes inside 1e-3 on Linux, macOS and Windows in the CI of the head `2c7b9fb`
+/// (the values are not printed there). The filter of a kinematic run is ill-conditioned, so
+/// a last bit of the input moves the print by more than one print step.
 pub const RTK_KINEMATIC_DEVIATION_BOUND: f64 = 1e-3;

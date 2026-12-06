@@ -482,7 +482,7 @@ fn check_pair_run(name: &str, deviation_bound: f64) {
                     .get(next_line)
                     .unwrap_or_else(|| panic!("{name}: epoch {index}: no line is left"));
                 next_line += 1;
-                assert_rtk_pos_line(
+                let d = assert_rtk_pos_line(
                     &format!("{name}: "),
                     index,
                     solution,
@@ -490,7 +490,7 @@ fn check_pair_run(name: &str, deviation_bound: f64) {
                     &mut largest,
                     deviation_bound,
                 );
-                differences.push((index, compare_pos_line(solution, line)));
+                differences.push((index, d));
             }
             _ => panic!("{name}: epoch {index}: {result:?} where C has {expected:?}"),
         }
