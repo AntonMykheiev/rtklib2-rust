@@ -496,7 +496,7 @@ fn check_pair_run(name: &str, deviation_bound: f64) {
         }
     }
     assert_eq!(next_line, lines.len(), "{name}: lines of the .pos file");
-    print_information(&name, &differences, outcome.counts, trace_counts(&trace));
+    print_information(name, &differences, outcome.counts, trace_counts(&trace));
     print_largest(&largest);
 }
 
