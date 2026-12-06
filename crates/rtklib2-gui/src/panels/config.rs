@@ -208,7 +208,7 @@ fn show_edit(ui: &mut egui::Ui, model: &mut ConfigModel, info: &KeyInfo) {
         InputKind::Number => {
             let id = egui::Id::unique(("config_number", info.id.value()));
             let mut text = ui
-                .data_mut(|data| data.get_temp::<String>(id))
+                .data(|data| data.get_temp::<String>(id))
                 .unwrap_or_else(|| model.edit_text(info));
             let response = ui.add_enabled(
                 editable,
@@ -218,9 +218,13 @@ fn show_edit(ui: &mut egui::Ui, model: &mut ConfigModel, info: &KeyInfo) {
                 let _ = model.set_number_text(info.id, &text);
             }
             // While the field has the focus its text is kept, so that a half typed
-            // number is not replaced by the value of the model.
+            // number is not replaced by the value of the model. The focus is read
+            // before `data_mut`: `Response::has_focus` locks the context, and a thread
+            // that locks it a second time inside `data_mut` never gets the lock (egui
+            // 0.38.0, response.rs:405-407, context.rs:1280-1282 and 1322-1324).
+            let focused = response.has_focus();
             ui.data_mut(|data| {
-                if response.has_focus() {
+                if focused {
                     data.insert_temp(id, text);
                 } else {
                     data.remove::<String>(id);

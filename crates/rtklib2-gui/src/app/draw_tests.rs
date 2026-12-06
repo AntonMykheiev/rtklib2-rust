@@ -181,14 +181,15 @@ fn the_configuration_screen_draws_edits_refusals_and_a_waiting_write() {
     let ctx = egui::Context::default();
     // C4: accepted edits.
     let mut model = ram_model();
+    let read_rate = rate_text(&model);
     assert_eq!(model.set_number_text(keys::RATE_MEAS.id, "0.2"), Ok(()));
     assert_eq!(model.set_named(keys::NAVSPG_DYNMODEL.id, 2), Ok(()));
     assert_eq!(model.set_bool(keys::SIGNAL_GLO_ENA.id, true), Ok(()));
     assert_eq!(model.changes().len(), 3);
     let drawn = draw_config(&ctx, &mut model, true);
-    // 0.2 s is 5 Hz: the label shows the edited value, not the one that was read.
-    assert!(drawn.has(&rate_text(&model)));
-    assert!(drawn.has("5"), "the edited rate is drawn");
+    // 0.2 s is another rate than the one that was read: the label shows the edit.
+    assert_ne!(rate_text(&model), read_rate);
+    assert!(drawn.has(&rate_text(&model)), "the edited rate is drawn");
 
     // C5: refused edits.
     let mut refused = ram_model();
