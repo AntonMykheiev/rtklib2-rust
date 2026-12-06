@@ -1237,6 +1237,13 @@ pub fn parse_stat(text: &str) -> Vec<StatEpoch> {
     for line in text.lines() {
         let fields: Vec<&str> = line.split(',').collect();
         let tag = fields[0];
+        // The number of comma-separated fields of each record, from the C formats of
+        // `rtkoutstat` (`src/rtkpos.c`): `$POS` 239-241 (tag, week, tow, stat, 3 position
+        // values, 3 fixed position values), `$VELACC` 249-265 (tag, week, tow, stat, 12
+        // values), `$CLK` 267-270 (tag, week, tow, stat, the constant 1, 6 clock values), `$ION`
+        // 273-284 (tag, week, tow, stat, id, az, el, x, xa), `$TROP` 286-293 (tag, week, tow,
+        // stat, receiver, x, xa), `$SAT` 312 (tag, week, tow, id and 16 more fields: no stat).
+        // The offsets of `csv_numbers` below follow the same formats.
         let expected = match tag {
             "$POS" => 10,
             "$VELACC" => 16,
@@ -1404,7 +1411,9 @@ pub enum RtkMessage {
         /// Frequency counted from 1 (C prints `f+1`).
         frequency: u8,
         /// The 2 bits of LLI that C kept from the last epoch for this receiver (lines 689
-        /// and 690), printed in hex.
+        /// and 690), printed in hex. They stand in `ssat.slip` in the bits 8 and 7 (rover) or
+        /// 6 and 5 (base), counted from 1 at the lowest bit: C `getbitu` counts from the high
+        /// bit (`src/rtkcmn.c:852`). The bits 2 and 1 are the slip flags of `$SAT`.
         lli: u8,
     },
     /// `slip detected half-cyc (sat=%2d rcv=%d F=%d LLI=%x->%x)`, line 710.
@@ -1413,7 +1422,8 @@ pub enum RtkMessage {
         receiver: u8,
         /// Frequency counted from 1 (C prints `f+1`).
         frequency: u8,
-        /// The 2 bits of LLI that C kept from the last epoch for this receiver (hex).
+        /// The 2 bits of LLI that C kept from the last epoch for this receiver (hex); see
+        /// `SlipBackward` for their place in `ssat.slip`.
         old_lli: u8,
         /// The LLI byte of the observation (hex).
         new_lli: u8,

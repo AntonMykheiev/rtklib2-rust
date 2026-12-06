@@ -10,8 +10,8 @@
 mod common;
 
 use common::{
-    RTK_MESSAGE_KINDS, RTK_RUNS, RtkMessageKind, RtkTraceLine, parse_pos_lines,
-    parse_rtk_trace_extract, parse_stat, read_rtk_run_file, testdata,
+    RTK_MESSAGE_KINDS, RTK_RUNS, RtkMessage, RtkMessageKind, RtkTraceLine, parse_pos_lines,
+    parse_rtk_message, parse_rtk_trace_extract, parse_stat, read_rtk_run_file, testdata,
 };
 use rtklib2_core::sat::System;
 use rtklib2_formats::rinex::read_obs_file;
@@ -383,10 +383,10 @@ fn option_files_differ_from_the_base_file_as_section_14_says() {
             "gps_kin"
         };
         let base = conf_entries(&read_rtk_run_file(base_name, ".conf"));
-        let entries = conf_entries(&read_rtk_run_file(run.name, ".conf"));
-        assert_eq!(entries.len(), CONF_KEYS, "{}", run.name);
         let text = read_rtk_run_file(run.name, ".conf");
         assert_eq!(text.len(), run.conf_size, "{} size", run.name);
+        let entries = conf_entries(&text);
+        assert_eq!(entries.len(), CONF_KEYS, "{}", run.name);
         let keys: Vec<&String> = entries.iter().map(|(k, _)| k).collect();
         let base_keys: Vec<&String> = base.iter().map(|(k, _)| k).collect();
         assert_eq!(keys, base_keys, "{}", run.name);
@@ -578,4 +578,60 @@ fn gps_base_file_has_the_records_of_section_13() {
     let short = read_obs_file(testdata("rinex").join("30400920_60s.05o")).expect("60 s file");
     let short_records: usize = short.epochs.iter().map(|e| e.satellites.len()).sum();
     assert_eq!(short_records, GPS_BASE_60S_RECORDS);
+}
+
+// The message of C line 668 of `src/rtkpos.c` (the reference commit):
+// `errmsg(rtk, "slip detected, code change (sat=%3d rcv=%d F=%d code=%2d %2s to %2d %2s)\n", ...)`.
+// No stored extract has this message, so the lines below are built from that format: sat 5 is
+// `%3d` = "  5", the code numbers are `%2d`, the names are `%2s`.
+
+/// The format of line 668 with two code names (satellite 5, rover, F=0, code 1 `1C` to code 2
+/// `2W`).
+const CODE_CHANGE_TWO_NAMES: &str =
+    "slip detected, code change (sat=  5 rcv=1 F=0 code= 1 1C to  2 2W)";
+
+/// The same with a blank `%2s` name for the old code (a code without a name).
+const CODE_CHANGE_BLANK_NAME: &str =
+    "slip detected, code change (sat=  5 rcv=1 F=0 code= 1    to  2 2W)";
+
+/// The format with a code number that is not a number: no valid line of C.
+const CODE_CHANGE_BAD_NUMBER: &str =
+    "slip detected, code change (sat=  5 rcv=1 F=0 code= x 1C to  2 2W)";
+
+#[test]
+fn code_change_message_keeps_the_two_code_names() {
+    assert_eq!(
+        parse_rtk_message(CODE_CHANGE_TWO_NAMES),
+        RtkMessage::CodeChange {
+            satellite: 5,
+            receiver: 1,
+            frequency: 0,
+            old_code: 1,
+            old_code_name: "1C".to_string(),
+            new_code: 2,
+            new_code_name: "2W".to_string(),
+        }
+    );
+}
+
+#[test]
+fn code_change_message_with_a_blank_name_has_an_empty_name() {
+    assert_eq!(
+        parse_rtk_message(CODE_CHANGE_BLANK_NAME),
+        RtkMessage::CodeChange {
+            satellite: 5,
+            receiver: 1,
+            frequency: 0,
+            old_code: 1,
+            old_code_name: String::new(),
+            new_code: 2,
+            new_code_name: "2W".to_string(),
+        }
+    );
+}
+
+#[test]
+#[should_panic(expected = "not a number")]
+fn code_change_message_that_cannot_be_parsed_panics() {
+    let _ = parse_rtk_message(CODE_CHANGE_BAD_NUMBER);
 }
