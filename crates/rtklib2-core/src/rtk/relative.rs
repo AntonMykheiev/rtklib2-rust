@@ -19,15 +19,15 @@
 use super::filter;
 use super::residuals::{
     DoubleDifferenceInput, DoubleDifferenceRow, common_satellites, double_difference_covariance,
-    double_differences, zero_difference,
+    double_differences, nonzero, zero_difference,
 };
-use super::slip::{LLI_SLIP, track_for, used_frequencies};
+use super::slip::{LLI_SLIP, receiver_index, track_for, used_frequencies};
 use super::state::{MAX_FREQUENCIES, ObsRecord, StateKey, States};
-use super::update::{TimeUpdate, position, update_states};
+use super::update::{POSITION_STATES, TimeUpdate, position, update_states};
 use super::{Receiver, Rtk, RtkEvent, RtkOptions};
 use crate::ephemeris::{Navigation, SatState};
 use crate::error::Error;
-use crate::math;
+use crate::geometry::sqrt_or_zero;
 use crate::obs::{ObsEpoch, SatObs};
 use crate::sat::{Satellite, System};
 use crate::spp::{Solution, SolutionStatus, TimeOffset, Velocity};
@@ -47,11 +47,12 @@ const MIN_DOUBLE_DIFFERENCES: usize = 4;
 /// The least number of satellites with a valid phase for a `Float` solution; below it the
 /// status is `Dgps`. C: `rtk->sol.ns<4`, `src/rtkpos.c:2135`.
 const MIN_VALID_SATELLITES: usize = 4;
-/// The number of position states, the first of the velocity states, and the first of the
-/// acceleration states. C: `x[0..2]`, `x[3..5]`, `x[6..8]`, `src/rtkpos.c:2194` and `2203`.
-const POSITION_STATES: usize = 3;
-/// The index of the first velocity state.
-const VELOCITY_STATE: usize = 3;
+/// The index of the first velocity state: C `x[3..5]`, `src/rtkpos.c:2203`.
+const VELOCITY_STATE: usize = POSITION_STATES;
+/// The element `yz` of the position block: `P[1+2*nx]`, `src/rtkpos.c:2198`.
+const POSITION_YZ: (usize, usize) = (1, 2);
+/// The element `yz` of the velocity block: `P[5+4*nx]`, `src/rtkpos.c:2207`.
+const VELOCITY_YZ: (usize, usize) = (2, 1);
 
 /// Which code wrote `rr[3..5]` of the C solution last. C writes it in three places: `estpos`
 /// (zeros, `src/pntpos.c:450`), `estvel` (`src/pntpos.c:621`) and `relpos` (the filter
@@ -195,11 +196,6 @@ fn satellite_states(
                 })
         })
         .collect()
-}
-
-/// The value of a residual or a variance as C stores it: 0.0 is `None`.
-fn nonzero(value: f64) -> Option<f64> {
-    (value != 0.0).then_some(value)
 }
 
 /// One epoch. C: `rtkpos`, `src/rtkpos.c:2346-2457`. See [`Rtk::solve`] for the rules of the
@@ -360,25 +356,19 @@ fn single_point(
     failure
 }
 
-/// The square root as the C macro `SQRT` (`src/rtkcmn.c`): 0.0 for a value that is not
-/// above 0 and for NaN.
-fn sqrt_or_zero(x: f64) -> f64 {
-    if x <= 0.0 || x.is_nan() {
-        0.0
-    } else {
-        math::sqrt(x)
-    }
-}
-
 /// The 3 by 3 block of the covariance of the states `first` to `first + 2`, in the order of
-/// C `qr` and `qv`: the three variances, then `P[1]`, `P[1+2*nx]` and `P[2]` for the
-/// position (`src/rtkpos.c:2195-2199`), and the elements `(4,3)`, `(5,4)` and `(5,3)` for
-/// the velocity (2204-2208): the elements `xy`, `yz` and `zx`.
-fn covariance_block(states: &States, first: usize) -> [[f64; 3]; 3] {
+/// C `qr` and `qv`: the three variances, then the elements `xy`, `yz` and `zx`. `P(i, j)` is
+/// row `i`, column `j` (C `P[i+j*nx]`) and the matrix is not bit-symmetric, so each block
+/// names its elements. Position (`src/rtkpos.c:2195-2199`): `xy` is `P[1]` = `(1,0)`, `yz`
+/// is `P[1+2*nx]` = `(1,2)` (line 2198), `zx` is `P[2]` = `(2,0)`. Velocity (2204-2208):
+/// `xy` is `P[4+3*nx]` = `(4,3)`, `yz` is `P[5+4*nx]` = `(5,4)` (line 2207), `zx` is
+/// `P[5+3*nx]` = `(5,3)`. `yz` is the pair `(row, column)` in the block, `(1, 2)` for the
+/// position and `(2, 1)` for the velocity.
+fn covariance_block(states: &States, first: usize, yz: (usize, usize)) -> [[f64; 3]; 3] {
     let p = |a: usize, b: usize| {
         states.covariance(StateKey::Position(first + a), StateKey::Position(first + b))
     };
-    let (xy, yz, zx) = (p(1, 0), p(1, 2), p(2, 0));
+    let (xy, yz, zx) = (p(1, 0), p(yz.0, yz.1), p(2, 0));
     [[p(0, 0), xy, zx], [xy, p(1, 1), yz], [zx, yz, p(2, 2)]]
 }
 
@@ -578,24 +568,19 @@ fn relative_position(
         }
     }
     // the float solution, also when `stat` is `None` (2192-2209)
-    for (out, i) in solution.rr.iter_mut().zip(0..POSITION_STATES) {
-        *out = states.value(StateKey::Position(i)); // 2194
-    }
-    solution.covariance = covariance_block(states, 0);
+    solution.rr[..POSITION_STATES].copy_from_slice(&position(states)); // 2194
+    solution.covariance = covariance_block(states, 0, POSITION_YZ);
     if options.dynamics {
         for (i, out) in solution.rr[VELOCITY_STATE..].iter_mut().enumerate() {
             *out = states.value(StateKey::Position(VELOCITY_STATE + i)); // 2203
         }
-        solution.velocity_covariance = covariance_block(states, VELOCITY_STATE);
+        solution.velocity_covariance = covariance_block(states, VELOCITY_STATE, VELOCITY_YZ);
         solution.writer = VelocityWriter::Filter;
     }
     // 2214-2218: save the phases
     for record in obs {
         let track = track_for(tracks, record.satellite, options);
-        let receiver = match record.receiver {
-            Receiver::Rover => 0,
-            Receiver::Base => 1,
-        };
+        let receiver = receiver_index(record.receiver);
         for (f, phase) in record.phase.iter().enumerate().take(nf) {
             if let Some(phase) = phase.filter(|phase| *phase != 0.0) {
                 track.phase_time[receiver][f] = Some(record.time);
@@ -631,13 +616,17 @@ fn post_fit_test(trace: &[DoubleDifferenceRow], events: &mut Vec<RtkEvent>) {
         if row.residual * row.residual <= fact * variance {
             continue; // 1959
         }
+        // `SQRT` of `src/rtkpos.c:61` is `<=0.0`; `sqrt_or_zero` is `<0.0` (`src/rtkcmn.c:3640`).
+        // They differ only for -0.0 (sqrt gives -0.0, not 0.0). The variance is a sum of two
+        // values of `measurement_variance`: squares times non-negative factors, so it is
+        // never -0.0. A negative value and NaN give 0.0 in both rules.
         events.push(RtkEvent::LargeResidual {
             reference: Some(row.reference),
             satellite: Some(row.satellite),
             kind: row.kind,
             frequency: row.frequency,
             residual: row.residual,
-            sigma: sqrt_or_zero(variance),
+            sigma: sqrt_or_zero(variance), // 1965-1966: `SQRT`, rtkpos.c:61
         }); // 1965-1966
     }
 }
@@ -766,6 +755,42 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert!(matches!(events[0], RtkEvent::PointPositionFailed { .. }));
         assert_eq!(events[1], RtkEvent::NoBaseObservations);
+    }
+
+    /// `src/rtkpos.c:2194-2208`: each off-diagonal element of the position and velocity blocks
+    /// is read from the row and column of C (`P[i+j*nx]` is row i, column j). The matrix has
+    /// `P(i, j) = 100 + 10 * i + j`, so `P(i, j) != P(j, i)`. Expected values from the C index
+    /// rule, written by hand: position `xy` = P(1,0) = 110, `yz` = P(1,2) = 112, `zx` = P(2,0)
+    /// = 120; velocity `xy` = P(4,3) = 143, `yz` = P(5,4) = 154, `zx` = P(5,3) = 153.
+    #[test]
+    fn the_covariance_blocks_read_the_elements_of_c() {
+        let mut states = States::new();
+        for i in 0..9 {
+            let diagonal = 100.0 + 11.0 * i as f64;
+            states.init(StateKey::Position(i), 1.0, diagonal);
+        }
+        for i in 0..9 {
+            for j in (0..9).filter(|j| *j != i) {
+                let value = 100.0 + 10.0 * i as f64 + j as f64;
+                assert!(states.set_covariance(StateKey::Position(i), StateKey::Position(j), value));
+            }
+        }
+        assert_eq!(
+            covariance_block(&states, 0, POSITION_YZ),
+            [
+                [100.0, 110.0, 120.0],
+                [110.0, 111.0, 112.0],
+                [120.0, 112.0, 122.0]
+            ]
+        );
+        assert_eq!(
+            covariance_block(&states, VELOCITY_STATE, VELOCITY_YZ),
+            [
+                [133.0, 143.0, 153.0],
+                [143.0, 144.0, 154.0],
+                [153.0, 154.0, 155.0]
+            ]
+        );
     }
 
     /// 2373 and 2382: the single point position is skipped when the variance of position

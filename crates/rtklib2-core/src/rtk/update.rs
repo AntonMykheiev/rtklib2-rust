@@ -60,7 +60,7 @@ const VAR_ACC: f64 = 10.0 * 10.0;
 const INITIAL_ACCELERATION: f64 = 1E-6;
 /// Number of the position states (C `i<3`), of the velocity states ends at 6 and of the
 /// acceleration states at 9 (`src/rtkpos.c:498-501`).
-const POSITION_STATES: usize = 3;
+pub(super) const POSITION_STATES: usize = 3;
 const VELOCITY_END: usize = 6;
 const ACCELERATION_END: usize = 9;
 /// The mean variance of the position is the sum of 3 variances divided by 3.0. C:

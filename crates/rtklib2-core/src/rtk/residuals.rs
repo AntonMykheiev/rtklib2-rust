@@ -110,7 +110,7 @@ impl ZeroDifference {
 }
 
 /// A residual that is exactly 0.0 is missing. C: `y[..]!=0.0`, `src/rtkpos.c:1091`.
-fn nonzero(value: f64) -> Option<f64> {
+pub(super) fn nonzero(value: f64) -> Option<f64> {
     (value != 0.0).then_some(value)
 }
 
