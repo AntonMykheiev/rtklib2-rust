@@ -2,7 +2,7 @@
 //! later what it gives, against the stored output of the C program `rnx2rtkp` built from the
 //! reference commit.
 //!
-//! Source of every expected value: the stored C output of task RR-63 under
+//! Source of every expected value: the stored C output of tasks RR-63 and RR-76 under
 //! `testdata/reference/` (`.pos` files and trace extracts), described in
 //! `testdata/reference/commands.txt`, sections 13 to 15, and the counts named in the record
 //! of task RR-74. A test here is a rule (an assert) or information (a print); the comment of

@@ -1487,10 +1487,11 @@ the run gps_nodyn was made again with filter B. The program, the command and the
 filters are the ones above. Why dynamics off: with pos1-dynamics=on the initial
 acceleration variance VAR_ACC (src/rtkpos.c line 69) goes through the state
 transition into the position variance, and the covariance after the update is not
-positive in most epochs (counts in the block "Soundness" below; the decision of
-task RR-68, Jira comment 19544). Without dynamics rtkpos sets the position state
+positive (17 of the 20 runs were not sound; counts in the block "Soundness" below;
+the decision of task RR-68, Jira comment 19544). Without dynamics rtkpos sets the position state
 again in every epoch (src/rtkpos.c lines 507 to 511). The run gps_kin stays as it was
-(with dynamics: the one kinematic run with dynamics, information only); the runs
+(with dynamics: the one kinematic run with dynamics; only its epoch 0 is a rule of
+the engine comparison, RR-68 test C; the rest is information); the runs
 gps_static and multi_static are static (udpos returns at src/rtkpos.c line 505 before
 the state transition) and stay as they were.
 Result: the 17 runs (the 16 of list L and gps_nodyn) end with exit code 0, write a
@@ -1503,14 +1504,14 @@ extracts are byte equal (cmp, 51 files). Every run was also made once more witho
 the filter B pattern). The 16 option files of list L have the line
 "pos1-dynamics      =off" in place of "pos1-dynamics      =on" (same column); the file
 rtk_gps_baselen.conf also has "pos2-basesig       =0.01" in place of "=0.001"
-(Targets). Section 13 (c) was updated by task RR-76 (the five lines in which rtk_multi_kin.conf
-differs from rtk_gps_kin.conf, and the sizes of the option files).
+(Targets). Section 13 (c) was updated by task RR-76 (the five lines in which
+rtk_multi_kin.conf differs from rtk_gps_kin.conf, and the sizes of the option files).
 
 Targets. Five runs have a start value that may change (the record of RR-63, rule 5;
 the run gps_baselen was added by task RR-76). This table lists every value that was
 tried, in order, and what the run gave. The runs were made with the commands above;
-the output of the values that were not kept is not stored. The counts of the first
-three entries below were measured again on the new runs of task RR-76.
+the output of the values that were not kept is not stored. Every count below is on
+the new runs of task RR-76.
 
   gps_reject  pos2-rejphase=0.02, pos2-rejcode=2: 1751 lines "outlier rejected" (message
               1378) and 764 lines $SAT with rejc 2 or more (the bias state of that
@@ -1526,10 +1527,10 @@ three entries below were measured again on the new runs of task RR-76.
               2097 (the output of 35, 40 and 45 is not stored). Without dynamics
               rtkpos returns at line 2379 when pntpos fails, so relpos runs only
               with 4 or more rover satellites, and in each such epoch the base has
-              the same satellites above the mask (4 or 5; planner measurement on the full
-              trace, not stored). The 4 lines 2097 of the
-              old run with dynamics came from the rejection of all 16 residuals
-              (v up to 84472 m), not from the mask. New target (planner decision on
+              the same satellites above the mask (4 or 5; planner measurement on the
+              full trace, not stored). The 4 lines 2097 of the old run with
+              dynamics came from the rejection of all 16 residuals (v up to
+              84472 m), not from the mask. New target (planner decision on
               RR-76, 2026-12-06): fewer solution lines than gps_nodyn (92 against
               115), each epoch without a line has a line "point pos error" (28, all
               "gdop error": 23 with 4 and 5 with 5 satellites), and no $SAT line
@@ -1613,7 +1614,8 @@ Run rtk_gps_nodyn
   Files:      rover, base, navigation = GPS_ROVER, GPS_BASE, GPS_NAV
   Differences from the common option file (section 13): pos1-dynamics=off
   Filter:     B (the double differences; filter A before task RR-76)
-  Used by:    S4-7 (RR-69)
+  Used by:    S4-7 (RR-69), RR-75 (the double differences of filter B), RR-68 (test A)
+  Same files: rtk_gps_outage.pos and .pos.stat have the SHA-256 of this run (its extract differs)
   Exit code:  0
   Stored:
     testdata/reference/rtk_gps_nodyn.conf, 1985 bytes
@@ -2047,8 +2049,8 @@ Run rtk_multi_l3
 
 Soundness (task RR-76). A run is sound when the covariance that C prints is a
 covariance. C prints 0 for a negative or NaN variance (src/solution.c line 63:
-#define SQRT(x) ((x)<0.0||(x)!=(x)?0.0:sqrt(x)), used at lines 1259 to 1261 for sdn, sde
-and sdu) and the signed root of a covariance (sqvar, lines 132 to 135) for sdne, sdeu
+#define SQRT(x) ((x)<0.0||(x)!=(x)?0.0:sqrt(x)), used at lines 1261 and 1262 for sdn,
+sde and sdu) and the signed root of a covariance (sqvar, lines 132 to 135) for sdne, sdeu
 and sdun. The test uses only the printed values of the .pos file. A run is sound when
 (a) no solution line has sdn, sde or sdu printed as 0.0000, and (b) no line breaks
 "the absolute covariance is at most the product of the two deviations" in the printed
@@ -2062,7 +2064,7 @@ repository root; the field numbers are those of the .pos file of section 15 (p))
 
 Result on the stored files (run, solution lines, count (a), count (b)):
 
-  rtk_gps_kin          120    69    94   with dynamics, information only (RR-68)
+  rtk_gps_kin          120    69    94   with dynamics; only epoch 0 is a rule (RR-68, test C)
   rtk_gps_static       120     0     0
   rtk_gps_nodyn        115     0     0
   rtk_gps_l1           115     0     0
@@ -2102,13 +2104,19 @@ near a variance of 1e-6 m2; this reading is the planner's, not measured here). T
 break is small and is only where sdn is at the mm
 level. Measured on the stored files: lines with sdn below 0.0025 m (grep -v '^%' file |
 awk '$8<0.0025' | wc -l): multi_kin 10 of 120, multi_l3 18 of 120. Later rules (planner
-decision of 2026-12-06 on the task RR-76) use the positions and the integer columns of
-these two runs (Q, ns, age, ratio, and the time) and use their six deviations only as
-information. The same holds for gps_kin (with dynamics). The runs gps_static,
-multi_static, gps_nodyn and the 14 other runs of list L are sound; their deviations
-are rules. The table that measures how far the deviations of each run move when
-the last bit of the input changes is in the Jira issue RR-76 (planner decision, comment
-19554; it is a measure of the port, not of the C output).
+decision of 2026-12-06 on the task RR-76) use the time, the position (within its
+bound), Q and ns (integers) and age and ratio (each within its bound) of these two
+runs, and use their six deviations only as information. gps_kin (with dynamics):
+only its epoch 0 is a rule of the engine comparison (RR-68, test C); the rest is
+information. The runs gps_static, multi_static, gps_nodyn and the 14 other runs of
+list L are sound by (a) and (b). A deviation of a kinematic run is a rule only after
+the second gate of epic RR-62, section 8 (comment 19556). Comment 19554 measured it
+below the bound for gps_nodyn, gps_l1, gps_age, gps_outage, gps_reject, gps_gf,
+gps_mask, gps_niter and multi_dop. It is open for gps_iono, gps_iflc, gps_ztd,
+gps_ztdgrad, gps_intp and gps_baselen. The table that measures how far the
+deviations of each run move when the last bit of the input changes is in the Jira
+issue RR-76 (planner decision, comment 19554; it is a measure of the port, not of
+the C output).
 
 Size of the new data files of the task RR-63 (bytes, without commands.txt):
   testdata/rinex/30400920.05o                  74854
@@ -2171,9 +2179,10 @@ the text of satno2id (Gnn, Rnn, Enn, Jnn, Cnn, Inn; src/rtkcmn.c lines 508 to 52
     decimal arithmetic on the time text of the two RINEX files, epoch by epoch): the
     absolute time difference is above 0.005 s in 47 epochs; 42 of them have the message
     "age of differential error" and the other 5 (the epochs 00:57:30 to 00:59:30) end
-    at the "point pos error" before that test (section 14, run gps_age); it is exactly 0.005 s in 7 epochs (epochs 67 to 73,
-    rover 00:33:00.003 to 00:36:00.003, base at .998 s of the second before) and none of
-    them has the message; it is below 0.005 s in 66 epochs and none has the message.
+    at the "point pos error" before that test (section 14, run gps_age); it is exactly
+    0.005 s in 7 epochs (epochs 67 to 73, rover 00:33:00.003 to 00:36:00.003, base at
+    .998 s of the second before) and none of them has the message;
+    it is below 0.005 s in 66 epochs and none has the message.
     The reason for the 7 is the float: sol.age is a float (src/rtklib.h line 934),
     line 2030 turns dt into a float and line 2031 compares that float with maxtdiff
     (a double). In double arithmetic (a script that follows timediff and epoch2time,
@@ -2193,15 +2202,17 @@ the text of satno2id (Gnn, Rnn, Enn, Jnn, Cnn, Inn; src/rtkcmn.c lines 508 to 52
     .pos lines by the time of week rounded to 1 s):
     - "age of differential error" (relpos returns at line 2034, before udstate and
       ddres; the state copy of line 2124 is not reached). Run gps_age (the only run with
-      out-outsingle=on): 42 epochs have a .pos line with Q=5 and 5 have no line
-      (see the run gps_age in section 14: the pntpos failure leaves NONE). The Q5
+      out-outsingle=on): 42 epochs, each with a .pos line with Q=5 (the 5 other epochs
+      above 0.005 s end at the "point pos error" before the age test; see the bullet
+      "point pos error" and section 14, run gps_age). The Q5
       line holds the single point solution of the rover: the position, ns (the
       number of satellites of the single point solution) and the six deviations come
       from pntpos (src/pntpos.c lines 450 to 455); age is the age of line 2030
       (0.01 in all 42 lines); ratio is 0.0 (line 456). Checked: ns of each of the
       42 lines is equal to the number of $SAT lines of the first frequency of the
       same epoch, and the position of each line is 0.17 m to 14.88 m from the $POS
-      position of the same epoch (ECEF distance, WGS84 conversion of the .pos position) (the latter is the filter state, see (s)).
+      position of the same epoch (the latter is the filter state, see (s); ECEF
+      distance, WGS84 conversion of the .pos position).
     - "not enough double-differenced residual" (the iteration loop of relpos stops
       at the break of line 2099 after the message of line 2097, with stat NONE; the
       state copy is not reached). With out-outsingle=off the epoch has no line. No
@@ -2212,13 +2223,13 @@ the text of satno2id (Gnn, Rnn, Enn, Jnn, Cnn, Inn; src/rtkcmn.c lines 508 to 52
       gps_intp with dynamics had it in its last epoch (00:59:30). In the new run
       without dynamics pntpos fails first in that epoch ("point pos error", gdop
       error) and rtkpos returns at line 2379, before the test of line 2412; the
-      epoch has no line.
+      epoch has no line. No stored run reaches this path since task RR-76; a rule test of
+      the engine covers it (task RR-75; decision of the coordinator on RR-76, 2026-12-06).
     - "point pos error" with pos1-dynamics=off (rtkpos returns at line 2379 after
       outsolstat): the epoch has no line. Run gps_nodyn and every GPS run of L except
       gps_mask: 5 epochs (00:57:30 to 00:59:30, all "gdop error"); gps_mask: 28
       epochs; multi_kin, multi_dop, multi_l3: none. These are all the epochs without
-      a line in these runs, except the epochs of the age error in gps_age, which have
-      a Q5 line. With dynamics on the epoch goes on to relpos, and the lines are
+      a line in these runs. With dynamics on the epoch goes on to relpos, and the lines are
       written when relpos gives a stat (for example run gps_kin: 4 messages "point
       pos error" and 120 lines).
     No stored run has the messages "rover initial position error", "filter error",
