@@ -27,7 +27,7 @@ use rtklib2_core::obs::ObsEpoch;
 use rtklib2_core::rtk::{
     DoubleDifference, DoubleDifferencePass, ResidualKind, Rtk, RtkEvent, RtkMode,
 };
-use rtklib2_core::sat::System;
+use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::spp::{Solution, SolutionStatus};
 use rtklib2_core::time::Time;
 use rtklib2_formats::pos::{PosHeader, PosWriter};
@@ -292,7 +292,7 @@ fn assert_optional(
 
 /// The systems of the clock values `dtr[1]` to `dtr[5]` that `$CLK` prints, in this order: the
 /// time offsets GLONASS, Galileo, BeiDou, NavIC and QZSS from GPS (C `src/pntpos.c:443-448`;
-/// the QZSS value exists only with the C flag `QZSDT`, 447-449).
+/// the QZSS value exists only with the C flag `QZSDT`, 447-449; `QZSDT` is defined at line 34).
 const CLOCK_OFFSET_SYSTEMS: [System; 5] = [
     System::Glonass,
     System::Galileo,
@@ -303,11 +303,18 @@ const CLOCK_OFFSET_SYSTEMS: [System; 5] = [
 
 /// The status views of `rtk` after a call that gave `solution`, against the status epoch `c`
 /// (rule R1 a to f of RR-75, with the changes a to d of rule R3 of RR-69). The asserts are
-/// exact (`==`) for the identities of the float solution (C 2194, 2203, 501), and within the
-/// `STAT_*` bounds for the printed numbers. Panics on a difference; `largest` gets every
-/// difference.
+/// exact (`==`) for the identities of the float solution (C 2194, 2203, 501) and for the values
+/// that C prints as the constant 0.0 (bullet c), and within the `STAT_*` bounds for the other
+/// printed numbers. Panics on a difference; `largest` gets every difference.
 ///
-/// * a. Every view has `options.frequencies` entries (C 228-229 and 310).
+/// Limit: with dynamics on, the velocity identity (`states.velocity` is the velocity of the
+/// solution) holds only for a solution that passed C line 2203; a `Single` solution returned at
+/// line 2034 before it, so the identity would not hold for it. No run of rule R3 has dynamics on
+/// with a `Single` solution.
+///
+/// * a. Every view has `options.frequencies` entries (C 228-229 and 310). With the
+///   ionosphere-free combination C counts 1 frequency (`NF`, `src/rtkpos.c:79`); no run of
+///   this task uses it.
 /// * b. `states.position` equals `solution.position` for every solution except
 ///   `SolutionStatus::Single`: C 2030-2034 returns before the state update, and 2402-2404
 ///   keeps the single point solution. `$POS` is compared with `states.position` in every case
@@ -672,7 +679,14 @@ pub fn assert_events(
     for (event, line) in events.iter().zip(lines) {
         let what =
             |name: &str| format!("{context}epoch {index}: {event:?} against {line:?}: {name}");
-        let satellite = |number: u8| satellite_of_c_number(number);
+        // a port satellite equals the satellite of a C number
+        let same_satellite = |port: &Satellite, number: u8, name: &str| {
+            assert_eq!(Some(*port), satellite_of_c_number(number), "{}", what(name));
+        };
+        // the port frequency (from 0) plus 1 is the printed frequency
+        let same_frequency = |frequency: usize, printed: u8| {
+            assert_eq!(frequency + 1, usize::from(printed), "{}", what("frequency"));
+        };
         let message = match line {
             RtkTraceLine::Message { message, .. } => Some(message),
             _ => None,
@@ -719,18 +733,8 @@ pub fn assert_events(
                 }),
                 _,
             ) => {
-                assert_eq!(
-                    Some(*port_satellite),
-                    satellite(*number),
-                    "{}",
-                    what("satellite")
-                );
-                assert_eq!(
-                    frequency + 1,
-                    usize::from(*printed),
-                    "{}",
-                    what("frequency")
-                );
+                same_satellite(port_satellite, *number, "satellite");
+                same_frequency(*frequency, *printed);
                 let difference = (jump - wanted).abs();
                 assert_within(
                     place,
@@ -757,30 +761,15 @@ pub fn assert_events(
                 }),
                 _,
             ) => {
-                assert_eq!(
-                    Some(*reference),
-                    satellite(*c_reference),
-                    "{}",
-                    what("reference")
-                );
-                assert_eq!(
-                    Some(*port_satellite),
-                    satellite(*number),
-                    "{}",
-                    what("satellite")
-                );
+                same_satellite(reference, *c_reference, "reference");
+                same_satellite(port_satellite, *number, "satellite");
                 let wanted_kind = if *code {
                     ResidualKind::Code
                 } else {
                     ResidualKind::Phase
                 };
                 assert_eq!(*kind, wanted_kind, "{}", what("kind"));
-                assert_eq!(
-                    frequency + 1,
-                    usize::from(*printed),
-                    "{}",
-                    what("frequency")
-                );
+                same_frequency(*frequency, *printed);
                 let difference = (residual - wanted).abs();
                 assert_within(
                     place,
@@ -810,7 +799,7 @@ pub fn assert_events(
                 _,
             ) => {
                 let pairs = |port: &Option<_>, number: u8| match port {
-                    Some(port) => satellite(number) == Some(*port),
+                    Some(port) => satellite_of_c_number(number) == Some(*port),
                     None => number == 0,
                 };
                 assert!(pairs(reference, *c_reference), "{}", what("reference"));
@@ -822,12 +811,7 @@ pub fn assert_events(
                     other => panic!("{}", what(&format!("kind letter {other:?}"))),
                 };
                 assert_eq!(*kind, wanted_kind, "{}", what("kind"));
-                assert_eq!(
-                    frequency + 1,
-                    usize::from(*printed),
-                    "{}",
-                    what("frequency")
-                );
+                same_frequency(*frequency, *printed);
                 let difference = (residual - wanted).abs();
                 assert_within(
                     place,
@@ -858,18 +842,8 @@ pub fn assert_events(
                     count: wanted,
                 },
             ) => {
-                assert_eq!(
-                    Some(*port_satellite),
-                    satellite(*number),
-                    "{}",
-                    what("satellite")
-                );
-                assert_eq!(
-                    frequency + 1,
-                    usize::from(*printed),
-                    "{}",
-                    what("frequency")
-                );
+                same_satellite(port_satellite, *number, "satellite");
+                same_frequency(*frequency, *printed);
                 assert_eq!(count, wanted, "{}", what("count"));
             }
             _ => panic!("{}", what("no field rule in RR-69 (or the kinds differ)")),
