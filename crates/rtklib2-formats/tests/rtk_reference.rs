@@ -19,14 +19,18 @@ use common::{
     DEVIATION_BOUND, Largest, POSITION_BOUND, PointErrorMessage, PosDifference,
     RTK_KINEMATIC_DEVIATION_BOUND, RTK_RUNS, RtkMessage, RtkTraceEpoch, RtkTraceLine, TIME_BOUND,
     assert_rtk_pos_line, compare_pos_line, conf_value, parse_pos_lines, parse_rtk_trace_extract,
-    print_largest, read_rtk_run_file,
+    parse_stat, print_largest, read_rtk_run_file, satellite_of_c_number,
 };
-use rtk_harness::{RtkRun, navsys_systems, pair_base_epochs, read_rtk_run};
+use rtk_harness::{
+    FieldLargest, RtkRun, assert_double_differences, assert_status_views, navsys_systems,
+    pair_base_epochs, pos_solution_lines, read_rtk_run, solution_from_pos_line,
+};
 use rtklib2_core::Error;
+use rtklib2_core::coord::{ecef_to_geodetic, enu_rotation};
 use rtklib2_core::obs::ObsEpoch;
-use rtklib2_core::rtk::{Rtk, RtkEvent, RtkMode, RtkOptions};
-use rtklib2_core::sat::System;
-use rtklib2_core::spp::Solution;
+use rtklib2_core::rtk::{DoubleDifferencePass, ResidualKind, Rtk, RtkEvent, RtkMode, RtkOptions};
+use rtklib2_core::sat::{Satellite, System};
+use rtklib2_core::spp::{Solution, SolutionStatus, Spp, SppOptions};
 use rtklib2_core::time::Time;
 
 /// Number of epochs of every run and of every trace extract (RR-63, `commands.txt`,
@@ -435,6 +439,28 @@ fn print_information(
     );
 }
 
+/// Information (S-R21), printed and never asserted: the number of stored solution lines of
+/// the `.pos` file of `name` whose whole text equals the `PosWriter` text of the `Ok`
+/// solutions, in order (helper `pos_solution_lines`). The debug build does not reproduce the
+/// C text (K15), so this number is not a rule.
+fn print_text_information(name: &str, solutions: &[&Solution]) {
+    let stored = read_rtk_run_file(name, ".pos");
+    let stored: Vec<&str> = stored
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with('%'))
+        .collect();
+    let written = pos_solution_lines(solutions);
+    let equal = written
+        .iter()
+        .zip(&stored)
+        .filter(|(a, b)| a.as_str() == **b)
+        .count();
+    println!(
+        "{name}: .pos lines with the whole C text (information, S-R21): {equal} of {}",
+        stored.len()
+    );
+}
+
 /// The rules of a pair of rover and base epochs of a stored run of GPS only (tests A and B).
 /// Source: the stored `.pos` file, its trace extract and its option file of the run.
 ///
@@ -499,6 +525,8 @@ fn check_pair_run(name: &str, deviation_bound: f64) {
     assert_eq!(next_line, lines.len(), "{name}: lines of the .pos file");
     print_information(name, &differences, outcome.counts, trace_counts(&trace));
     print_largest(&largest);
+    let oks: Vec<&Solution> = outcome.results.iter().flatten().collect();
+    print_text_information(name, &oks);
 }
 
 /// Test A, rule (see [`check_pair_run`]) and information: the run `gps_nodyn` (kinematic, no
@@ -586,4 +614,370 @@ fn rtk_gps_kin_agrees_at_the_first_epoch() {
         DEVIATION_BOUND,
     );
     print_largest(&largest);
+    let oks: Vec<&Solution> = outcome.results.iter().flatten().collect();
+    print_text_information("gps_kin", &oks);
+}
+
+/// The options of the run `gps_kin` (kinematic, dynamics on), for the rule tests below.
+fn kinematic_options() -> (RtkRun, RtkOptions) {
+    let run = read_rtk_run("gps_kin");
+    let options = gps_pair_options(&run);
+    (run, options)
+}
+
+/// The single point position of the engine: `Spp::new` with the three fields that `Rtk::new`
+/// takes from the options (`rtk.rs:198-202`) and the default of the rest.
+fn engine_spp(options: &RtkOptions, rover: &ObsEpoch, run: &RtkRun) -> Result<Solution, Error> {
+    let mut spp = SppOptions::default();
+    spp.elevation_mask = options.elevation_mask;
+    spp.systems = options.systems.clone();
+    spp.raim = options.raim;
+    Spp::new(spp).solve(rover, &run.nav)
+}
+
+/// Test T1, rule R1 (RR-75): the views of the engine against the status file of the two sound
+/// runs `gps_static` (120 `Ok` epochs, dynamics on, static) and `gps_nodyn` (115 `Ok` epochs).
+/// Source of the expected values: the stored `rtk_<run>.pos.stat` (C `rtkoutstat`,
+/// `src/rtkpos.c:217-323`), the identities of C 501, 2194 and 2203, and the bounds of
+/// `tests/common/mod.rs` (one print step of each C format). Information: the largest
+/// difference of each field with its epoch.
+#[test]
+fn rtk_views_agree_with_the_c_status_file() {
+    for (name, epochs) in [("gps_static", 120), ("gps_nodyn", 115)] {
+        let run = read_rtk_run(name);
+        let stat = parse_stat(&read_rtk_run_file(name, ".pos.stat"));
+        assert_eq!(stat.len(), epochs, "{name}: status epochs");
+        let mut rtk = Rtk::new(gps_pair_options(&run)).expect("valid options");
+        let mut largest = FieldLargest::default();
+        let mut next = 0;
+        for (index, rover) in run.rover.iter().enumerate() {
+            let base = run.base_epoch(index).expect("a base epoch");
+            let Ok(solution) = rtk.solve(rover, base, &run.base_position, &run.nav) else {
+                continue;
+            };
+            let c = stat
+                .get(next)
+                .unwrap_or_else(|| panic!("{name}: no status epoch is left"));
+            next += 1;
+            assert_eq!(c.stat, solution.status.q(), "{name}: epoch {index}: stat"); // C 219
+            assert_status_views(
+                &format!("{name}: "),
+                index,
+                &rtk,
+                &solution,
+                c,
+                &mut largest,
+            );
+        }
+        assert_eq!(next, epochs, "{name}: Ok epochs");
+        largest.print(name);
+    }
+}
+
+/// Test T2, rule R2 (RR-75): the double differences of `gps_nodyn` against the `3 sat=` lines
+/// of `rtk_gps_nodyn_trace.txt` (C `src/rtkpos.c:1418-1420`): the count, the keys, the lock,
+/// the pass split (`n` rows of `Iteration(0)`, then `n` of `PostFit`: the C order, `commands.txt`
+/// (t)), and the numbers within the `TRACE_*` bounds. The sums are the counts of the stored
+/// file: 2440 and 2440 (record of RR-75, F9). Information: the largest difference of each field.
+#[test]
+fn rtk_double_differences_agree_with_the_c_trace() {
+    let run = read_rtk_run("gps_nodyn");
+    let trace = parse_rtk_trace_extract(&read_rtk_run_file("gps_nodyn", "_trace.txt"));
+    assert_eq!(trace.len(), EPOCHS);
+    let mut rtk = Rtk::new(gps_pair_options(&run)).expect("valid options");
+    assert_eq!(rtk.options().iterations, 1);
+    let mut largest = FieldLargest::default();
+    let (mut iteration, mut post_fit) = (0, 0);
+    for (index, (rover, c)) in run.rover.iter().zip(&trace).enumerate() {
+        let base = run.base_epoch(index).expect("a base epoch");
+        let _ = rtk.solve(rover, base, &run.base_position, &run.nav);
+        let rows = rtk.double_differences();
+        assert_double_differences("gps_nodyn: ", index, rows, c, &mut largest);
+        let in_pass = |pass| rows.iter().filter(|row| row.pass == pass).count();
+        iteration += in_pass(DoubleDifferencePass::Iteration(0));
+        post_fit += in_pass(DoubleDifferencePass::PostFit);
+    }
+    assert_eq!((iteration, post_fit), (2440, 2440));
+    largest.print("gps_nodyn");
+}
+
+/// Test T3, rule R3 (RR-75; C 2374-2382, 2402-2404, 2412-2416): `output_single` on, a base
+/// epoch without records: the solution is the single point solution of the engine's `Spp`
+/// (`==`), with the age 0 (C `src/pntpos.c:456`), the event `NoBaseObservations`, no double
+/// difference, and no state. The tracks are the 8 GPS satellites of the rover epoch (7 used).
+#[test]
+fn rtk_without_base_records_gives_the_single_point_position() {
+    let (run, mut options) = kinematic_options();
+    options.output_single = true;
+    let mut rtk = Rtk::new(options.clone()).expect("valid options");
+    let rover = &run.rover[0];
+    let mut base = run.base_epoch(0).expect("a base epoch").clone();
+    base.satellites.clear();
+    let solution = rtk
+        .solve(rover, &base, &run.base_position, &run.nav)
+        .expect("a single point solution");
+    let single = engine_spp(&options, rover, &run).expect("a single point position");
+    assert_eq!(solution.status, SolutionStatus::Single);
+    assert_eq!(rtk.events(), [RtkEvent::NoBaseObservations]);
+    assert_eq!(solution.time, single.time);
+    assert_eq!(solution.position, single.position);
+    assert_eq!(solution.covariance, single.covariance);
+    assert_eq!(solution.clock_bias, single.clock_bias);
+    assert_eq!(solution.time_offsets, single.time_offsets);
+    assert_eq!(solution.satellites, single.satellites);
+    assert_eq!(solution.velocity, single.velocity);
+    assert_eq!(solution.raim_excluded, single.raim_excluded);
+    assert_eq!((solution.age, solution.ratio), (Some(0.0), None));
+    assert!(rtk.double_differences().is_empty());
+    let states = rtk.states();
+    assert_eq!(
+        (states.position, states.velocity, states.acceleration),
+        (None, None, None)
+    );
+    assert_eq!(states.troposphere, [None, None]);
+    let mut expected: Vec<Satellite> = rover.satellites.iter().map(|sat| sat.satellite).collect();
+    expected.sort();
+    expected.dedup();
+    let views = rtk.satellites();
+    let listed: Vec<Satellite> = views.iter().map(|view| view.satellite).collect();
+    assert_eq!(listed, expected);
+    assert_eq!(
+        views.iter().filter(|view| view.spp_valid).count(),
+        solution.satellites
+    );
+}
+
+/// Test T4, rule R4 (RR-75; C 1036, 2014-2019): the base position `[0, 0, 0]` gives
+/// `BasePositionUnknown` and the event `BasePositionError`; no double difference; the time
+/// update did not run, so no state.
+#[test]
+fn rtk_with_a_zero_base_position_gives_base_position_unknown() {
+    let (run, options) = kinematic_options();
+    let mut rtk = Rtk::new(options).expect("valid options");
+    let base = run.base_epoch(0).expect("a base epoch");
+    let result = rtk.solve(&run.rover[0], base, &[0.0; 3], &run.nav);
+    assert_eq!(result, Err(Error::BasePositionUnknown));
+    assert_eq!(rtk.events(), [RtkEvent::BasePositionError]);
+    assert!(rtk.double_differences().is_empty());
+    let states = rtk.states();
+    assert_eq!(
+        (states.position, states.velocity, states.acceleration),
+        (None, None, None)
+    );
+}
+
+/// Test T5, rule R5 (RR-75; C 2374-2381, 496-503, 1036, 2079-2082): a rover epoch without
+/// pseudoranges. The single point position fails (the error of the engine's `Spp` on the same
+/// epoch), the dynamics let the call go on, the states come from the zero solution of
+/// `rtkinit` (C `initx` from `sol.rr`), and `RoverPositionUnknown` comes before the first
+/// `ddres`.
+#[test]
+fn rtk_without_rover_pseudoranges_gives_rover_position_unknown() {
+    let (run, options) = kinematic_options();
+    let mut rover = run.rover[0].clone();
+    for signal in rover.satellites.iter_mut().flat_map(|sat| &mut sat.signals) {
+        signal.pseudorange = None;
+    }
+    let error = engine_spp(&options, &rover, &run).expect_err("no pseudorange");
+    let mut rtk = Rtk::new(options).expect("valid options");
+    let base = run.base_epoch(0).expect("a base epoch");
+    let result = rtk.solve(&rover, base, &run.base_position, &run.nav);
+    assert_eq!(result, Err(Error::RoverPositionUnknown));
+    let failed = RtkEvent::PointPositionFailed { error };
+    assert_eq!(rtk.events(), [failed, RtkEvent::RoverPositionError]);
+    let states = rtk.states();
+    assert_eq!(states.position, Some([0.0; 3]));
+    assert_eq!(states.velocity, Some([0.0; 3]));
+    assert_eq!(states.acceleration, Some([1e-6; 3])); // C 501
+    assert!(rtk.double_differences().is_empty());
+}
+
+/// Test T6, rule R6 (RR-75; C 2096-2099; rule 10 of comment 19564): a base epoch with only
+/// the record of G11 leaves no common double difference: `TooFewDoubleDifferences` with count
+/// 0 and its event. The pass `Iteration(0)` made no row.
+#[test]
+fn rtk_with_one_common_satellite_gives_too_few_double_differences() {
+    let (run, options) = kinematic_options();
+    let mut rtk = Rtk::new(options).expect("valid options");
+    let g11 = satellite_of_c_number(11).expect("G11");
+    let mut base = run.base_epoch(0).expect("a base epoch").clone();
+    base.satellites.retain(|sat| sat.satellite == g11);
+    assert_eq!(base.satellites.len(), 1);
+    let result = rtk.solve(&run.rover[0], &base, &run.base_position, &run.nav);
+    assert_eq!(result, Err(Error::TooFewDoubleDifferences { count: 0 }));
+    assert_eq!(
+        rtk.events(),
+        [RtkEvent::TooFewDoubleDifferences { count: 0 }]
+    );
+    assert!(rtk.double_differences().is_empty());
+}
+
+/// The `3 sat=` lines of the epoch 0 of `rtk_gps_kin_trace.txt` as (reference, satellite, code,
+/// frequency from 1), in the file order.
+fn first_pass_keys() -> Vec<(u8, u8, bool, u8)> {
+    let trace = parse_rtk_trace_extract(&read_rtk_run_file("gps_kin", "_trace.txt"));
+    trace[0]
+        .lines
+        .iter()
+        .filter_map(|line| match line {
+            RtkTraceLine::DoubleDifference(line) => {
+                Some((line.reference, line.satellite, line.code, line.frequency))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Test T7, rule R7 (RR-75; C 1985, 496-511, 1036, 2065-2113, 2115, 2124-2125 not reached,
+/// 2192-2199, 2231), for the options of `gps_kin` with huge innovation limits (A) and the same
+/// without dynamics (B). The pseudoranges of the base epoch are moved by minus the distance of
+/// the rover (single point position, from a helper engine) along the line of sight, so the
+/// code double differences are 0 and the post-fit test of the rover fails: the states stay as
+/// the time update left them. Expected: the 24 rows of the first C pass (keys from the trace
+/// of `gps_kin`), no `PostFit` row, the position of the engine's `Spp`, the covariance
+/// `VAR_POS` (C 66, 498) on the diagonal, and the count of that `Spp`.
+#[test]
+fn rtk_with_failed_post_fit_residuals_keeps_the_predicted_states() {
+    let (run, mut options) = kinematic_options();
+    options.max_innovation_code = 1e9;
+    options.max_innovation_phase = 1e9;
+    let mut without_dynamics = options.clone();
+    without_dynamics.dynamics = false;
+    for options in [options, without_dynamics] {
+        let rover = &run.rover[0];
+        let base = run.base_epoch(0).expect("a base epoch");
+        let mut helper = Rtk::new(options.clone()).expect("valid options");
+        let first = helper
+            .solve(rover, base, &run.base_position, &run.nav)
+            .expect("first");
+        let views = helper.satellites();
+        let p = first.position;
+        let east_north_up = enu_rotation(&ecef_to_geodetic(&p));
+        let mut moved = base.clone();
+        for record in &mut moved.satellites {
+            let Some(view) = views.iter().find(|view| view.satellite == record.satellite) else {
+                continue;
+            };
+            let (Some(az), Some(el)) = (view.azimuth, view.elevation) else {
+                continue;
+            };
+            let local = [az.sin() * el.cos(), az.cos() * el.cos(), el.sin()];
+            // the unit vector to the satellite: E' * local
+            let unit: Vec<f64> = (0..3)
+                .map(|k| {
+                    east_north_up
+                        .iter()
+                        .zip(&local)
+                        .map(|(row, l)| row[k] * l)
+                        .sum()
+                })
+                .collect();
+            let delta = -unit.iter().zip(&p).map(|(u, p)| u * p).sum::<f64>();
+            for range in record
+                .signals
+                .iter_mut()
+                .filter_map(|s| s.pseudorange.as_mut())
+            {
+                *range += delta;
+            }
+        }
+        let mut rtk = Rtk::new(options.clone()).expect("valid options");
+        let solution = rtk
+            .solve(rover, &moved, &run.base_position, &run.nav)
+            .expect("a float solution");
+        let single = engine_spp(&options, rover, &run).expect("a single point position");
+        let context = format!("dynamics {}", options.dynamics);
+        assert_eq!(solution.status, SolutionStatus::Float, "{context}");
+        assert_eq!(rtk.events(), [], "{context}");
+        let rows = rtk.double_differences();
+        let keys = first_pass_keys();
+        assert_eq!(rows.len(), 24, "{context}");
+        assert!(keys.len() >= rows.len());
+        for (row, key) in rows.iter().zip(&keys) {
+            assert_eq!(row.pass, DoubleDifferencePass::Iteration(0), "{context}");
+            let kind = if key.2 {
+                ResidualKind::Code
+            } else {
+                ResidualKind::Phase
+            };
+            assert_eq!(
+                Some(row.reference),
+                satellite_of_c_number(key.0),
+                "{context}"
+            );
+            assert_eq!(
+                Some(row.satellite),
+                satellite_of_c_number(key.1),
+                "{context}"
+            );
+            assert_eq!(
+                (row.kind, row.frequency + 1),
+                (kind, usize::from(key.3)),
+                "{context}"
+            );
+        }
+        assert_eq!(solution.position, single.position, "{context}");
+        let var_pos = 900.0; // C `VAR_POS` (66): 30 m squared
+        let diagonal = [
+            [var_pos, 0.0, 0.0],
+            [0.0, var_pos, 0.0],
+            [0.0, 0.0, var_pos],
+        ];
+        assert_eq!(solution.covariance, diagonal, "{context}");
+        assert_eq!(solution.satellites, single.satellites, "{context}");
+        assert_eq!(rtk.states().position, Some(solution.position), "{context}");
+    }
+}
+
+/// Test T8, rule R8 (RR-75; `src/postpos.c:461`, D15): a rover epoch without records after a
+/// good epoch gives `NoObservations`, clears the double differences and keeps the satellites
+/// and the states.
+#[test]
+fn rtk_without_rover_records_keeps_the_views() {
+    let (run, options) = kinematic_options();
+    let mut rtk = Rtk::new(options).expect("valid options");
+    let base = run.base_epoch(0).expect("a base epoch");
+    rtk.solve(&run.rover[0], base, &run.base_position, &run.nav)
+        .expect("epoch 0");
+    assert!(!rtk.double_differences().is_empty());
+    let (satellites, states) = (rtk.satellites(), rtk.states());
+    let mut rover = run.rover[1].clone();
+    rover.satellites.clear();
+    let base = run.base_epoch(1).expect("a base epoch");
+    let result = rtk.solve(&rover, base, &run.base_position, &run.nav);
+    assert_eq!(result, Err(Error::NoObservations));
+    assert!(rtk.double_differences().is_empty());
+    assert_eq!(rtk.satellites(), satellites);
+    assert_eq!(rtk.states(), states);
+}
+
+/// Test T9, rule R9 (RR-75; `src/solution.c:132-134`, `outpos` 1259-1263): for each of the
+/// 20 runs, `PosWriter` writes the solution lines of the stored `.pos` file byte for byte
+/// when its input is built from the line itself (helpers `solution_from_pos_line` and
+/// `pos_solution_lines`). The header is not compared: the RTK header has the line `% ref pos`
+/// that `PosWriter` does not write (S6). The round trip changes each value by about 1e-15 of
+/// its size, far below half a print step, so the text does not depend on the last bits of the
+/// math library; this is not a byte rule on the output of the engine (K15). 2307 lines.
+#[test]
+fn pos_writer_writes_every_c_line_of_the_rtk_runs() {
+    let mut total = 0;
+    for name in RTK_RUNS {
+        let text = read_rtk_run_file(name, ".pos");
+        let solutions: Vec<Solution> = parse_pos_lines(&text)
+            .iter()
+            .map(solution_from_pos_line)
+            .collect();
+        let references: Vec<&Solution> = solutions.iter().collect();
+        let written = pos_solution_lines(&references);
+        let stored: Vec<&str> = text
+            .split_inclusive('\n')
+            .filter(|line| !line.starts_with('%'))
+            .collect();
+        assert_eq!(written.len(), stored.len(), "{name}: lines");
+        for (number, (mine, c)) in written.iter().zip(&stored).enumerate() {
+            assert_eq!(mine, c, "{name}: line {number}");
+        }
+        total += stored.len();
+    }
+    assert_eq!(total, 2307);
 }
