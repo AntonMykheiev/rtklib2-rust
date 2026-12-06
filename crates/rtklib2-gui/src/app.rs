@@ -625,7 +625,14 @@ impl App {
     }
 }
 
-#[cfg(test)]
+// The draw tests need two checks of egui 0.38.0 that exist only with debug assertions:
+// the id clash check (`warn_on_id_clash` is `cfg!(debug_assertions)` by default,
+// `egui-0.38.0/src/memory/mod.rs:347`) and the 10 s lock check of epaint
+// (`epaint-0.38.0/src/mutex.rs:99` and `:107`: without debug assertions a second lock
+// on one thread waits for ever, so a test would hang and not fail). So this module is
+// not built in a test build without debug assertions (for example `cargo test
+// --release`); such a run has 10 GUI tests less.
+#[cfg(all(test, debug_assertions))]
 mod draw_tests;
 
 #[cfg(test)]

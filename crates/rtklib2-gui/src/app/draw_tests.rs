@@ -6,7 +6,8 @@
 //!
 //! The tests rely on the lock check of epaint in a debug build (`mutex.rs`, the
 //! `write` function of the lock): a thread that takes the lock of the context twice
-//! panics after 10 s. Without debug assertions such a defect would hang the test.
+//! panics after 10 s. So this module is built only with debug assertions; the reason is
+//! at the `mod draw_tests;` line in `app.rs`.
 
 use std::path::PathBuf;
 use std::time::Instant;
