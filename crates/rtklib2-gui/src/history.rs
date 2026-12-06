@@ -272,7 +272,9 @@ pub(crate) fn enu_offset(
 }
 
 /// The difference of the rtklib2 solution to the receiver position: rtklib2 minus
-/// receiver, east, north and up in m, in the local frame at the receiver position.
+/// receiver, east, north and up in m, in the local frame at the receiver position. The
+/// receiver position is in the datum of the receiver (WGS 84 by default); no datum
+/// transformation is applied.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Difference {
     /// East in m.

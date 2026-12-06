@@ -62,6 +62,12 @@ const TOW_DECIMALS: usize = 3;
 /// Decimals of `dt` in ms (start value of RR-34, `untested`).
 const DT_DECIMALS: usize = 1;
 
+/// Decimals of the gap in the no-pair text in ms: as `dt` (start value of RR-34).
+const GAP_DECIMALS: usize = DT_DECIMALS;
+
+/// Decimals of the elevation mask in degrees: the mask is a whole number of degrees.
+const MASK_DECIMALS: usize = 0;
+
 /// Milliseconds in a second.
 const MS_PER_SECOND: f64 = 1000.0;
 
@@ -92,7 +98,7 @@ fn options_text(options: &SppOptions) -> String {
         .map(|system| system_name(Some(*system)))
         .collect();
     format!(
-        "{}, elevation mask {:.0} deg, RAIM {}",
+        "{}, elevation mask {:.MASK_DECIMALS$} deg, RAIM {}",
         systems.join(", "),
         options.elevation_mask.to_degrees(),
         if options.raim { "on" } else { "off" }
@@ -191,7 +197,7 @@ fn library_text(stats: SessionStats) -> String {
 /// The text that says that no NAV-PVT is within the gap.
 fn no_pair_text() -> String {
     format!(
-        "No {} with gnssFixOK within {:.1} ms of this epoch",
+        "No {} with gnssFixOK within {:.GAP_DECIMALS$} ms of this epoch",
         NavPvt::NAME,
         PAIR_GAP.as_secs_f64() * MS_PER_SECOND
     )
@@ -288,7 +294,12 @@ pub(crate) fn spp_view(spp: &SppModel, switch_on: bool, connected: bool, now: In
             };
         }
         Some(newest) => {
-            view.state = state_text(newest, spp, &options);
+            // Without an open port the text says so; the kept values stay and turn grey.
+            view.state = if connected {
+                state_text(newest, spp, &options)
+            } else {
+                STARTS_TEXT.to_owned()
+            };
             view.rows = rows_of(newest, spp);
             view.grey = spp.is_grey(now);
         }
@@ -388,15 +399,8 @@ mod tests {
     use rtklib2_core::Error;
 
     use super::*;
-    use crate::live_spp::tests::{ecef, failed, live, pvt, solved, update};
-    use crate::live_spp::{SppRun, StoreSummary};
-
-    /// A started model.
-    fn started() -> SppModel {
-        let mut model = SppModel::new();
-        model.start(SppRun::test(1));
-        model
-    }
+    use crate::live_spp::StoreSummary;
+    use crate::live_spp::tests::{ecef, failed, live, pvt, solved, started, update};
 
     /// An update with a GPS store of 9 satellites and a Galileo one of 4.
     fn with_store(
@@ -430,6 +434,16 @@ mod tests {
             spp_view(&started(), true, false, now).state,
             "rtklib2 SPP is on. It starts when a port is open."
         );
+        // N1: with an epoch kept and no open port the text says so; the rows stay and
+        // are grey once the epoch is stale.
+        let mut kept = started();
+        kept.on_update(update(1, vec![solved(1.0, ecef(0.0, 0.0, 0.0))], now));
+        let later = now + Duration::from_millis(3001);
+        let view = spp_view(&kept, true, false, later);
+        assert_eq!(view.state, STARTS_TEXT);
+        assert!(!view.rows.is_empty(), "the rows stay");
+        assert!(view.grey, "and are grey");
+        assert_eq!(spp_view(&kept, true, true, later).state, "Solution");
         assert_eq!(
             spp_view(&idle, true, true, now).state,
             "rtklib2 SPP is on. It starts when a port is open.",

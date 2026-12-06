@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use rtklib2_core::sat::System;
 use rtklib2_formats::ubx::mon::MonRf;
-use rtklib2_formats::ubx::nav::{HpPosition, NavDop, NavHpPosLlh, NavPvt, Position};
+use rtklib2_formats::ubx::nav::{HpPosition, NavDop, NavHpPosLlh, NavPvt};
 use rtklib2_formats::ubx::nav_sat::{NavSat, NavSig};
 use rtklib2_formats::ubx::{Message, ReaderStats};
 
@@ -352,20 +352,13 @@ fn escape_closes_a_dialog_and_builds_nothing() {
 
 /// Made-up data (no value of a real receiver): positions on the equator at longitude 0.
 fn pvt(itow: u32, lat_deg: f64) -> NavPvt {
-    // 3.15.13: 92 bytes.
-    let mut pvt = NavPvt::from_payload(&[0u8; 92]).expect("92 zero bytes decode");
-    pvt.itow_ms = itow;
-    pvt.gnss_fix_ok = true;
+    // The one owner of the made-up NAV-PVT: iTOW, `gnssFixOK`, the position at longitude
+    // 0 and height 10 m. This helper adds the four extra fields.
+    let mut pvt = crate::live_spp::tests::pvt(itow, true, Some(lat_deg));
     pvt.num_sv = 2;
     pvt.h_acc_m = 1.5;
     pvt.v_acc_m = 2.5;
     pvt.pdop = 1.25;
-    pvt.position = Some(Position {
-        lon_deg: 0.0,
-        lat_deg,
-        height_m: 10.0,
-        hmsl_m: 10.0,
-    });
     pvt
 }
 
@@ -526,7 +519,7 @@ fn every_view_draws_before_any_data() {
     assert_eq!(app.model.status, STATUS_NOT_CONNECTED);
 }
 
-/// What the six views draw for the made-up data of `window_with_data`.
+/// What the seven views draw for the made-up data of `window_with_data`.
 fn assert_views_with_data(drawn: &[(&'static str, Drawn)]) {
     let receiver = view(drawn, "Fix and sky");
     assert!(!receiver.has("No NAV-PVT yet"));
@@ -679,6 +672,9 @@ fn draw_spp(app: &mut App) -> Drawn {
     last.accesskit = accesskit;
     assert!(last.has("rtklib2 SPP"), "the switch is not drawn");
     assert!(app.session.is_none(), "drawing opened a session");
+    // The outbox cannot see an SPP request (it goes through `queue_automatic`, which does
+    // nothing without a session); the guard against a step of the SPP switch is the
+    // unchanged switch, checked below.
     assert!(
         app.model.take_outbox().is_empty(),
         "drawing queued a request"
@@ -703,6 +699,15 @@ fn the_rtklib2_view_draws_with_the_switch_on_and_no_port() {
     let mut app = spp_app(true, false);
     let drawn = draw_spp(&mut app);
     assert!(drawn.has("rtklib2 SPP is on. It starts when a port is open."));
+    // N1: an epoch of an earlier connection is kept: the text still says that no port is
+    // open, the rows stay.
+    let mut app = spp_app(true, false);
+    app.model.spp.start(SppRun::test(1));
+    app.model.apply(spp_solution(Instant::now(), gps_store()));
+    let drawn = draw_spp(&mut app);
+    assert!(drawn.has("rtklib2 SPP is on. It starts when a port is open."));
+    assert!(!drawn.has("Solution"), "no state text of a live run");
+    assert!(drawn.has("1 with a solution, 0 without, 0 paired"));
 }
 
 // D3.

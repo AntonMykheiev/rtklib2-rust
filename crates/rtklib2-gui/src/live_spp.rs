@@ -678,8 +678,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A started model.
-    fn started() -> SppModel {
+    /// A started model (run 1).
+    pub(crate) fn started() -> SppModel {
         let mut model = SppModel::new();
         model.start(SppRun::test(1));
         model
@@ -765,6 +765,16 @@ pub(crate) mod tests {
                         Action::Connect => {
                             let steps = switch.on_connect();
                             assert_eq!(steps.is_empty(), !was_on, "{action:?}");
+                            if was_on {
+                                // Two steps: one start and one write of the raw outputs.
+                                assert!(
+                                    matches!(
+                                        steps[..],
+                                        [SwitchStep::Start(_), SwitchStep::RawOutputsOn]
+                                    ),
+                                    "{steps:?}"
+                                );
+                            }
                             assert_eq!(switch.is_on(), was_on);
                             steps
                         }
@@ -903,6 +913,43 @@ pub(crate) mod tests {
         assert!((dt - 0.002).abs() < 1e-9, "{dt}");
     }
 
+    // O1: a tie. Two fixes 10 ms apart; the solution time is the first fix time plus half
+    // of the distance, made with `Time` arithmetic. The first fix time has the fraction 0.0
+    // and the distance is a fraction `d`; half of `d` is exact in f64, so the two distances
+    // are `d / 2` and `d / 2 - d = -d / 2`, bit equal. The first fix (in order of arrival)
+    // wins: dt is positive.
+    #[test]
+    fn on_a_tie_the_first_fix_wins() {
+        let now = Instant::now();
+        let seconds = |ms: u64| Duration::from_millis(ms).as_secs_f64();
+        let first = Time::from_gps_week(TEST_WEEK, seconds(1000)).unwrap();
+        let second = Time::from_gps_week(TEST_WEEK, seconds(1010)).unwrap();
+        let time = first + (second - first) / 2.0;
+        assert_eq!(
+            (time - first).to_bits(),
+            (second - time).to_bits(),
+            "premise: bit-equal distances"
+        );
+        let event = SessionEvent::Epoch {
+            time,
+            result: Ok(solution(time, north_point())),
+        };
+        let mut model = started();
+        model.observe_fix(&live(pvt(1000, true, Some(0.0)), now));
+        model.observe_fix(&live(pvt(1010, true, Some(0.0)), now));
+        model.on_update(update(1, vec![event.clone()], now));
+        let dt = newest_dt(&model).expect("a pair");
+        assert_eq!(dt, time - first, "the first fix wins");
+        assert!(dt > 0.0);
+        // The same with the fixes in the other order of arrival: the fix that came
+        // first wins, so this is the fix at 1010 ms (dt negative).
+        let mut model = started();
+        model.observe_fix(&live(pvt(1010, true, Some(0.0)), now));
+        model.observe_fix(&live(pvt(1000, true, Some(0.0)), now));
+        model.on_update(update(1, vec![event], now));
+        assert!(newest_dt(&model).unwrap() < 0.0);
+    }
+
     // (f) A fix without gnssFixOK, or without a position, is never used.
     #[test]
     fn a_fix_without_fix_ok_or_a_position_is_never_used() {
@@ -1006,7 +1053,8 @@ pub(crate) mod tests {
     fn the_buffers_hold_at_most_sixteen_entries() {
         let now = Instant::now();
         let mut model = started();
-        // Fixes at 0, 1, .. s: each solution below is 0.5 s from every fix, so none pairs.
+        // Fixes at 0, 1, .. 99 s (the buffer keeps 84 to 99 s). The solutions below are at
+        // 1000.5 s and later, far from every stored fix, so none pairs.
         for n in 0..100u32 {
             model.observe_fix(&live(pvt(n * 1000, true, Some(0.0)), now));
         }
