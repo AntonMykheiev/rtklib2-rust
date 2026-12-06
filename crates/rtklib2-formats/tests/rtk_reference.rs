@@ -23,7 +23,8 @@ use common::{
 };
 use rtk_harness::{
     FieldLargest, RtkRun, assert_double_differences, assert_status_views, navsys_systems,
-    pair_base_epochs, pos_solution_lines, read_rtk_run, solution_from_pos_line,
+    pair_base_epochs, pos_solution_lines, pos_solution_text_lines, read_rtk_run,
+    solution_from_pos_line,
 };
 use rtklib2_core::Error;
 use rtklib2_core::coord::{ecef_to_geodetic, enu_rotation};
@@ -444,11 +445,8 @@ fn print_information(
 /// solutions, in order (helper `pos_solution_lines`). The debug build does not reproduce the
 /// C text (K15), so this number is not a rule.
 fn print_text_information(name: &str, solutions: &[&Solution]) {
-    let stored = read_rtk_run_file(name, ".pos");
-    let stored: Vec<&str> = stored
-        .split_inclusive('\n')
-        .filter(|line| !line.starts_with('%'))
-        .collect();
+    let text = read_rtk_run_file(name, ".pos");
+    let stored = pos_solution_text_lines(&text);
     let written = pos_solution_lines(solutions);
     let equal = written
         .iter()
@@ -659,6 +657,15 @@ fn rtk_views_agree_with_the_c_status_file() {
                 .get(next)
                 .unwrap_or_else(|| panic!("{name}: no status epoch is left"));
             next += 1;
+            // the pairing: C prints `time2gpst(rtk->sol.time)` with `%.3f` (230, 239)
+            let (week, tow) = solution.time.to_gps_week();
+            assert_eq!(week, c.week, "{name}: epoch {index}: week");
+            let difference = (tow - c.tow).abs();
+            largest.add("$POS time", index, difference);
+            assert!(
+                difference <= TIME_BOUND,
+                "{name}: epoch {index}: time {difference}"
+            );
             assert_eq!(c.stat, solution.status.q(), "{name}: epoch {index}: stat"); // C 219
             assert_status_views(
                 &format!("{name}: "),
@@ -692,7 +699,8 @@ fn rtk_double_differences_agree_with_the_c_trace() {
         let base = run.base_epoch(index).expect("a base epoch");
         let _ = rtk.solve(rover, base, &run.base_position, &run.nav);
         let rows = rtk.double_differences();
-        assert_double_differences("gps_nodyn: ", index, rows, c, &mut largest);
+        let iterations = rtk.options().iterations;
+        assert_double_differences("gps_nodyn: ", index, rows, iterations, c, &mut largest);
         let in_pass = |pass| rows.iter().filter(|row| row.pass == pass).count();
         iteration += in_pass(DoubleDifferencePass::Iteration(0));
         post_fit += in_pass(DoubleDifferencePass::PostFit);
@@ -828,14 +836,26 @@ fn first_pass_keys() -> Vec<(u8, u8, bool, u8)> {
         .collect()
 }
 
-/// Test T7, rule R7 (RR-75; C 1985, 496-511, 1036, 2065-2113, 2115, 2124-2125 not reached,
-/// 2192-2199, 2231), for the options of `gps_kin` with huge innovation limits (A) and the same
-/// without dynamics (B). The pseudoranges of the base epoch are moved by minus the distance of
-/// the rover (single point position, from a helper engine) along the line of sight, so the
-/// code double differences are 0 and the post-fit test of the rover fails: the states stay as
-/// the time update left them. Expected: the 24 rows of the first C pass (keys from the trace
-/// of `gps_kin`), no `PostFit` row, the position of the engine's `Spp`, the covariance
-/// `VAR_POS` (C 66, 498) on the diagonal, and the count of that `Spp`.
+/// The number of `3 sat=` lines of epoch 0 of `rtk_gps_kin_trace.txt`: 24 double differences
+/// in each of the two passes of `ddres` (C 2096 and 2118), counted in the stored file.
+const FIRST_EPOCH_TRACE_LINES: usize = 48;
+
+/// Test T7, rule R7 (RR-75; C 1985, 496-511, 1036, 2065-2113, 2115, 2121, 2124-2125, 2192-2199,
+/// 2231), for the options of `gps_kin` with huge innovation limits (A) and the same without
+/// dynamics (B). The pseudoranges of the base epoch are moved by `-(u . p)`: `p` is the float
+/// position of a helper engine on the same epochs, `u` the unit vector to the satellite from
+/// the angles of its `satellites()`. The double differences then move the updated position
+/// close to the center of the earth (probe: its norm is about 97 km, not above
+/// `RE_WGS84/2`), so the zero differences of the rover after the update fail (C 2115 with the
+/// test of 1036, `norm(rr) <= RE_WGS84/2`): `valpos` (2121) and the copy (2124-2125) are not
+/// reached, and the states stay as the time update left them. Expected: `Float` and no event
+/// (C 1985); the rows of the first C pass of epoch 0 (keys from the stored trace of
+/// `gps_kin`: half of its 48 lines) and no `PostFit` row (2118 not reached); the position of
+/// the engine's `Spp` (C 498 and 509 set it from `sol.rr`, which `pntpos` wrote); the
+/// covariance `VAR_POS` (C 66, 498) on the diagonal and 0 elsewhere (`initx` clears the row
+/// and the column, 459-462; with dynamics `tt` is 0 at the first epoch, so `F` is I, 533-535;
+/// without dynamics 509 sets the position again); the satellite count of that `Spp` (2128-2133
+/// not reached); and the position state equal to the solution position (no copy at 2124-2125).
 #[test]
 fn rtk_with_failed_post_fit_residuals_keeps_the_predicted_states() {
     let (run, mut options) = kinematic_options();
@@ -891,9 +911,9 @@ fn rtk_with_failed_post_fit_residuals_keeps_the_predicted_states() {
         assert_eq!(rtk.events(), [], "{context}");
         let rows = rtk.double_differences();
         let keys = first_pass_keys();
-        assert_eq!(rows.len(), 24, "{context}");
-        assert!(keys.len() >= rows.len());
-        for (row, key) in rows.iter().zip(&keys) {
+        assert_eq!(keys.len(), FIRST_EPOCH_TRACE_LINES, "{context}");
+        assert_eq!(rows.len(), keys.len() / 2, "{context}");
+        for (row, key) in rows.iter().zip(&keys[..rows.len()]) {
             assert_eq!(row.pass, DoubleDifferencePass::Iteration(0), "{context}");
             let kind = if key.2 {
                 ResidualKind::Code
@@ -969,10 +989,7 @@ fn pos_writer_writes_every_c_line_of_the_rtk_runs() {
             .collect();
         let references: Vec<&Solution> = solutions.iter().collect();
         let written = pos_solution_lines(&references);
-        let stored: Vec<&str> = text
-            .split_inclusive('\n')
-            .filter(|line| !line.starts_with('%'))
-            .collect();
+        let stored = pos_solution_text_lines(&text);
         assert_eq!(written.len(), stored.len(), "{name}: lines");
         for (number, (mine, c)) in written.iter().zip(&stored).enumerate() {
             assert_eq!(mine, c, "{name}: line {number}");

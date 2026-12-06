@@ -451,13 +451,15 @@ pub fn assert_status_views(
 }
 
 /// The rows of `rows` against the `3 sat=` lines of the trace epoch `c` (rule R2 a, b and d
-/// of RR-75, and R2 c for a run with one iteration: the rows are `n` of `Iteration(0)` and
-/// then `n` of `PostFit`, the split that follows from the C order; C has no pass marker).
-/// Panics on a difference; `largest` gets every difference.
+/// of RR-75). `iterations` is the count of iteration passes of the run (`pos2-niter`). C has
+/// no pass marker, so the split follows from the C order: the rows are `iterations` parts of
+/// `Iteration(k)`, k from 0, then one `PostFit` part, all of equal length (an epoch that
+/// ends early has no row at all). Panics on a difference; `largest` gets every difference.
 pub fn assert_double_differences(
     context: &str,
     index: usize,
     rows: &[DoubleDifference],
+    iterations: u32,
     c: &RtkTraceEpoch,
     largest: &mut FieldLargest,
 ) {
@@ -475,21 +477,23 @@ pub fn assert_double_differences(
         lines.len(),
         "{context}epoch {index}: the number of rows"
     );
-    let (first, second) = rows.split_at(rows.len() / 2);
-    let same = |rows: &[DoubleDifference], pass| rows.iter().all(|row| row.pass == pass);
+    let parts = iterations as usize + 1;
+    let size = rows.len() / parts;
     assert_eq!(
-        first.len(),
-        second.len(),
-        "{context}epoch {index}: an odd number of rows"
+        size * parts,
+        rows.len(),
+        "{context}epoch {index}: the rows do not split into {parts} equal passes"
     );
-    assert!(
-        same(first, DoubleDifferencePass::Iteration(0)),
-        "{context}epoch {index}: first pass"
-    );
-    assert!(
-        same(second, DoubleDifferencePass::PostFit),
-        "{context}epoch {index}: second pass"
-    );
+    for (k, part) in rows.chunks(size.max(1)).enumerate() {
+        let pass = match u32::try_from(k) {
+            Ok(k) if k < iterations => DoubleDifferencePass::Iteration(k),
+            _ => DoubleDifferencePass::PostFit,
+        };
+        assert!(
+            part.iter().all(|row| row.pass == pass),
+            "{context}epoch {index}: pass {k} is not {pass:?}"
+        );
+    }
     for (row, line) in rows.iter().zip(lines) {
         let what = |name: &str| {
             format!(
@@ -611,8 +615,16 @@ pub fn pos_solution_lines(solutions: &[&Solution]) -> Vec<String> {
         writer.write(solution).expect("line");
     }
     let text = String::from_utf8(writer.into_inner()).expect("text");
+    pos_solution_text_lines(&text)
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+/// The solution lines of the text of a `.pos` file: the lines that do not start with `%`,
+/// each with its line end. The one owner of this rule (RR-75).
+pub fn pos_solution_text_lines(text: &str) -> Vec<&str> {
     text.split_inclusive('\n')
         .filter(|line| !line.starts_with('%'))
-        .map(str::to_string)
         .collect()
 }
