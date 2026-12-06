@@ -38,7 +38,7 @@ use crate::error::Error;
 use crate::geometry::{azimuth_elevation, geometric_distance};
 use crate::math;
 use crate::sat::{Satellite, System};
-use crate::spp::is_excluded;
+use crate::spp::{error_factor, is_excluded};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::f64::consts::PI;
@@ -78,20 +78,6 @@ const BASELINE_UNIT: f64 = 1e4;
 const SNR_BASE: f64 = 10.0;
 /// Exponent factor of the SNR term (per dB). C: `pow(10,0.1*...)`, `src/rtkpos.c:437-438`.
 const SNR_EXPONENT: f64 = 0.1;
-/// Error factor of GPS. C: `EFACT_GPS`, `src/rtklib.h:121`.
-const EFACT_GPS: f64 = 1.0;
-/// Error factor of GLONASS. C: `EFACT_GLO`, `src/rtklib.h:122`.
-const EFACT_GLO: f64 = 1.5;
-/// Error factor of Galileo. C: `EFACT_GAL`, `src/rtklib.h:123`.
-const EFACT_GAL: f64 = 1.0;
-/// Error factor of QZSS. C: `EFACT_QZS`, `src/rtklib.h:124`.
-const EFACT_QZS: f64 = 1.0;
-/// Error factor of BeiDou. C: `EFACT_CMP`, `src/rtklib.h:125`.
-const EFACT_CMP: f64 = 1.0;
-/// Error factor of NavIC. C: `EFACT_IRN`, `src/rtklib.h:126`.
-const EFACT_IRN: f64 = 1.5;
-/// Error factor of SBAS. C: `EFACT_SBS`, `src/rtklib.h:127`.
-const EFACT_SBS: f64 = 3.0;
 
 /// The number of frequency slots in use. C: `NF(opt)` (`src/rtkpos.c:79`) without the
 /// ionosphere-free combination; the slots of the record have 4 places.
@@ -161,6 +147,12 @@ fn nonzero(value: f64) -> Option<f64> {
 /// Saastamoinen delay of the zenith and the dry Niell mapping. For each slot below
 /// `frequencies` with a carrier frequency, the phase residual is `L*CLIGHT/freq-r-dant`
 /// and the code residual `P-r-dant` (999-1000); the order of the operations is the C one.
+///
+/// The system test of C `satexclude` (`if (!(sys&opt->navsys)) return 1;`,
+/// `src/rtkcmn.c:540`) is not made here: the caller drops the records of systems that are not
+/// used before it calls this function, as C `procpos` does (`if ((satsys(obs_ptr[i].sat,NULL)
+/// &popt->navsys)&&...`, `src/postpos.c:457-461`); the engine of RR-68 does it. The test of
+/// [`is_excluded`] here is the health and variance test only.
 // Used first by RR-68 (the engine).
 #[allow(dead_code)]
 pub(crate) fn zero_difference(
@@ -362,15 +354,7 @@ pub(crate) fn measurement_variance(options: &RtkOptions, terms: &VarianceTerms) 
     } else {
         ratio / options.error_ratio[0] // 415
     };
-    fact *= match terms.system {
-        System::Gps => EFACT_GPS,
-        System::Glonass => EFACT_GLO,
-        System::Galileo => EFACT_GAL,
-        System::Sbas => EFACT_SBS,
-        System::Qzss => EFACT_QZS,
-        System::BeiDou => EFACT_CMP,
-        System::Navic => EFACT_IRN,
-    };
+    fact *= error_factor(terms.system); // 418-427
     let a = fact * options.phase_error;
     let b = fact * options.phase_error_elevation;
     let c = options.phase_error_baseline * terms.baseline / BASELINE_UNIT;

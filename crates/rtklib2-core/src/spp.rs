@@ -176,9 +176,13 @@ const ERR_ELEVATION: f64 = 0.003;
 /// Code error ratio. C: `prcopt_default.eratio[0]`, `src/rtkcmn.c:214`.
 const CODE_ERROR_RATIO: f64 = 300.0;
 
-/// Error factor of GPS, and of every system without a case in `varerr` (Galileo). C:
-/// `EFACT_GPS`, `src/rtklib.h:121`; the cases and the default, `src/pntpos.c:55-63`.
+/// Error factor of GPS. C: `EFACT_GPS`, `src/rtklib.h:121`.
 const ERROR_FACTOR_GPS: f64 = 1.0;
+
+/// Error factor of Galileo. C: `EFACT_GAL`, `src/rtklib.h:123`; the RTK `varerr` has the case
+/// (`src/rtkpos.c:421`). The SPP `varerr` has no Galileo case and takes `EFACT_GPS` in its
+/// default case (`src/pntpos.c:62`); the two values are equal (1.0).
+const ERROR_FACTOR_GALILEO: f64 = 1.0;
 
 /// Error factor of GLONASS. C: `EFACT_GLO`, `src/rtklib.h:122`.
 const ERROR_FACTOR_GLONASS: f64 = 1.5;
@@ -194,6 +198,22 @@ const ERROR_FACTOR_QZSS: f64 = 1.0;
 
 /// Error factor of NavIC. C: `EFACT_IRN`, `src/rtklib.h:126`.
 const ERROR_FACTOR_NAVIC: f64 = 1.5;
+
+/// The error factor of a system, the one table of the SPP and the RTK variance. C: the cases
+/// of `varerr`, `src/pntpos.c:55-63` and `src/rtkpos.c:418-427`, with the values of
+/// `src/rtklib.h:121-127`. C `pntpos` has no Galileo case and takes `EFACT_GPS`
+/// (`src/pntpos.c:62`); `EFACT_GAL` has the same value, so one table serves both.
+pub(crate) fn error_factor(system: System) -> f64 {
+    match system {
+        System::Gps => ERROR_FACTOR_GPS,
+        System::Glonass => ERROR_FACTOR_GLONASS,
+        System::Galileo => ERROR_FACTOR_GALILEO,
+        System::Qzss => ERROR_FACTOR_QZSS,
+        System::BeiDou => ERROR_FACTOR_BEIDOU,
+        System::Navic => ERROR_FACTOR_NAVIC,
+        System::Sbas => ERROR_FACTOR_SBAS,
+    }
+}
 
 /// The health bits of QZSS that are kept: `svh&=0xFE` masks bit 0 (the LEX health). C:
 /// `src/rtkcmn.c:542`.
@@ -653,16 +673,9 @@ fn clock_group(system: System) -> usize {
 /// C: `varerr`, `src/pntpos.c:51-76`, with the default options. An elevation
 /// below 5 degrees counts as 5 degrees. Note `/sin(el)`: C does not divide by the
 /// square of the sine (`src/pntpos.c:66`). The error factor depends on the system
-/// (`src/pntpos.c:55-63`); Galileo takes the default case, the factor of GPS.
+/// (`src/pntpos.c:55-63`, see [`error_factor`]); Galileo takes the default case, the factor of GPS.
 fn pseudorange_variance(elevation: f64, system: System) -> f64 {
-    let fact = match system {
-        System::Glonass => ERROR_FACTOR_GLONASS,
-        System::Sbas => ERROR_FACTOR_SBAS,
-        System::BeiDou => ERROR_FACTOR_BEIDOU,
-        System::Qzss => ERROR_FACTOR_QZSS,
-        System::Navic => ERROR_FACTOR_NAVIC,
-        _ => ERROR_FACTOR_GPS,
-    };
+    let fact = error_factor(system);
     let min_el = MIN_ELEVATION_DEG.to_radians();
     let mut el = elevation;
     if el < min_el {
