@@ -28,8 +28,6 @@ use alloc::vec::Vec;
 /// One row of the measurement: the innovation and the coefficients of the states.
 /// C: one element of `v` and one column of `H` (`H[i+j*n]`, the coefficient of the state
 /// `i` in the measurement `j`).
-// Used first by RR-66 (the residuals) and RR-68 (the engine).
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Measurement {
     /// The innovation (measured minus modelled, m). C: `v[j]`.

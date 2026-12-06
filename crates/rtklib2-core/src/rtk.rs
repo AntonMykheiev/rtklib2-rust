@@ -57,6 +57,8 @@ mod state;
 
 mod filter;
 
+mod residuals;
+
 const DEFAULT_FREQUENCIES: usize = 2; // C: `nf`, `src/rtkcmn.c:206`
 const DEFAULT_MAX_OUTAGE: u32 = 20; // C: `maxout`, `src/rtkcmn.c:209`
 const DEFAULT_MIN_LOCK: i32 = 0; // C: `minlock`, `src/rtkcmn.c:209`
