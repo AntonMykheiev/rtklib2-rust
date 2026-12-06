@@ -630,18 +630,30 @@ mod tests {
     }
 
     /// An observation with an LLI but no phase is used (684: only `L==0 && LLI==0` skips).
-    /// The bits above bit 1 are not read (known difference D14).
+    /// The bits above bit 1 are not read (known difference D14): with the LLI 0x81 (the
+    /// slip bit and `LLI_HALFS`) C gives `slip=0x81` (698) and the message prints 81 (696),
+    /// so the saved rover LLI is 2 bits at 7-6 (`setbitu` writes 01) and the OR of 719 puts
+    /// 0x81 on top: 0xC1. The port reads `0x81&3=1`: the slip is 0x41 and the event has `lli` 1.
     #[test]
     fn an_lli_without_a_phase_is_used_and_only_two_bits_are_read() {
         let options = RtkOptions::default();
         let mut tracks = new_tracks();
         let track = track_of(&mut tracks, 7);
         let mut rover = record(7, Receiver::Rover, 100.0);
-        rover.lli[0] = 0x41; // LLI_HALFA (0x40) and LLI_SLIP: only bit 0 is read
+        rover.lli[0] = 0x81; // LLI_HALFS (0x80) and LLI_SLIP: only bit 0 is read
         let mut events = Vec::new();
         detect_loss_of_lock(track, &rover, 30.0, &options, &mut events);
-        assert_eq!(track.slip[0], 0x41);
-        assert_eq!(events.len(), 1);
+        assert_eq!(track.slip[0], 0x41); // C: 0xC1
+        assert_eq!(
+            events,
+            [RtkEvent::SlipLossOfLock {
+                satellite: gps(7),
+                receiver: Receiver::Rover,
+                frequency: 0,
+                lli: 1, // C prints 81
+                backward: false,
+            }]
+        );
     }
 
     fn gf_records(rover_l: [f64; 2], base_l: [f64; 2]) -> (ObsRecord, ObsRecord) {
@@ -850,9 +862,90 @@ mod tests {
         );
     }
 
+    /// 771-772, 775-800 for the base (`rcv=2`): the base uses `ph[1]` and `pt[1]`. The saved
+    /// phase and time of the rover are made wrong on purpose (5000 cycles at 50 s): with
+    /// them every base record would be a jump. The base records have the rates 3.5, 3.5,
+    /// 5.5 and D=-3, so only the third is more than 1 from the mean; the event has the
+    /// receiver `Base`.
+    #[test]
+    fn the_doppler_test_of_the_base_reads_the_saved_phase_of_the_base() {
+        let options = RtkOptions {
+            slip_threshold_doppler: Some(1.0),
+            ..RtkOptions::default()
+        };
+        let mut tracks = new_tracks();
+        let mut obs = Vec::new();
+        for prn in 1..=3 {
+            let track = track_of(&mut tracks, prn);
+            track.phase[0][0] = 5000.0;
+            track.phase_time[0][0] = Some(at(50.0));
+            track.phase[1][0] = 1000.0;
+            track.phase_time[1][0] = Some(at(100.0));
+            obs.push(record(prn, Receiver::Base, 101.0));
+        }
+        for (record, rate) in obs.iter_mut().zip([3.5, 3.5, 5.5]) {
+            set_doppler(record, rate, -3.0);
+        }
+        let mean = (0.5 + 0.5 + 2.5) / 3.0;
+        let mut events = Vec::new();
+        detect_doppler(&mut tracks, &obs, &[0, 1, 2], &options, &mut events);
+        assert_eq!(
+            events,
+            [RtkEvent::SlipDoppler {
+                satellite: gps(3),
+                receiver: Receiver::Base,
+                frequency: 0,
+                difference: 2.5 - mean,
+                offset: mean,
+                interval: 1.0,
+            }]
+        );
+        let slips: Vec<u8> = (1..=3).map(|p| track_of(&mut tracks, p).slip[0]).collect();
+        assert_eq!(slips, [0, 0, 1]);
+    }
+
+    /// 684-687 for the base: the skip reads `pt[1]`. The base time of the saved phase is 0.01 s
+    /// before the record, the rover time is 100 s before: the base record is skipped. A rover
+    /// field in the code would not skip it and give a slip.
+    #[test]
+    fn the_time_skip_of_the_loss_of_lock_test_reads_the_base_time() {
+        let options = RtkOptions::default();
+        let mut tracks = new_tracks();
+        let track = track_of(&mut tracks, 7);
+        track.phase_time[0][0] = Some(at(0.0));
+        track.phase_time[1][0] = Some(at(100.0));
+        let mut base = record(7, Receiver::Base, 100.01);
+        base.phase[0] = Some(1.0);
+        base.lli[0] = 1;
+        let before = track.clone();
+        let mut events = Vec::new();
+        detect_loss_of_lock(track, &base, 0.01, &options, &mut events);
+        assert_eq!((*track == before, events.len()), (true, 0));
+    }
+
+    /// 684-687 for the base, the other way: the rover time is 0.01 s before the record, the
+    /// base time is 100 s before: the base record is not skipped; its LLI is saved in the base
+    /// field (bits 5-4).
+    #[test]
+    fn a_rover_time_within_the_tolerance_does_not_skip_a_base_record() {
+        let options = RtkOptions::default();
+        let mut tracks = new_tracks();
+        let track = track_of(&mut tracks, 7);
+        track.phase_time[0][0] = Some(at(100.0));
+        track.phase_time[1][0] = Some(at(0.0));
+        let mut base = record(7, Receiver::Base, 100.01);
+        base.phase[0] = Some(1.0);
+        base.lli[0] = 1;
+        let mut events = Vec::new();
+        detect_loss_of_lock(track, &base, 100.01, &options, &mut events);
+        assert_eq!((track.slip[0], events.len()), (0x11, 1));
+    }
+
     /// 762, 771-772, 787: the test is off without a threshold and with 0 or less; a record
-    /// without phase or Doppler, with a saved phase of 0, or within `DTTOL` gives no value;
-    /// with no value there is no mean and no slip.
+    /// without phase or Doppler, with a saved phase of 0, or within `DTTOL` gives no value
+    /// and no slip. The satellite 5 agrees with its own mean (dopdif 0.5), so a mean
+    /// exists; if a skip were missing, its record would be flagged (an outlier is flagged
+    /// too, 796).
     #[test]
     fn the_doppler_test_has_its_off_and_skip_cases() {
         for threshold in [None, Some(0.0)] {
@@ -878,10 +971,11 @@ mod tests {
         track_of(&mut tracks, 3).phase[0][0] = 0.0; // saved phase 0
         set_doppler(&mut obs[3], 50.0, -3.0);
         obs[3].time = at(100.01); // within DTTOL
+        set_doppler(&mut obs[4], 3.5, -3.0); // dopdif 0.5: the only value, the mean is 0.5
         let mut events = Vec::new();
-        detect_doppler(&mut tracks, &obs, &[0, 1, 2, 3], &options, &mut events);
+        detect_doppler(&mut tracks, &obs, &[0, 1, 2, 3, 4], &options, &mut events);
         assert_eq!(events.len(), 0);
-        for prn in 1..=4 {
+        for prn in 1..=5 {
             assert_eq!(track_of(&mut tracks, prn).slip, [0; 4]);
         }
     }

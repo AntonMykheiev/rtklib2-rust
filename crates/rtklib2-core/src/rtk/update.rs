@@ -737,31 +737,43 @@ mod tests {
         let mut states = nine_states([4.0e6, 3.0e6, 2.0e6]);
         let key = StateKey::Bias(0, gps(5));
         states.init(key, 0.0, 4.0);
+        // covariance with the position and the velocity, in both directions; inside the
+        // transition P[pos0,key] would be (1*2)+30*3 = 92 (550-552)
+        for (other, value) in [(pos(0), 2.0), (pos(3), 3.0)] {
+            states.set_covariance(key, other, value);
+            states.set_covariance(other, key, value);
+        }
         assert!(states.contains(key) && states.variance(key) == 4.0);
-        let before = states.covariance(key, pos(0));
         let mut events = Vec::new();
         update_position(&mut states, 30.0, &START, &no_noise(), &mut events);
         assert_eq!(
             (
                 states.value(key),
                 states.variance(key),
-                states.covariance(key, pos(0))
+                states.covariance(key, pos(0)),
+                states.covariance(pos(0), key),
+                states.covariance(key, pos(3)),
+                states.covariance(pos(3), key),
             ),
-            (0.0, 4.0, before)
+            (0.0, 4.0, 2.0, 2.0, 3.0, 3.0)
         );
         // the position states moved: the transition ran
         assert_eq!(states.value(pos(0)), 4.0e6 + 30.0);
     }
 
     /// 561-567: the noise `Q=diag(prn3^2*|tt|, prn3^2*|tt|, prn4^2*|tt|)` (east, north, up)
-    /// is transformed by `covecef` at the position after the transition and added to the
-    /// acceleration block. At latitude 0 and longitude 0 the ECEF axes are up, east, north,
-    /// so the diagonal is (Q up, Q east, Q north) and the other elements stay 0.
+    /// is transformed by `covecef` at the position after the transition (563 reads `x` after
+    /// the write-back of 554-559) and added to the acceleration block. The rover moves along
+    /// the y axis with 1000 m/s and `tt=-30`: the position after the transition is
+    /// (RE+1000, 0+(-30)*1000, 0) = (RE+1000, -30000, 0), by hand. All 9 entries of the block
+    /// are compared with `covariance_to_ecef` at that position; at the old position the
+    /// result differs. The compare is exact on the `std` and the `libm` path: the test and
+    /// the code call the same functions of `crate::math`.
     #[test]
     fn the_acceleration_noise_is_added_in_ecef() {
         let mut states = States::new();
         let height = 6378137.0 + 1000.0;
-        let solution = [height, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let solution = [height, 0.0, 0.0, 0.0, 1000.0, 0.0];
         set_position(&mut states, &solution);
         set_motion(&mut states, &solution);
         let mut events = Vec::new();
@@ -772,15 +784,64 @@ mod tests {
             &RtkOptions::default(),
             &mut events,
         );
+        assert_eq!(states.value(pos(0)), height);
+        assert_eq!(states.value(pos(1)), -30000.0);
+        assert_eq!(states.value(pos(2)), 0.0);
         let horizontal = (0.1 * 0.1) * 30.0;
         let vertical = (0.01 * 0.01) * 30.0;
-        // `a` of the transition does not touch the acceleration states: they are `x+Q`
-        for (i, noise) in [vertical, horizontal, horizontal].into_iter().enumerate() {
-            assert_eq!(states.variance(pos(6 + i)), 100.0 + noise);
+        let q = [
+            [horizontal, 0.0, 0.0],
+            [0.0, horizontal, 0.0],
+            [0.0, 0.0, vertical],
+        ];
+        let moved = covariance_to_ecef(&ecef_to_geodetic(&[height, -30000.0, 0.0]), &q);
+        let old = covariance_to_ecef(&ecef_to_geodetic(&[height, 0.0, 0.0]), &q);
+        assert_ne!(moved, old);
+        for (i, row) in moved.iter().enumerate() {
+            for (j, noise) in row.iter().enumerate() {
+                // the acceleration block is 100 on the diagonal and 0 elsewhere before
+                let before = if i == j { 100.0 } else { 0.0 };
+                assert_eq!(
+                    states.covariance(pos(6 + i), pos(6 + j)),
+                    before + noise,
+                    "{i} {j}"
+                );
+            }
         }
-        assert_eq!(states.covariance(pos(6), pos(7)), 0.0);
-        assert_eq!(states.covariance(pos(7), pos(8)), 0.0);
-        assert_eq!(states.covariance(pos(6), pos(8)), 0.0);
+        assert!(events.is_empty());
+    }
+
+    /// 496-503, 513-514, 550-552: a first call with dynamics and `tt=30` sets the 9 states
+    /// and goes on into the transition (the block of 496 does not return). Position
+    /// variance 900, velocity variance 100: `var=900` is not above `VAR_POS` and not below
+    /// 0.25, so there is no acceleration term. By hand: `x'=x+30*v` (4000030, 3000060,
+    /// 2000090), `v'=v+30*acc` (row 3 of `F` has `tt` in the column 6), `P[0,0]=900+30*(30*100)=90900`, `P[0,3]=30*100=3000`,
+    /// `P[3,3]=100+30*(30*100)=90100`; the acceleration states keep 1E-6 and 100 (the noise
+    /// is 0 here).
+    #[test]
+    fn a_first_call_with_dynamics_goes_on_into_the_transition() {
+        let mut states = States::new();
+        let mut events = Vec::new();
+        update_position(&mut states, 30.0, &START, &no_noise(), &mut events);
+        let moved = [
+            4000030.0,
+            3000060.0,
+            2000090.0,
+            1.0 + 30.0 * 1E-6,
+            2.0 + 30.0 * 1E-6,
+            3.0 + 30.0 * 1E-6,
+            1E-6,
+            1E-6,
+            1E-6,
+        ];
+        for (i, value) in moved.iter().enumerate() {
+            assert_eq!(states.value(pos(i)), *value, "x {i}");
+        }
+        assert_eq!(states.variance(pos(0)), 90900.0);
+        assert_eq!(states.covariance(pos(0), pos(3)), 3000.0);
+        assert_eq!(states.covariance(pos(3), pos(0)), 3000.0);
+        assert_eq!(states.variance(pos(3)), 90100.0);
+        assert_eq!(states.variance(pos(6)), 100.0);
         assert!(events.is_empty());
     }
 
@@ -951,9 +1012,12 @@ mod tests {
         assert!(s.states.contains(s.key(0, 1)) && s.states.contains(s.key(1, 1)));
         // the engine sets `outc=0` for a satellite that was used (`relpos`, task RR-68)
         s.track(1).outage = [0; 4];
+        // a lock count that only the reset (855-857) can change to `-minlock`
+        s.track(1).lock = [11; 4];
         s.call(30.0, &[]);
         s.call(30.0, &[]);
         assert_eq!(s.track(1).outage[..2], [2, 2]);
+        assert_eq!(s.track(1).lock[..2], [11, 11]);
         assert!(s.states.contains(s.key(0, 1)) && s.events.is_empty());
         s.call(30.0, &[]);
         assert!(!s.states.contains(s.key(0, 1)) && !s.states.contains(s.key(1, 1)));
