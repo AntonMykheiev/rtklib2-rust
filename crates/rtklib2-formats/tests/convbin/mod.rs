@@ -67,7 +67,7 @@ use rtklib2_core::Error;
 use rtklib2_core::atmos::Klobuchar;
 use rtklib2_core::ephemeris::Navigation;
 use rtklib2_core::ephemeris::{Ephemeris, GlonassEphemeris, GroupDelay};
-use rtklib2_core::obs::{ObsEpoch, SatObs, SignalObs};
+use rtklib2_core::obs::{CodeSelection, ObsEpoch, SatObs, SignalObs};
 use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::signal::Code;
 use rtklib2_core::spp::{Solution, Spp, SppOptions};
@@ -2080,6 +2080,7 @@ pub fn epochs_apart(epochs: &[ObsEpoch]) -> bool {
 /// Premise P-S3: no two records have the same satellite and the same whole seconds of
 /// `toe`. Then `uniqeph` removes no record and no two records have equal sort keys, so
 /// the store of C and the store of the library hold the same records in the same order.
+/// It holds for the records of every Kepler system.
 pub fn unique_gps_toe(records: &[Ephemeris]) -> bool {
     let mut seen: BTreeSet<(Satellite, i64)> = BTreeSet::new();
     records
@@ -2231,9 +2232,7 @@ pub fn compare_spp_run(
 /// default is off). The one owner for `run_gps_spp` of `ubx_reference.rs` and for the live
 /// session test.
 pub fn gps_options() -> SppOptions {
-    let mut options = SppOptions::default();
-    options.systems = vec![System::Gps];
-    options
+    options_of(&[System::Gps])
 }
 
 /// One `Spp` over the epochs in order, one `solve` for each epoch (C: one `rtkpos` run over
@@ -2245,6 +2244,89 @@ pub fn run_spp(
 ) -> Vec<Result<Solution, Error>> {
     let mut spp = Spp::new(options);
     epochs.iter().map(|epoch| spp.solve(epoch, nav)).collect()
+}
+
+/// The systems of run 4 of section 10 of `testdata/reference/commands.txt`: `-sys G,R,E`
+/// (the letters of `app/consapp/rnx2rtkp/rnx2rtkp.c:141-154`: G is GPS, R is GLONASS, E is
+/// Galileo).
+pub const RUN_4_SYSTEMS: [System; 3] = [System::Gps, System::Glonass, System::Galileo];
+
+/// The systems of run 5 of section 10: `-sys G,R,E,J,C` (J is QZSS, C is BeiDou;
+/// `app/consapp/rnx2rtkp/rnx2rtkp.c:145-149`).
+pub const RUN_5_SYSTEMS: [System; 5] = [
+    System::Gps,
+    System::Glonass,
+    System::Galileo,
+    System::Qzss,
+    System::BeiDou,
+];
+
+/// The options of an SPP run with `systems` (`-sys`): the defaults of the library, which are
+/// the defaults of `prcopt_default` (`src/rtkcmn.c:204-226`), with `systems` set
+/// (`app/consapp/rnx2rtkp/rnx2rtkp.c:141-154`). RAIM is off, as in C.
+pub fn options_of(systems: &[System]) -> SppOptions {
+    let mut options = SppOptions::default();
+    options.systems = systems.to_vec();
+    options
+}
+
+/// Premise B1 (known difference KC3): for each satellite of `systems`, the live choice of the
+/// code of index 0 (`pseudorange(0, None)`, the best code with a value) is the code and the
+/// value that the reader of the 3.04 file gives (`pseudorange(0, Some(selection))`, the one
+/// code that `set_index` picks from the header list: the highest priority,
+/// `src/rinex.c:1026-1036`; Galileo `CABXZ`, `src/rtkcmn.c:273`). They differ for a
+/// satellite that has a value of a lower code and none of the selected one (Galileo E1B
+/// without E1C). SPP reads only slot 0 (`src/pntpos.c:118`).
+pub fn same_code_choice(epoch: &ObsEpoch, selection: &CodeSelection, systems: &[System]) -> bool {
+    epoch
+        .satellites
+        .iter()
+        .filter(|obs| systems.contains(&obs.satellite.system()))
+        .all(|obs| obs.pseudorange(0, None) == obs.pseudorange(0, Some(selection)))
+}
+
+/// The bits of the GLONASS `svh` that `satexclude` tests: a satellite is out when
+/// `(svh & 9) != 0` or `(svh & 6) == 4` (`src/rtkcmn.c:543-547`).
+const GLONASS_SVH_OUT_MASK: u32 = 9;
+
+/// The mask of the second test of `satexclude` for GLONASS (`src/rtkcmn.c:544`).
+const GLONASS_SVH_PAIR_MASK: u32 = 6;
+
+/// The value of `svh & 6` that puts a GLONASS satellite out (`src/rtkcmn.c:544`).
+const GLONASS_SVH_PAIR_OUT: u32 = 4;
+
+/// The part of `svh` that the 3.04 and 3.05 writer keeps: `geph->svh & 1`
+/// (`src/rinex.c:2975`). The receiver decoder sets `svh = (ln << 3) | Bn`
+/// (`src/rcvraw.c:959`), so bit 3 (`ln`) is lost in the file.
+const GLONASS_SVH_FILE_MASK: u32 = 1;
+
+/// Whether C `satexclude` leaves a GLONASS satellite out for this `svh`
+/// (`src/rtkcmn.c:543-547`).
+fn c_glonass_out(svh: u32) -> bool {
+    svh & GLONASS_SVH_OUT_MASK != 0 || svh & GLONASS_SVH_PAIR_MASK == GLONASS_SVH_PAIR_OUT
+}
+
+/// Premise B2 (known difference KC2): for each record, `satexclude` gives the same answer for
+/// the `svh` of the decoder and for `svh & 1`, the part that the file keeps. So a record with
+/// `ln` set and `Bn` clear (`svh` 8) makes it false: the live path leaves the satellite out
+/// and the file does not (sources: `src/rcvraw.c:959`, `src/rinex.c:2975`,
+/// `src/rtkcmn.c:543-547`).
+pub fn glonass_health_kept(records: &[&GlonassEphemeris]) -> bool {
+    records.iter().all(|record| {
+        c_glonass_out(record.svh) == c_glonass_out(record.svh & GLONASS_SVH_FILE_MASK)
+    })
+}
+
+/// Premise M0E: no two records have the same satellite and the same whole seconds of `toe`.
+/// Then `uniqgeph` removes none (it removes a record only when satellite, `toe` and `svh` all
+/// equal the last kept record, `src/rtkcmn.c:3027-3029`) and no two records have equal sort
+/// keys (`cmpgeph`: `tof`, `toe`, satellite, `src/rtkcmn.c:3008-3013`), so the store of C and
+/// the store of the library hold the same records in the same order.
+pub fn unique_glonass_toe(records: &[GlonassEphemeris]) -> bool {
+    let mut seen: BTreeSet<(Satellite, i64)> = BTreeSet::new();
+    records
+        .iter()
+        .all(|record| seen.insert((record.satellite, record.toe.secs())))
 }
 
 // ---------------------------------------------------------------------------------

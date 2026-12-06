@@ -16,9 +16,10 @@ mod convbin;
 use common::PosLine;
 use convbin::{
     DTTOL, GNAV_RECORD_VALUES, SppCounts, SppRule, WrittenSat, bdt_ttr_value, compare_spp_run,
-    epochs_apart, gps_index0_is_l1c, parse_nav_304, qzss_fit_value, round_ephemeris,
-    round_epoch_time, round_klobuchar, round_obs_value, run_spp, same_solution_time,
-    sfrbx_premises, sisa_value, spp_epoch, unique_gps_toe,
+    epochs_apart, glonass_health_kept, gps_index0_is_l1c, options_of, parse_nav_304,
+    qzss_fit_value, round_ephemeris, round_epoch_time, round_klobuchar, round_obs_value, run_spp,
+    same_code_choice, same_solution_time, sfrbx_premises, sisa_value, spp_epoch,
+    unique_glonass_toe, unique_gps_toe,
 };
 use convbin::{
     ION_DIGITS, MAXOBS, NAV_DIGITS, NFREQ, NavValue, RINEX_VERSION, SECOND_DECIMALS, SLOTS, TTOL,
@@ -31,10 +32,11 @@ use convbin::{
     printed_value_matches, rinex3_slot, scanned_types_304, signal_kind_value, version_3_digit,
     version_3_takes, written_epochs_304,
 };
+use convbin::{RUN_4_SYSTEMS, RUN_5_SYSTEMS, gps_options};
 use rtklib2_core::Error;
 use rtklib2_core::atmos::Klobuchar;
 use rtklib2_core::ephemeris::{Ephemeris, GlonassEphemeris, GroupDelay, Navigation};
-use rtklib2_core::obs::{ObsEpoch, SatObs, SignalObs};
+use rtklib2_core::obs::{CodeSelection, ObsEpoch, SatObs, SignalObs};
 use rtklib2_core::sat::{Satellite, System};
 use rtklib2_core::signal::Code;
 use rtklib2_core::spp::{Solution, SppOptions};
@@ -4167,4 +4169,124 @@ fn printed_lli_is_the_masked_digit_of_a_phase_field_only() {
     assert_eq!(printed_lli(Some(&with_lli(8)), 'L'), None);
     assert_eq!(printed_lli(Some(&with_lli(0)), 'L'), None);
     assert_eq!(printed_lli(None, 'L'), None);
+}
+
+// ---------------------------------------------------------------------------------
+// The options of runs 4 and 5 and the premises of the live inputs (task RR-35)
+// ---------------------------------------------------------------------------------
+
+/// A4. The expected systems are written by hand from the letters of `-sys`:
+/// `G,R,E` and `G,R,E,J,C` (`app/consapp/rnx2rtkp/rnx2rtkp.c:145-149`). The other options
+/// are the library defaults (`src/rtkcmn.c:204-226`).
+#[test]
+fn options_of_runs_4_and_5() {
+    let defaults = SppOptions::default();
+    let run_4 = options_of(&RUN_4_SYSTEMS);
+    let run_5 = options_of(&RUN_5_SYSTEMS);
+    assert_eq!(
+        run_4.systems,
+        [System::Gps, System::Glonass, System::Galileo]
+    );
+    assert_eq!(
+        run_5.systems,
+        [
+            System::Gps,
+            System::Glonass,
+            System::Galileo,
+            System::Qzss,
+            System::BeiDou
+        ]
+    );
+    for options in [&run_4, &run_5] {
+        assert_eq!(options.elevation_mask, defaults.elevation_mask);
+        assert_eq!(options.raim, defaults.raim);
+    }
+    assert_eq!(gps_options().systems, [System::Gps]);
+}
+
+/// A made-up satellite observation with the given signals (pseudorange only).
+fn made_up_obs(satellite: Satellite, signals: &[(Code, f64)]) -> SatObs {
+    SatObs {
+        satellite,
+        signals: signals
+            .iter()
+            .map(|(code, range)| signal(*code, Some(*range), None, 0))
+            .collect(),
+    }
+}
+
+/// An epoch of the given satellites at a made-up time.
+fn made_up_epoch(satellites: Vec<SatObs>) -> ObsEpoch {
+    ObsEpoch {
+        time: week_time(99, 1.0),
+        satellites,
+        code_selection: None,
+    }
+}
+
+/// A5. The selection is made from the list `[L1B, L1C]` for Galileo, so the list order is
+/// not the priority: Galileo `CABXZ` (`src/rtkcmn.c:273`) puts `C` first, as `set_index`
+/// does (`src/rinex.c:1026-1036`). SPP reads slot 0 only (`src/pntpos.c:118`).
+#[test]
+fn same_code_choice_rules() {
+    let mut selection = CodeSelection::default();
+    selection.select(System::Galileo, &[Code::L1B, Code::L1C]);
+    selection.select(System::Gps, &[Code::L1C]);
+    let galileo = satellite(System::Galileo, 5);
+    let both = made_up_obs(galileo, &[(Code::L1B, 2.0e7), (Code::L1C, 2.1e7)]);
+    let only_b = made_up_obs(galileo, &[(Code::L1B, 2.0e7)]);
+    let only_c = made_up_obs(galileo, &[(Code::L1C, 2.1e7)]);
+    let gps = made_up_obs(satellite(System::Gps, 3), &[(Code::L1C, 2.2e7)]);
+    let check = |obs: &SatObs, systems: &[System]| {
+        same_code_choice(&made_up_epoch(vec![obs.clone()]), &selection, systems)
+    };
+    let all = [System::Gps, System::Galileo];
+    assert!(check(&both, &all));
+    assert!(!check(&only_b, &all));
+    assert!(check(&only_c, &all));
+    assert!(check(&only_b, &[System::Gps]));
+    assert!(check(&gps, &all));
+}
+
+/// A6. The source is `satexclude` for GLONASS: out when `(svh & 9) != 0` or
+/// `(svh & 6) == 4` (`src/rtkcmn.c:543-547`), applied to `svh` and to `svh & 1`, the part
+/// that the writer keeps (`src/rinex.c:2975`). `svh` 0 is healthy both ways; 1 and 9 are out
+/// both ways; 8 is out live and healthy in the file; 4 is out live (`(4 & 6) == 4`) and
+/// healthy in the file; 2 is healthy both ways (`(2 & 6)` is 2).
+#[test]
+fn glonass_health_kept_rules() {
+    let with_svh = |svh: u32| GlonassEphemeris {
+        svh,
+        ..made_up_glonass()
+    };
+    for (svh, kept) in [
+        (0, true),
+        (1, true),
+        (9, true),
+        (2, true),
+        (8, false),
+        (4, false),
+    ] {
+        assert_eq!(glonass_health_kept(&[&with_svh(svh)]), kept, "svh {svh}");
+    }
+    let (first, second, third) = (with_svh(0), with_svh(8), with_svh(0));
+    assert!(!glonass_health_kept(&[&first, &second, &third]));
+    assert!(glonass_health_kept(&[&first, &third]));
+    assert!(glonass_health_kept(&[]));
+}
+
+/// A7. The source is the whole seconds of `toe` in `uniqgeph` (`src/rtkcmn.c:3027-3029`).
+#[test]
+fn unique_glonass_toe_rules() {
+    let with = |prn: u8, tow: f64| GlonassEphemeris {
+        satellite: satellite(System::Glonass, prn),
+        toe: week_time(99, tow),
+        ..made_up_glonass()
+    };
+    assert!(!unique_glonass_toe(&[with(7, 10.0), with(7, 10.0)]));
+    assert!(unique_glonass_toe(&[with(7, 10.0), with(7, 40.0)]));
+    assert!(unique_glonass_toe(&[with(7, 10.0), with(8, 10.0)]));
+    // The same whole second, another fraction.
+    assert!(!unique_glonass_toe(&[with(7, 10.0), with(7, 10.5)]));
+    assert!(unique_glonass_toe(&[]));
 }
