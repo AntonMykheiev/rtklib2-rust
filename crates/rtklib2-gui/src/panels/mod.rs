@@ -12,6 +12,7 @@ pub(crate) mod dashboard;
 pub(crate) mod device;
 pub(crate) mod fix;
 pub(crate) mod messages;
+pub(crate) mod rtklib2;
 pub(crate) mod signals;
 pub(crate) mod sky;
 

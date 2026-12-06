@@ -10,12 +10,14 @@
 //! - [`gps_lnav`] decodes the GPS legacy navigation message (LNAV) into an
 //!   [`Ephemeris`] and the [`Klobuchar`] ionosphere parameters;
 //! - [`glonass`] decodes the GLONASS navigation strings into a
-//!   [`GlonassEphemeris`].
+//!   [`GlonassEphemeris`];
+//! - [`galileo_inav`] decodes the Galileo I/NAV pages into an [`Ephemeris`].
 
 use rtklib2_core::atmos::Klobuchar;
 use rtklib2_core::ephemeris::{Ephemeris, GlonassEphemeris};
 
 pub(crate) mod bits;
+pub mod galileo_inav;
 pub mod glonass;
 pub mod gps_lnav;
 
@@ -30,7 +32,7 @@ pub mod gps_lnav;
 )]
 #[non_exhaustive]
 pub enum NavEvent {
-    /// A new broadcast ephemeris of one satellite, in Kepler elements (GPS now).
+    /// A new broadcast ephemeris of one satellite, in Kepler elements (GPS and Galileo now).
     Ephemeris(Ephemeris),
     /// The ionosphere parameters of the Klobuchar model.
     Klobuchar(Klobuchar),

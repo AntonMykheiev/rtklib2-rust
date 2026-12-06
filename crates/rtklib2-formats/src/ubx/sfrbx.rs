@@ -5,10 +5,11 @@
 //! The message carries one subframe of broadcast navigation data that the receiver
 //! decoded from one signal. [`Sfrbx`] holds the fields of the payload as they are.
 //! [`SfrbxDecoder`] turns the words of GPS LNAV subframes into an [`Ephemeris`] and
-//! the [`Klobuchar`] values, with the decoder of [`navmsg::gps_lnav`], and the words
-//! of GLONASS strings into a [`GlonassEphemeris`], with the decoder of
-//! [`navmsg::glonass`]. Other systems give nothing yet (Galileo, BeiDou, QZSS and SBAS
-//! have their own tasks).
+//! the [`Klobuchar`] values, with the decoder of [`navmsg::gps_lnav`], the words of
+//! GLONASS strings into a [`GlonassEphemeris`], with the decoder of [`navmsg::glonass`],
+//! and the words of Galileo I/NAV pages (E1-B, `sigId` 1, and E5b-I, `sigId` 5) into an
+//! [`Ephemeris`], with the decoder of [`navmsg::galileo_inav`]. Other systems give nothing
+//! yet (BeiDou, QZSS and SBAS have their own tasks).
 //!
 //! C: `decode_rxmsfrbx`, `src/rcv/ublox.c:1189-1246`. C returns an error for a
 //! system that it does not know (`src/rcv/ublox.c:1200-1203`) and for a satellite
@@ -16,18 +17,30 @@
 //! `svId` 255 (`src/rcv/ublox.c:1206-1208`). This decoder gives `Ok(None)` for
 //! all of them: the message is well formed and has no navigation result. The same
 //! holds for a subframe id outside 1 to 5, where C returns -1
-//! (`src/rcv/ublox.c:909-912`), and for a GLONASS string with a wrong Hamming code or a
+//! (`src/rcv/ublox.c:909-912`), for a GLONASS string with a wrong Hamming code or a
 //! string number outside 1 to 15 (`src/rcv/ublox.c:1127-1135`, KG2 of
-//! [`navmsg::glonass`]). An error is given only for a malformed message: a
-//! wrong payload size, fewer than 10 words for a GPS satellite (C: -1 too,
-//! `src/rcv/ublox.c:897-900`), or fewer than 4 words for a GLONASS satellite (C: -1
-//! too, `src/rcv/ublox.c:1119-1122`). GLONASS goes to `decode_gnav` with
-//! `freqId` (`src/rcv/ublox.c:1242`); the channel number is `freqId - 7`
-//! (`src/rcv/ublox.c:1150`).
+//! [`navmsg::glonass`]), and for a Galileo page with wrong even/odd bits, a wrong CRC or
+//! an SVID that is not the satellite of the message (`src/rcv/ublox.c:948-951`, `957-960`,
+//! `975-978`, KE1 of [`navmsg::galileo_inav`]). An error is given only for a malformed
+//! message: a wrong payload size, fewer than 10 words for a GPS satellite (C: -1 too,
+//! `src/rcv/ublox.c:897-900`), fewer than 4 words for a GLONASS satellite (C: -1 too,
+//! `src/rcv/ublox.c:1119-1122`), or fewer than 8 words for a Galileo satellite (C: -1 too,
+//! `src/rcv/ublox.c:934-937`, and for F/NAV `src/rcv/ublox.c:1000-1003`). GLONASS goes to
+//! `decode_gnav` with `freqId` (`src/rcv/ublox.c:1242`); the channel number is
+//! `freqId - 7` (`src/rcv/ublox.c:1150`).
+//!
+//! Galileo: the signal E6 (`sigId` 8) gives `Ok(None)` before the length is checked (C
+//! returns 0, `src/rcv/ublox.c:1220-1224`). The signal E5a (`sigId` 3) is F/NAV, which this
+//! decoder does not decode: `Ok(None)` (KE2 of [`navmsg::galileo_inav`]; C
+//! `decode_fnav`, `src/rcv/ublox.c:1225-1228`). Every other `sigId` goes to the I/NAV
+//! decoder (`src/rcv/ublox.c:1229`). The pages of E1-B and of E5b-I of one satellite share
+//! one buffer, as in C. The message UBX-TRK-SFRBX (C `decode_trksfrbx`,
+//! `src/rcv/ublox.c:1269`) has no decoder in this library.
 //!
 //! [`Ephemeris`]: rtklib2_core::ephemeris::Ephemeris
 //! [`GlonassEphemeris`]: rtklib2_core::ephemeris::GlonassEphemeris
 //! [`navmsg::glonass`]: crate::navmsg::glonass
+//! [`navmsg::galileo_inav`]: crate::navmsg::galileo_inav
 //! [`Klobuchar`]: rtklib2_core::atmos::Klobuchar
 //! [`navmsg::gps_lnav`]: crate::navmsg::gps_lnav
 
@@ -38,6 +51,7 @@ use super::Message;
 use super::frame::Fields;
 use super::ids;
 use crate::Error;
+use crate::navmsg::galileo_inav::{GalileoInav, WORDS_PER_PAGE};
 use crate::navmsg::glonass::{GlonassNav, WORDS_PER_STRING};
 use crate::navmsg::gps_lnav::{GpsLnav, WORDS_PER_SUBFRAME};
 
@@ -80,6 +94,12 @@ const WORD_LEN: usize = 4;
 /// The `freqId` of a GLONASS message is the frequency slot plus 7 (3.17.9.1; C:
 /// `geph.frq=frq-7`, `src/rcv/ublox.c:1150`).
 const GLONASS_FREQ_ID_OFFSET: i32 = 7;
+
+/// The `sigId` of Galileo E5a (F/NAV): C `U1(p + 2) == 3`, `src/rcv/ublox.c:1225`.
+const GALILEO_SIG_ID_E5A: u8 = 3;
+
+/// The `sigId` of Galileo E6-B (E6 CNAV): C `U1(p + 2) == 8`, `src/rcv/ublox.c:1220`.
+const GALILEO_SIG_ID_E6B: u8 = 8;
 
 /// UBX-RXM-SFRBX (0x02 0x13, 3.17.9): one subframe of broadcast navigation data.
 ///
@@ -138,6 +158,7 @@ impl Message for Sfrbx {
 pub struct SfrbxDecoder {
     gps: GpsLnav,
     glonass: GlonassNav,
+    galileo: GalileoInav,
 }
 
 impl SfrbxDecoder {
@@ -149,26 +170,53 @@ impl SfrbxDecoder {
     /// Takes one message. `time` is the receiver time (for example from
     /// UBX-RXM-RAWX); it resolves the 10-bit GPS week number, see
     /// [`navmsg::gps_lnav`](crate::navmsg::gps_lnav), and gives the UTC day of a GLONASS
-    /// record, see [`navmsg::glonass`](crate::navmsg::glonass) (C: `raw->time`).
+    /// record, see [`navmsg::glonass`](crate::navmsg::glonass) (C: `raw->time`). A Galileo
+    /// page does not use it: the times of its record come from the GST week of the page.
     ///
-    /// Gives `Ok(None)` for a system other than GPS and GLONASS, for a satellite that the
-    /// library has no number for (for example GLONASS `svId` 255), and when the
-    /// subframe or string gives no new result, also for a GLONASS string with a wrong
-    /// Hamming code or a string number outside 1 to 15 (`src/rcv/ublox.c:1127-1135`, where
-    /// C returns -1; KG2 of [`navmsg::glonass`](crate::navmsg::glonass)). Gives [`Error::Ubx`] for a GPS satellite
-    /// with fewer than 10 words (C: `raw->len<48+off`, `src/rcv/ublox.c:897-900`) and for
-    /// a GLONASS satellite with fewer than 4 words (C: `raw->len<24+off`,
-    /// `src/rcv/ublox.c:1119-1122`); more words are ignored.
+    /// Gives `Ok(None)` for a system other than GPS, GLONASS and Galileo, for a satellite
+    /// that the library has no number for (for example GLONASS `svId` 255), and when the
+    /// subframe, string or page gives no new result. This includes a GLONASS string with a
+    /// wrong Hamming code or a string number outside 1 to 15 (`src/rcv/ublox.c:1127-1135`,
+    /// where C returns -1; KG2 of [`navmsg::glonass`](crate::navmsg::glonass)), a Galileo
+    /// page with wrong even/odd bits, a wrong CRC or an SVID that is not the satellite of the
+    /// message (C returns -1; KE1 of [`navmsg::galileo_inav`](crate::navmsg::galileo_inav)),
+    /// a Galileo message of E6 (`sigId` 8, before the length is checked,
+    /// `src/rcv/ublox.c:1220-1224`) and a Galileo message of E5a (`sigId` 3, F/NAV, which is
+    /// not decoded: KE2 of [`navmsg::galileo_inav`](crate::navmsg::galileo_inav)). Gives
+    /// [`Error::Ubx`] for a GPS satellite with fewer than 10 words (C: `raw->len<48+off`,
+    /// `src/rcv/ublox.c:897-900`), for a GLONASS satellite with fewer than 4 words (C:
+    /// `raw->len<24+off`, `src/rcv/ublox.c:1119-1122`) and for a Galileo satellite with fewer
+    /// than 8 words (C: `raw->len<40+off`, `src/rcv/ublox.c:934-937`; for E5a
+    /// `src/rcv/ublox.c:1000-1003`); more words are ignored.
     pub fn decode(&mut self, sfrbx: &Sfrbx, time: Time) -> Result<Option<NavEvent>, Error> {
         let Some(system) = ids::system(sfrbx.gnss_id) else {
             return Ok(None);
         };
-        if system != System::Gps && system != System::Glonass {
+        if system != System::Gps && system != System::Glonass && system != System::Galileo {
             return Ok(None);
         }
         let Some(satellite) = ids::satellite(sfrbx.gnss_id, sfrbx.sv_id) else {
             return Ok(None);
         };
+        if system == System::Galileo {
+            // E6 gives 0 before the length test (`src/rcv/ublox.c:1220-1224`).
+            if sfrbx.sig_id == GALILEO_SIG_ID_E6B {
+                return Ok(None);
+            }
+            let words: &[u32; WORDS_PER_PAGE] = sfrbx
+                .words
+                .get(..WORDS_PER_PAGE)
+                .and_then(|words| words.try_into().ok())
+                .ok_or(Error::Ubx {
+                    class: CLASS_RXM,
+                    id: ID_SFRBX,
+                    reason: "too few words for a Galileo page",
+                })?;
+            if sfrbx.sig_id == GALILEO_SIG_ID_E5A {
+                return Ok(None);
+            }
+            return Ok(self.galileo.push(satellite, words));
+        }
         if system == System::Glonass {
             let words: &[u32; WORDS_PER_STRING] = sfrbx
                 .words
@@ -199,6 +247,7 @@ impl SfrbxDecoder {
 mod tests {
     use super::super::Frame;
     use super::*;
+    use crate::navmsg::galileo_inav::tests::pages_in_order as galileo_pages;
     use crate::navmsg::glonass::tests::sample_words as glonass_words;
     use crate::navmsg::gps_lnav::tests::{now, sample_words};
 
@@ -319,10 +368,10 @@ mod tests {
 
     /// Systems that have no decoder here and satellites without a number give
     /// `Ok(None)`: QZSS (5), GLONASS `svId` 255 (`src/rcv/ublox.c:1206-1208`) and 28
-    /// (C `satno` gives 0, `src/rcv/ublox.c:1205`), Galileo (2), BeiDou (3), SBAS (1), an
-    /// unknown `gnssId` 9 and a GPS `svId` 0 or 33 (also `satno` 0). No error even for 2
-    /// words: the satellite check comes before the length check (`src/rcv/ublox.c:1205-1211` before
-    /// `src/rcv/ublox.c:1119`).
+    /// (C `satno` gives 0, `src/rcv/ublox.c:1205`), BeiDou (3), SBAS (1), an unknown
+    /// `gnssId` 9, a GPS `svId` 0 or 33 and a Galileo `svId` 0 or 37 (also `satno` 0). No
+    /// error even for 2 words: the satellite check comes before the length check
+    /// (`src/rcv/ublox.c:1205-1211` before `src/rcv/ublox.c:1119` and `src/rcv/ublox.c:934`).
     #[test]
     fn other_systems_and_bad_satellites_give_none() {
         let (sf1, sf2, sf3, _) = sample_words();
@@ -332,7 +381,8 @@ mod tests {
                 (5, 1),
                 (6, 255),
                 (6, 28),
-                (2, 4),
+                (2, 0),
+                (2, 37),
                 (3, 6),
                 (1, 120),
                 (9, 1),
@@ -475,5 +525,128 @@ mod tests {
         }
         assert!(events[..3].iter().all(Option::is_none));
         assert!(matches!(events[3], Some(NavEvent::GlonassEphemeris(_))));
+    }
+    /// A message of a Galileo page with `sigId`.
+    fn galileo_message(sv_id: u8, sig_id: u8, words: &[u32]) -> Sfrbx {
+        let mut sfrbx = message(2, sv_id, words);
+        sfrbx.sig_id = sig_id;
+        sfrbx
+    }
+
+    /// The results of the six pages of a Galileo satellite (the order 1, 2, 3, 4, 6, 5 of
+    /// `navmsg::galileo_inav`), each with its `sigId`.
+    fn galileo_results(
+        decoder: &mut SfrbxDecoder,
+        sv_id: u8,
+        sig_ids: [u8; 6],
+    ) -> Vec<Result<Option<NavEvent>, Error>> {
+        galileo_pages('b', u64::from(sv_id))
+            .iter()
+            .zip(sig_ids)
+            .map(|(words, sig_id)| decoder.decode(&galileo_message(sv_id, sig_id, words), now()))
+            .collect()
+    }
+
+    /// E1-B (`sigId` 1) and E5b-I (`sigId` 5) give the event at the word 5 (C
+    /// `src/rcv/ublox.c:1229`); the same pages with another `sigId` of I/NAV are decoded in
+    /// the same way (C decodes every `sigId` other than 3 and 8 as I/NAV).
+    #[test]
+    fn galileo_pages_of_e1b_and_e5b_give_an_ephemeris() {
+        for sig_id in [1, 5, 0] {
+            let mut decoder = SfrbxDecoder::new();
+            let results = galileo_results(&mut decoder, 5, [sig_id; 6]);
+            assert!(results[..5].iter().all(|result| matches!(result, Ok(None))));
+            let Ok(Some(NavEvent::Ephemeris(eph))) = &results[5] else {
+                panic!("expected a Galileo ephemeris, got {:?}", results[5]);
+            };
+            assert_eq!(eph.satellite.to_string(), "E05");
+            assert_eq!(eph.code, 513);
+        }
+    }
+
+    /// The words of E1-B and of E5b-I of one satellite share one buffer, as in C
+    /// (`raw->subfrm[sat-1]`, `src/rcv/ublox.c:967`): the words 1 to 3 come on `sigId` 1 and
+    /// the words 4, 6 and 5 on `sigId` 5, and give one event.
+    #[test]
+    fn galileo_pages_of_two_signals_share_the_state() {
+        let mut decoder = SfrbxDecoder::new();
+        let results = galileo_results(&mut decoder, 5, [1, 1, 1, 5, 5, 5]);
+        assert!(results[..5].iter().all(|result| matches!(result, Ok(None))));
+        assert!(matches!(results[5], Ok(Some(NavEvent::Ephemeris(_)))));
+    }
+
+    /// E5a (`sigId` 3, F/NAV) with 8 words gives `Ok(None)` for every page, also the one that
+    /// would complete a record on another signal (KE2, C `src/rcv/ublox.c:1225-1228`); E6
+    /// (`sigId` 8) gives `Ok(None)` for every page too (C `src/rcv/ublox.c:1220-1224`), and
+    /// also for 2 words, because C tests the signal before the length.
+    #[test]
+    fn galileo_e5a_and_e6_give_none() {
+        for sig_id in [3, 8] {
+            let mut decoder = SfrbxDecoder::new();
+            let results = galileo_results(&mut decoder, 5, [sig_id; 6]);
+            assert!(results.iter().all(|result| matches!(result, Ok(None))));
+            // the state of the decoder is empty: the word 5 alone gives nothing on I/NAV
+            let pages = galileo_pages('b', 5);
+            assert!(matches!(
+                decoder.decode(&galileo_message(5, 1, &pages[5]), now()),
+                Ok(None)
+            ));
+        }
+        let mut decoder = SfrbxDecoder::new();
+        let pages = galileo_pages('b', 5);
+        assert!(matches!(
+            decoder.decode(&galileo_message(5, 8, &pages[0][..2]), now()),
+            Ok(None)
+        ));
+    }
+
+    /// Source: `src/rcv/ublox.c:934-937` (and `src/rcv/ublox.c:1000-1003` for E5a): fewer
+    /// than 8 words is an error for a Galileo satellite; more words are ignored (C reads the
+    /// first eight).
+    #[test]
+    fn too_few_galileo_words_is_an_error() {
+        let pages = galileo_pages('b', 5);
+        let mut decoder = SfrbxDecoder::new();
+        for sig_id in [1, 5, 3] {
+            for n in 0..8 {
+                let result = decoder.decode(&galileo_message(5, sig_id, &pages[0][..n]), now());
+                assert!(
+                    matches!(
+                        result,
+                        Err(Error::Ubx {
+                            class: 0x02,
+                            id: 0x13,
+                            ..
+                        })
+                    ),
+                    "sigId {sig_id}, {n} words: {result:?}"
+                );
+            }
+        }
+        // nine words: the first eight are read, the ninth is ignored (a decoder that took
+        // the last eight would see a wrong page)
+        let mut results = Vec::new();
+        for words in pages {
+            let mut long = words.to_vec();
+            long.push(0xffff_ffff);
+            results.push(decoder.decode(&galileo_message(5, 1, &long), now()));
+        }
+        assert!(matches!(results[5], Ok(Some(NavEvent::Ephemeris(_)))));
+    }
+
+    /// A Galileo `svId` of 0 or 37 gives `Ok(None)` for a full page and for 2 words
+    /// (`src/rcv/ublox.c:1205-1211`).
+    #[test]
+    fn galileo_sv_id_outside_1_to_36_gives_none() {
+        let pages = galileo_pages('b', 5);
+        let mut decoder = SfrbxDecoder::new();
+        for sv_id in [0, 37] {
+            for words in [&pages[5][..], &pages[5][..2]] {
+                assert!(matches!(
+                    decoder.decode(&galileo_message(sv_id, 1, words), now()),
+                    Ok(None)
+                ));
+            }
+        }
     }
 }
