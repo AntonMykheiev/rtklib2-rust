@@ -8,9 +8,11 @@
 //! observations give zero-difference residuals (`zdres`), double differences (`ddres`),
 //! a time update of the states (`udstate`, with the cycle slip detection `detslp_*`) and
 //! a Kalman filter measurement update (`filter`, `src/rtkcmn.c:1479`). The C chain of one
-//! epoch is `rtkpos`, then `pntpos` for the rover, then `relpos` with `udstate`, the
+//! epoch is `rtkpos`, then `pntpos` for the rover (not when the variance of the first
+//! position state is negative or NaN, `src/rtkpos.c:2373`), then `relpos` with `udstate`, the
 //! iterations of `zdres`, `ddres` and `filter`, the post-fit `ddres` and `valpos`. A solution
-//! is a float solution.
+//! is a float solution ([`SolutionStatus::Float`] or [`SolutionStatus::Dgps`]); with
+//! [`RtkOptions::output_single`] it can be a single point solution when `relpos` ends early.
 //!
 //! This module holds the engine [`Rtk`] and the types that the engine and its callers share:
 //! [`RtkOptions`], [`RtkEvent`] (the C messages `errmsg` of `src/rtkpos.c:366`) and the status
@@ -71,7 +73,8 @@
 //! elevation 0, lines 1996 and 475); then C adds a phase bias state for it (918-920), and from the
 //! next epoch on that state is part of the offset that `udbias` adds to every phase bias of the
 //! frequency (906-915). In a double difference of two GLONASS satellites with different channels
-//! the offset does not cancel (1320), so the float position can differ.
+//! the offset does not cancel (1320), so the float position and the events (C 747, 851) can
+//! differ.
 
 use crate::ephemeris::Navigation;
 use crate::error::Error;
@@ -217,18 +220,34 @@ impl Rtk {
     /// does (`src/postpos.c:457-461`).
     ///
     /// The call gives `Ok` exactly when C writes a solution line: the status is not "none".
-    /// The solution is the float solution ([`SolutionStatus::Float`]), or
-    /// [`SolutionStatus::Dgps`] when fewer than 4 satellites have a valid phase; with
-    /// [`RtkOptions::output_single`] it is the single point solution
-    /// ([`SolutionStatus::Single`]) when the relative solution fails. Its `satellites` is
-    /// the C `ns`, `age` is the time difference of rover and base in s as a 32-bit value
-    /// (the C `float`), `ratio` is `None` (there is no ambiguity resolution), and
-    /// `velocity` is the filter velocity (without a clock drift) with dynamics, else the
-    /// single point velocity, else `None`. The covariance is the one of the filter. `time` is
-    /// the C `sol.time`: the observation time minus the clock bias of the single point position
-    /// of this call when it converged, else the observation time (`src/pntpos.c:441` and `663`). `clock_bias` and `time_offsets`
-    /// are those of the last single point position that converged, in this call or an earlier
-    /// one (C `dtr`, `src/pntpos.c:442-448`).
+    /// The status is [`SolutionStatus::Float`], or [`SolutionStatus::Dgps`] when fewer than 4
+    /// satellites have a valid phase. With [`RtkOptions::output_single`] it can also be
+    /// [`SolutionStatus::Single`]: C then keeps the status of the single point position
+    /// when the relative step ends early (`src/rtkpos.c:2402-2404`). The values of the
+    /// solution depend on how far the call came:
+    ///
+    /// * The relative step reached the float solution (`src/rtkpos.c:2192-2209`, also after
+    ///   a failed iteration, 2079-2109): `position` and `covariance` are those of the filter;
+    ///   with dynamics `velocity` is the filter velocity (without a clock drift).
+    /// * The relative step ended before it (no base record, 2413; base position error, 2016;
+    ///   age error, 2032; no common satellite, 2039): they are the values of the single point
+    ///   position of this call, or the values that an earlier call left when the single point
+    ///   position failed or was skipped. There is no `Ok` without `output_single`.
+    ///
+    /// `age` is the time difference of rover and base in s as a 32-bit value (the C `float`)
+    /// from the age test on (2030, also after an age error); before it, it is 0.0 after a
+    /// converged single point position (`src/pntpos.c:456`), else the value of an earlier
+    /// call. `satellites` is the C `ns`: the count of the post-fit step (2128-2133) or, after
+    /// an early end, the one of the single point position. `ratio` is `None` (there is no
+    /// ambiguity resolution). `velocity` is the last one written: by the filter (2203), by
+    /// the single point position (`src/pntpos.c:693-695`), or `None` after the zero velocity
+    /// of a position without a velocity. `time` is the C `sol.time`: the observation time
+    /// minus the clock bias when the single point position of this call converged, the
+    /// observation time when it did not (`src/pntpos.c:441` and `663`) or was skipped
+    /// (`src/rtkpos.c:2382`). `clock_bias` and `time_offsets` are those of the last single
+    /// point position that converged, in this call or an earlier one (C `dtr`,
+    /// `src/pntpos.c:442-448`). `raim_excluded` is `None` when the single point position of
+    /// this call did not run RAIM, failed, or was skipped.
     ///
     /// Else the call gives `Err` with the error of the step that ended the epoch, in this
     /// order of the C code: the error of the single point position (without dynamics, C

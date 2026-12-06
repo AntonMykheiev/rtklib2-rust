@@ -97,7 +97,9 @@ pub(super) struct SolutionCopy {
     age: f32,
     /// C `stat`.
     status: Option<SolutionStatus>,
-    /// The satellite that RAIM left out in this epoch.
+    /// The satellite that RAIM left out in this epoch. `None` when RAIM did not run, when the
+    /// single point position failed, and when it was skipped (a port-only field: C has no such
+    /// value).
     raim_excluded: Option<Satellite>,
 }
 
@@ -226,6 +228,7 @@ pub(super) fn solve(
         single_point(rtk, &rover, &base, &obs[..rover_count], nav)
     } else {
         rtk.solution.time = Some(rover.time);
+        rtk.solution.raim_excluded = None;
         None
     };
     if let Some(error) = &failure {
@@ -626,8 +629,8 @@ fn post_fit_test(trace: &[DoubleDifferenceRow], events: &mut Vec<RtkEvent>) {
             kind: row.kind,
             frequency: row.frequency,
             residual: row.residual,
-            sigma: sqrt_or_zero(variance), // 1965-1966: `SQRT`, rtkpos.c:61
-        }); // 1965-1966
+            sigma: sqrt_or_zero(variance), // 1965-1966
+        });
     }
 }
 
@@ -791,6 +794,20 @@ mod tests {
                 [153.0, 154.0, 155.0]
             ]
         );
+    }
+
+    /// The skip of the single point position (2373-2382) leaves no RAIM exclusion of an earlier
+    /// epoch in the result: `raim_excluded` is `None`, as after a failed single point position.
+    #[test]
+    fn a_skipped_single_point_position_clears_the_raim_exclusion() {
+        let mut rtk = Rtk::new(gps_only()).unwrap();
+        rtk.states.init(StateKey::Position(0), 1.0, -1.0);
+        rtk.solution.raim_excluded = Some(sat(System::Gps, 7));
+        let rover = epoch(start(), alloc::vec![record(sat(System::Gps, 3), 2.0e7)]);
+        let base = epoch(start(), alloc::vec![record(sat(System::Galileo, 5), 2.0e7)]);
+        let result = rtk.solve(&rover, &base, &BASE, &empty_nav());
+        assert_eq!(result, Err(Error::NoBaseObservations));
+        assert_eq!(rtk.solution.raim_excluded, None);
     }
 
     /// 2373 and 2382: the single point position is skipped when the variance of position
