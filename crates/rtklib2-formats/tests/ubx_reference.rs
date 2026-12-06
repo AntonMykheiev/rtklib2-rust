@@ -149,7 +149,10 @@ fn local_observations() {
     );
     let by_system = record.count("N02");
     assert!(
-        by_system[convbin::SYSTEMS_IN_211..].iter().all(|n| *n == 0),
+        RECORD_SYSTEM_ORDER
+            .iter()
+            .zip(by_system)
+            .all(|(system, n)| convbin::in_version_211(*system) || *n == 0),
         "O2 the record has no system that a 2.11 file cannot hold"
     );
     assert!(in_file[..] == by_system[..], "O2 the systems in the file");

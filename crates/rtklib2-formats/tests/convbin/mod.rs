@@ -21,8 +21,11 @@
 //!   (`src/convrnx.c:851-852`), so every shift is 0;
 //! * `-sortsats` (`src/convrnx.c:1083-1085`) and `-halfc` (`src/convrnx.c:1079-1081`):
 //!   both are off, and run 1 does not give them;
-//! * the station event and its slips (`src/convrnx.c:1062-1077`): the station number of
-//!   receiver data stays 0 (`src/convrnx.c:287`), so it never changes;
+//! * the station event and its slips (`src/convrnx.c:1062-1077`): the local `staid` of
+//!   `convrnx` starts at -1 (`src/convrnx.c:1293`), so the test at `src/convrnx.c:1062`
+//!   is true at the first epoch, where it only sets the number to 0 (`src/convrnx.c:287`
+//!   for receiver data). C writes no event and sets no slip there only because of
+//!   `*staid>=0` (`src/convrnx.c:1064`). Later the number stays 0, so it never changes;
 //! * the time mark records (`src/rinex.c:2509-2511` and `src/rinex.c:2588-2590`): they
 //!   need an event flag of 5, which only a UBX-TIM-TM2 frame gives, and the log has none
 //!   (section 10, "Not stored").
@@ -87,10 +90,6 @@ const VERSION_2_LAST: u32 = 299;
 /// (`src/rinex.c:2407`).
 const VERSION_2_12: u32 = 212;
 
-/// How many systems of the order of the record (G R E S J C I) a 2.11 file can hold:
-/// G R E S. Version 2.11 keeps GPS, GLONASS, SBAS and Galileo (`src/convrnx.c:1480`).
-pub const SYSTEMS_IN_211: usize = 4;
-
 /// The factor of the number rule for a printed value: `|x - p| <= 0.51 u`, where `u` is
 /// the size of the last printed digit (D12 of the record of RR-29, comment 19248; the
 /// rule of RR-13 comment 19146 for formats). 0.5 is the rounding of the print; 0.01 is
@@ -99,8 +98,12 @@ pub const PRINT_BOUND_FACTOR: f64 = 0.51;
 
 /// The bound of a value that is printed with `decimals` decimals: `0.51 * 10^-decimals`.
 /// The decimals of the formats are `VALUE_DECIMALS` and `SECOND_DECIMALS`.
+///
+/// The power of ten is made with `powi`: 10^3 and 10^7 are exact, so one division is the
+/// only rounding and the bound has the same bits on every platform (`powf` may differ
+/// between platforms).
 pub fn print_bound(decimals: usize) -> f64 {
-    PRINT_BOUND_FACTOR * 10f64.powf(-(decimals as f64))
+    PRINT_BOUND_FACTOR / 10f64.powi(decimals as i32)
 }
 
 // ---------------------------------------------------------------------------------
@@ -293,7 +296,7 @@ pub fn slot_codes(slots: &[Option<SignalObs>; SLOTS]) -> [Option<Code>; SLOTS] {
 
 /// Whether the file of version 2.11 has the system: convbin keeps GPS, GLONASS, SBAS and
 /// Galileo (`opt_.navsys&=sys_GRS|SYS_GAL`, `src/convrnx.c:1480`).
-fn in_version_211(system: System) -> bool {
+pub fn in_version_211(system: System) -> bool {
     matches!(
         system,
         System::Gps | System::Glonass | System::Sbas | System::Galileo
