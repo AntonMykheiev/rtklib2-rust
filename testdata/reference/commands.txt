@@ -1490,18 +1490,15 @@ is not stored.
               869 to 876). Target met. Kept; no other value was tried.
   gps_gf      pos2-slipthres=0.01: 28 lines "slip detected GF jump" (message 747).
               Target met. Kept; no other value was tried.
-  gps_mask    The values 35, 40 and 45 of pos1-elmask gave no solution line at all
-              (the record of RR-63 lists the values to try in
-              order in its rule 5; the values were tried in the order 35, 40, 45,
-              30). The
-              value 30 gave the stored output: 116 solution
-              lines, all Q=2, and 4 lines "not enough double-differenced residual"
-              (message 2097); no Q=4. The target is met with 30. Kept: 30. The
-              coordinator accepted the final value 30 in the Jira comment "Review
-              round 1" of RR-63 of 2026-12-06 (its facts list: gps_mask final value
-              30; 35, 40, 45 gave no .pos line) and repeated it on RR-70. All four
-              values that were tried (35, 40, 45, 30) are recorded here; the output
-              of 35, 40 and 45 is not stored.
+  gps_mask    The values 35, 40 and 45 of pos1-elmask gave no solution line at all (the
+              record of RR-63 lists the values to try in order in its rule 5; the values
+              were tried in the order 35, 40, 45, 30). The value 30 gave the stored
+              output: 116 solution lines, all Q=2, and 4 lines "not enough
+              double-differenced residual" (message 2097); no Q=4. The target is met
+              with 30. Kept: 30. The coordinator accepted the final value 30 on
+              2026-12-06 (recorded in the Jira issue RR-63). All four values that were
+              tried (35, 40, 45, 30) are recorded here; the output of 35, 40 and 45 is
+              not stored.
   multi_dop   pos2-dopthres=1.0: 5142 lines "slip detected doppler" (message 798).
               Target met. Kept; no other value was tried.
 
