@@ -1814,3 +1814,28 @@ pub fn parse_rtk_trace_extract(text: &str) -> Vec<RtkTraceEpoch> {
     }
     epochs
 }
+
+/// Width of the key column of an option file: `"%-18s =%s"` of `saveopts`.
+pub const CONF_KEY_WIDTH: usize = 18;
+
+/// Reads the text of an option file as `(key, value)` pairs, in the order of the file. It
+/// asserts the key column of every line.
+pub fn conf_entries(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .map(|line| {
+            let (key, value) = line.split_once('=').expect("key=value");
+            assert_eq!(key.len(), CONF_KEY_WIDTH + 1, "key column of {line:?}");
+            assert!(key.ends_with(' '), "key column of {line:?}");
+            (key.trim().to_string(), value.to_string())
+        })
+        .collect()
+}
+
+/// The value of a key of an option file; panics when the key is missing.
+pub fn conf_value<'a>(entries: &'a [(String, String)], key: &str) -> &'a str {
+    &entries
+        .iter()
+        .find(|(k, _)| k == key)
+        .unwrap_or_else(|| panic!("no key {key}"))
+        .1
+}
