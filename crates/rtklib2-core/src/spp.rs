@@ -70,7 +70,7 @@ use crate::coord::{
 };
 use crate::ephemeris::{GroupDelay, Navigation, SatState};
 use crate::error::Error;
-use crate::geometry::{azimuth_elevation, dops, geometric_distance, invert, sqrt_or_zero};
+use crate::geometry::{azimuth_elevation, dops, geometric_distance, invert_finite, sqrt_or_zero};
 use crate::math;
 use crate::obs::ObsEpoch;
 use crate::sat::{Satellite, System};
@@ -618,7 +618,7 @@ fn least_squares(rows: &[(Vec<f64>, f64)], n: usize) -> Option<(Vec<f64>, Vec<f6
             *out = sum_products(rows.iter().map(|(h, _)| h[i] * h[j]));
         }
     }
-    let q = invert(n, &normal).filter(|q| q.iter().all(|value| value.is_finite()))?;
+    let q = invert_finite(n, &normal)?;
     let mut dx = vec![0.0; n];
     for (out, q_row) in dx.iter_mut().zip(q.chunks_exact(n)) {
         *out = sum_products(q_row.iter().zip(&ay).map(|(a, b)| a * b));

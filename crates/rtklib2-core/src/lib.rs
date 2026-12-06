@@ -51,4 +51,6 @@ pub mod signal;
 pub mod spp;
 pub mod time;
 
+pub mod rtk;
+
 pub use error::Error;
