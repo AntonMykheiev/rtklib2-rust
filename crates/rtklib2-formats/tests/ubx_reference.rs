@@ -592,7 +592,7 @@ fn local_galileo_records() {
     assert!(log_bytes.is_ok(), "E0 the log can be read");
     let log_bytes = log_bytes.unwrap_or_default();
     let log = convbin::decode_ubx_log(&log_bytes);
-    let premises = convbin::galileo_premises(&log_bytes);
+    let premises = convbin::sfrbx_premises(&log_bytes);
     let nav = convbin::read_nav_304(&nav_file);
     let events = log.galileo_ephemerides();
 

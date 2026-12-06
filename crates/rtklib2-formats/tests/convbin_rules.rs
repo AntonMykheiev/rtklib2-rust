@@ -1,7 +1,7 @@
 //! CI tests of the C rules of convbin and of the parsers of the 2.11 observation file, of
-//! the 2.11 GPS navigation file, of the 2.11 GLONASS navigation file and of the Galileo
-//! records of the 3.04 navigation file (`tests/convbin/mod.rs`, task RR-29, stages 2 and 3,
-//! task RR-30 and task RR-31).
+//! the 2.11 GPS navigation file, of the 2.11 GLONASS navigation file and of the Galileo,
+//! BeiDou and QZSS records of the 3.04 navigation file (`tests/convbin/mod.rs`, task RR-29,
+//! stages 2 and 3, task RR-30, task RR-31 and task RR-32).
 //! They use made-up data that each test builds and never read the local test data
 //! folder.
 //!
@@ -15,10 +15,10 @@ mod convbin;
 
 use common::PosLine;
 use convbin::{
-    DTTOL, GNAV_RECORD_VALUES, SppCounts, SppRule, WrittenSat, compare_spp_run, epochs_apart,
-    galileo_premises, gps_index0_is_l1c, parse_nav_304, round_ephemeris, round_epoch_time,
-    round_klobuchar, round_obs_value, run_spp, same_solution_time, sisa_value, spp_epoch,
-    unique_gps_toe,
+    DTTOL, GNAV_RECORD_VALUES, SppCounts, SppRule, WrittenSat, bdt_ttr_value, compare_spp_run,
+    epochs_apart, gps_index0_is_l1c, parse_nav_304, qzss_fit_value, round_ephemeris,
+    round_epoch_time, round_klobuchar, round_obs_value, run_spp, same_solution_time,
+    sfrbx_premises, sisa_value, spp_epoch, unique_gps_toe,
 };
 use convbin::{
     ION_DIGITS, MAXOBS, NAV_DIGITS, NFREQ, NavValue, RINEX_VERSION, SECOND_DECIMALS, SLOTS, TTOL,
@@ -1992,7 +1992,8 @@ fn glonass_ephemerides_keeps_the_glonass_events_in_log_order() {
 }
 
 // ---------------------------------------------------------------------------------
-// parse_nav_304, sisa_value, galileo_ephemerides, galileo_premises (task RR-31)
+// parse_nav_304, sisa_value, galileo_ephemerides, sfrbx_premises (task RR-31), and the C and J
+// records, ephemerides_of, bdt_ttr_value, qzss_fit_value (task RR-32)
 // ---------------------------------------------------------------------------------
 
 /// The 29 values of a made-up Galileo record in the order of template (h): `0.125 * (k + 1)`
@@ -2328,11 +2329,11 @@ fn sfrbx_frame(gnss_id: u8, sig_id: u8) -> Vec<u8> {
         .to_bytes()
 }
 
-/// `galileo_premises` counts the Galileo SFRBX frames with `sigId` 3 and the TRK-SFRBX frames
+/// `sfrbx_premises` counts the Galileo SFRBX frames with `sigId` 3 and the TRK-SFRBX frames
 /// (class 0x03, id 0x0F; `src/rcv/ublox.c:96`) and no other frame: a Galileo frame of
 /// `sigId` 1, a GPS frame of `sigId` 3 and a frame of another message do not count.
 #[test]
-fn galileo_premises_counts_fnav_pages_and_trk_sfrbx_frames() {
+fn sfrbx_premises_counts_fnav_pages_and_trk_sfrbx_frames() {
     let mut bytes = Vec::new();
     bytes.extend(sfrbx_frame(2, 3));
     bytes.extend(sfrbx_frame(2, 1));
@@ -2344,11 +2345,251 @@ fn galileo_premises_counts_fnav_pages_and_trk_sfrbx_frames() {
                 .to_bytes(),
         );
     }
-    let premises = galileo_premises(&bytes);
+    let premises = sfrbx_premises(&bytes);
     assert_eq!(premises.fnav_pages, 1);
     assert_eq!(premises.trk_sfrbx_frames, 1);
-    let none = galileo_premises(&sfrbx_frame(2, 1));
+    assert_eq!(premises.beidou_geo_utc_pages, 0);
+    let none = sfrbx_premises(&sfrbx_frame(2, 1));
     assert_eq!((none.fnav_pages, none.trk_sfrbx_frames), (0, 0));
+}
+
+/// The bytes of a UBX-RXM-SFRBX frame with the words: `gnss_id`, `sv_id`, `sig_id`, and the
+/// words as the 4 bytes each, little-endian (3.17.9.1).
+fn sfrbx_frame_with(gnss_id: u8, sv_id: u8, sig_id: u8, words: &[u32]) -> Vec<u8> {
+    let mut payload = vec![gnss_id, sv_id, sig_id, 0, words.len() as u8, 0, 2, 0];
+    for word in words {
+        payload.extend_from_slice(&word.to_le_bytes());
+    }
+    rtklib2_formats::ubx::Frame::new(0x02, 0x13, payload)
+        .expect("a frame")
+        .to_bytes()
+}
+
+/// The first two words of a BeiDou subframe that has the subframe id `id` and the page number
+/// `page`, by hand from `decode_cnav` (`src/rcv/ublox.c:1058-1061`, `1091`): the 30 bits of a
+/// word are the low bits of the `u32`, the id is the bits 15 to 17 of the subframe (bits 14, 13
+/// and 12 of the first `u32`, because bit `b` of a 30-bit word is bit `29 - b` of the `u32`), and
+/// the page number is the 7 bits from bit 43, which is bit 13 of the second word: bits 16 to 10
+/// of the `u32`.
+fn beidou_words(id: u32, page: u32, count: usize) -> Vec<u32> {
+    let mut words = vec![0_u32; count];
+    words[0] = id << 12;
+    words[1] = page << 10;
+    words
+}
+
+/// Premise B0C: `sfrbx_premises` counts the BeiDou frames of a GEO satellite with the subframe
+/// 5, the page 102, on a signal that C decodes and with 10 words, and no other frame. The cases
+/// that do not count: the page 101, the subframe 4, a satellite of the PRN 6 and 58 (not GEO),
+/// the signals 6 and 8, 9 words, a GPS frame with the same words and a Galileo frame. The cases
+/// that count: the PRN 1, 5 and 59 (`prn<=5||prn>=59`, `src/rcv/ublox.c:495`), and 11 words.
+#[test]
+fn sfrbx_premises_counts_the_beidou_geo_utc_pages() {
+    let count = |bytes: Vec<u8>| sfrbx_premises(&bytes).beidou_geo_utc_pages;
+    let utc = |sv_id, sig_id, count_of_words| {
+        sfrbx_frame_with(3, sv_id, sig_id, &beidou_words(5, 102, count_of_words))
+    };
+    assert_eq!(count(utc(3, 0, 10)), 1);
+    assert_eq!(count(utc(3, 2, 10)), 1);
+    assert_eq!(count(utc(1, 0, 10)), 1);
+    assert_eq!(count(utc(5, 0, 10)), 1);
+    assert_eq!(count(utc(59, 0, 10)), 1);
+    assert_eq!(count(utc(3, 0, 11)), 1);
+    let mut two = utc(3, 0, 10);
+    two.extend(utc(4, 1, 10));
+    assert_eq!(count(two), 2);
+    // page 101 and the subframe 4 do not count
+    for words in [beidou_words(5, 101, 10), beidou_words(4, 102, 10)] {
+        assert_eq!(count(sfrbx_frame_with(3, 3, 0, &words)), 0);
+    }
+    // a satellite that is not GEO, the signals that C does not decode, 9 words
+    assert_eq!(count(utc(6, 0, 10)), 0);
+    assert_eq!(count(utc(58, 0, 10)), 0);
+    assert_eq!(count(utc(3, 6, 10)), 0);
+    assert_eq!(count(utc(3, 8, 10)), 0);
+    assert_eq!(count(utc(3, 0, 9)), 0);
+    // the same words of another system
+    for gnss_id in [0, 2, 5] {
+        let words = beidou_words(5, 102, 10);
+        assert_eq!(count(sfrbx_frame_with(gnss_id, 3, 0, &words)), 0);
+    }
+}
+
+/// The lines of `made_up_nav304_cj_lines` before the first C record: 3 header lines and the G
+/// record (8 lines).
+const FIRST_C_LINE: usize = 11;
+/// The index of the first line of the J record: after the C record (8 lines) and the R record
+/// (4 lines).
+const FIRST_J_LINE: usize = 23;
+
+/// The 29 values `0.125 * (k + 1 + offset)` of a made-up record; the value 4 is negative. All
+/// are exact in binary and in 12 digits, and below 10.
+fn values_from(offset: i32) -> Vec<f64> {
+    (0..29)
+        .map(|k| 0.125 * f64::from(k + 1 + offset) * if k == 4 { -1.0 } else { 1.0 })
+        .collect()
+}
+
+/// A made-up 3.04 file with the records G (8 lines), C (8), R (4), J (8), E (8), S (4) and C
+/// (8): the BeiDou records have the PRN 6 and 38, the QZSS record the number 2 (the PRN 194).
+fn made_up_nav304_cj_lines() -> Vec<String> {
+    let mut lines = vec![
+        header_line(
+            "     3.04           N: GNSS NAV DATA    M: MIXED",
+            "RINEX VERSION / TYPE",
+        ),
+        header_line("GAL    .1234D+03 .5678D-01 .9000D+00", "IONOSPHERIC CORR"),
+        header_line("", "END OF HEADER"),
+    ];
+    for (code, toc, values, per_line) in [
+        ("G05", "2026 12 06 07 10 00", values_from(0), &LINES_8[..]),
+        ("C06", "2026 12 06 08 00 00", values_from(10), &LINES_8[..]),
+        (
+            "R07",
+            "2026 12 06 09 15 00",
+            values_from(0)[..15].to_vec(),
+            &LINES_4[..],
+        ),
+        ("J02", "2026 12 06 10 00 00", values_from(20), &LINES_8[..]),
+        ("E05", "2026 12 06 11 10 00", values_from(0), &LINES_8[..]),
+        (
+            "S20",
+            "2026 12 06 12 00 00",
+            values_from(0)[..15].to_vec(),
+            &LINES_4[..],
+        ),
+        ("C38", "2026 12 06 13 00 00", values_from(30), &LINES_8[..]),
+    ] {
+        lines.extend(nav304_record(code, toc, &values, per_line));
+    }
+    lines
+}
+
+/// Source: template (h) and `src/rinex.c:2799-2894`. The letters of the records in file order,
+/// the 2 BeiDou records and the 1 QZSS record with their PRN (the number of the code), 6 time
+/// fields and 29 values with their printed exponents; the Galileo record is still parsed.
+#[test]
+fn parse_nav_304_reads_the_beidou_and_qzss_records() {
+    let parsed = parse_nav_304(&nav_text(&made_up_nav304_cj_lines())).expect("a made-up file");
+    assert_eq!(parsed.letters, ['G', 'C', 'R', 'J', 'E', 'S', 'C']);
+    assert_eq!(parsed.galileo.len(), 1);
+    assert_eq!(parsed.beidou.len(), 2);
+    assert_eq!(parsed.qzss.len(), 1);
+    let cases = [
+        (&parsed.beidou[0], 6, [2026.0, 12.0, 6.0, 8.0, 0.0, 0.0], 10),
+        (
+            &parsed.beidou[1],
+            38,
+            [2026.0, 12.0, 6.0, 13.0, 0.0, 0.0],
+            30,
+        ),
+        (&parsed.qzss[0], 2, [2026.0, 12.0, 6.0, 10.0, 0.0, 0.0], 20),
+        (
+            &parsed.galileo[0],
+            5,
+            [2026.0, 12.0, 6.0, 11.0, 10.0, 0.0],
+            0,
+        ),
+    ];
+    for (record, prn, toc, offset) in cases {
+        assert_eq!(record.prn, prn);
+        assert_eq!(record.toc, toc);
+        assert_eq!(record.values.len(), 29);
+        for (k, (value, x)) in record.values.iter().zip(values_from(offset)).enumerate() {
+            assert_eq!((value.value, value.exponent), (x, e_exponent(x)), "k {k}");
+        }
+    }
+}
+
+/// Rule F6 for the C and J records: each has its own text. A C record of 7 lines and of 9
+/// lines, and a J record of 7 lines, fail; the text of the E record is the old one.
+#[test]
+fn parse_nav_304_beidou_and_qzss_records_need_8_lines() {
+    let mut seven = made_up_nav304_cj_lines();
+    seven.remove(FIRST_C_LINE + 7);
+    assert_304_rule(&seven, "F6", "a C record has not 8 lines");
+    let mut nine = made_up_nav304_cj_lines();
+    nine.insert(FIRST_C_LINE + 8, "    ".to_string());
+    assert_304_rule(&nine, "F6", "a C record has not 8 lines");
+    let mut seven = made_up_nav304_cj_lines();
+    seven.remove(FIRST_J_LINE + 7);
+    assert_304_rule(&seven, "F6", "a J record has not 8 lines");
+    // a J record of 9 lines too
+    let mut nine = made_up_nav304_cj_lines();
+    nine.insert(FIRST_J_LINE + 8, "    ".to_string());
+    assert_304_rule(&nine, "F6", "a J record has not 8 lines");
+    // the errors of line 1 and of the value lines are those of the other letters
+    let mut bad = made_up_nav304_cj_lines();
+    bad[FIRST_C_LINE] = bad[FIRST_C_LINE].replacen("C06", "Cx6", 1);
+    assert_304_rule(&bad, "F7", "the PRN is not 2 digits from 1 to 99");
+    let mut bad = made_up_nav304_cj_lines();
+    bad[FIRST_J_LINE + 3] = bad[FIRST_J_LINE + 3].replacen("D+01", "D+1", 1);
+    assert_304_rule(&bad, "F8", "a value does not parse");
+}
+
+/// A made-up ephemeris of one system.
+fn made_up_of(system: System, prn: u8, iode: i32) -> Ephemeris {
+    let mut eph = made_up_ephemeris();
+    eph.satellite = satellite(system, prn);
+    eph.iode = iode;
+    eph
+}
+
+/// `ephemerides_of` keeps the events of one system in log order and skips the others: a log of
+/// BeiDou, GPS, QZSS, BeiDou gives 2 BeiDou events in order and 1 QZSS event; the GPS list is
+/// the old one.
+#[test]
+fn ephemerides_of_keeps_the_events_of_one_system_in_log_order() {
+    let first = made_up_of(System::BeiDou, 8, 1);
+    let gps = made_up_of(System::Gps, 5, 2);
+    let qzss = made_up_of(System::Qzss, 193, 3);
+    let second = made_up_of(System::BeiDou, 9, 4);
+    let log = convbin::UbxLog {
+        epochs: Vec::new(),
+        nav: vec![
+            NavEvent::Ephemeris(first.clone()),
+            NavEvent::Ephemeris(gps.clone()),
+            NavEvent::Ephemeris(qzss.clone()),
+            NavEvent::Ephemeris(second.clone()),
+        ],
+        nav_before_first_epoch: 0,
+    };
+    assert_eq!(log.ephemerides_of(System::BeiDou), [&first, &second]);
+    assert_eq!(log.ephemerides_of(System::Qzss), [&qzss]);
+    assert_eq!(log.ephemerides_of(System::Glonass).len(), 0);
+    assert_eq!(log.gps_ephemerides(), [&gps]);
+}
+
+/// `bdt_ttr_value`, by hand from `src/rinex.c:2878-2880` (`time2bdt(gpst2bdt(ttr))`,
+/// `src/rtkcmn.c:1747-1755` and `1948-1951`): BDT is GPS time minus 14 s, and the BDT week
+/// is the GPS week minus 1356 (9492 days from 1980-01-06 to 2006-01-01, `src/rtkcmn.c:167`,
+/// `169`; 9492 = 1356 * 7).
+///
+/// - The GPS time week 1396, 1014 s is BDT week 40, 1000 s: the value is 1000 for the week
+///   40, 1000 + 604800 for the week 39 and 1000 - 604800 for the week 41.
+/// - The GPS time week 1397, 19 s is BDT week 41, 5 s: for the week 40 the value is
+///   5 + 604800.
+/// - The GPS time week 1396, 14 s is the start of the BDT week 40: 0.
+/// - The GPS time week 1396, 13 s is the last second of the BDT week 39 (604799 s): for the
+///   week 40 the value is 604799 - 604800 = -1.
+#[test]
+fn bdt_ttr_value_is_the_time_of_week_in_bdt_with_the_weeks_of_the_record() {
+    let at = |week, tow| Time::from_gps_week(week, tow).expect("a made-up time");
+    assert_eq!(bdt_ttr_value(at(1396, 1014.0), 40), 1000.0);
+    assert_eq!(bdt_ttr_value(at(1396, 1014.0), 39), 605_800.0);
+    assert_eq!(bdt_ttr_value(at(1396, 1014.0), 41), -603_800.0);
+    assert_eq!(bdt_ttr_value(at(1397, 19.0), 40), 604_805.0);
+    assert_eq!(bdt_ttr_value(at(1396, 14.0), 40), 0.0);
+    assert_eq!(bdt_ttr_value(at(1396, 13.0), 40), -1.0);
+}
+
+/// `qzss_fit_value`, `src/rinex.c:2886` (`fit>2?1.0:0.0`): the fit 4 h gives 1, and the fit 2 h
+/// and 0 give 0.
+#[test]
+fn qzss_fit_value_is_one_above_two_hours() {
+    assert_eq!(qzss_fit_value(4.0), 1.0);
+    assert_eq!(qzss_fit_value(2.0), 0.0);
+    assert_eq!(qzss_fit_value(0.0), 0.0);
 }
 
 // ---------------------------------------------------------------------------------

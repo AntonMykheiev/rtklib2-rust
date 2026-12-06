@@ -1,12 +1,13 @@
 //! The C rules of `convbin` for the observation file and for the GPS navigation file,
 //! the parsers of its RINEX 2.11 observation and navigation files, the parser of its 3.04
-//! navigation file for the Galileo records (task RR-31), and the inputs and
-//! the comparison of the SPP run of `rnx2rtkp` (task RR-29, stages 2 to 4). The C source
+//! navigation file for the Galileo, BeiDou and QZSS records (tasks RR-31 and RR-32), and the
+//! inputs and the comparison of the SPP run of `rnx2rtkp` (task RR-29, stages 2 to 4). The C source
 //! is RTKLIB-EX at the reference commit (`reference/RTKLIB-EX`, commit 62d4677). A C
 //! line is cited as `<path>.c:<n>`.
 //!
 //! The ports here are the oracle of the local tests `local_observations`,
-//! `local_navigation`, `local_spp`, `local_glonass_records` and `local_galileo_records`. They
+//! `local_navigation`, `local_spp`, `local_glonass_records`, `local_galileo_records`,
+//! `local_beidou_records` and `local_qzss_records`. They
 //! do not call the code under test for a rule:
 //! `c_slot` does not call `c_keeps` of `src/ubx/rawx.rs`, and the file parser does not
 //! use the RINEX readers of the library (the observation reader joins the types into
@@ -152,17 +153,22 @@ pub struct UbxLog {
 }
 
 impl UbxLog {
+    /// The ephemerides of the satellites of one system, in log order.
+    pub fn ephemerides_of(&self, system: System) -> Vec<&Ephemeris> {
+        self.nav
+            .iter()
+            .filter_map(|event| match event {
+                NavEvent::Ephemeris(eph) if eph.satellite.system() == system => Some(eph),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The GPS ephemerides of the log, in log order. Version 2.11 has no QZSS
     /// (`src/convrnx.c:1480`), so only GPS events pair with the records of the 2.11
     /// navigation file (the k-th event with the k-th record, D8 of the record of RR-29).
     pub fn gps_ephemerides(&self) -> Vec<&Ephemeris> {
-        self.nav
-            .iter()
-            .filter_map(|event| match event {
-                NavEvent::Ephemeris(eph) if eph.satellite.system() == System::Gps => Some(eph),
-                _ => None,
-            })
-            .collect()
+        self.ephemerides_of(System::Gps)
     }
 
     /// The GLONASS ephemerides of the log, in log order. Run 1 of section 10 writes them
@@ -183,13 +189,7 @@ impl UbxLog {
     /// (`src/convrnx.c:1100-1171`), and the k-th event pairs with the k-th `E` record of that
     /// file.
     pub fn galileo_ephemerides(&self) -> Vec<&Ephemeris> {
-        self.nav
-            .iter()
-            .filter_map(|event| match event {
-                NavEvent::Ephemeris(eph) if eph.satellite.system() == System::Galileo => Some(eph),
-                _ => None,
-            })
-            .collect()
+        self.ephemerides_of(System::Galileo)
     }
 
     /// The last Klobuchar event of the log: the 2.11 navigation file holds the last GPS
@@ -252,41 +252,91 @@ pub fn decode_ubx_log(bytes: &[u8]) -> UbxLog {
 /// The `gnssId` of Galileo: `case 2: return SYS_GAL` of `ubx_sys` (`src/rcv/ublox.c:169`).
 const GNSS_ID_GALILEO: u8 = 2;
 
+/// The `gnssId` of BeiDou: `case 3: return SYS_CMP` of `ubx_sys` (`src/rcv/ublox.c:170`).
+const GNSS_ID_BEIDOU: u8 = 3;
+
 /// The `sigId` of Galileo E5a (F/NAV): `U1(p + 2) == 3` (`src/rcv/ublox.c:1225`).
 const SIG_ID_GALILEO_E5A: u8 = 3;
+
+/// The `sigId` of BeiDou B1C and B2a, which C does not decode: `U1(p + 2) == 6` and `== 8`
+/// (`src/rcv/ublox.c:1231`, `1236`).
+const SIG_ID_BEIDOU_B1C: u8 = 6;
+const SIG_ID_BEIDOU_B2A: u8 = 8;
+
+/// The BeiDou satellites with a PRN up to this value and from this value are GEO satellites:
+/// `prn<=5||prn>=59` (`src/rcv/ublox.c:495`; the D1 test of `src/rcv/ublox.c:1068` is its
+/// complement).
+const BEIDOU_GEO_LAST_LOW_PRN: u8 = 5;
+const BEIDOU_GEO_FIRST_HIGH_PRN: u8 = 59;
+
+/// The least number of words that `decode_cnav` reads: `raw->len<48+off` (`src/rcv/ublox.c:1054`)
+/// is a frame of 10 words.
+const BEIDOU_MIN_WORDS: usize = 10;
+
+/// The subframe id and the page number of the BeiDou UTC page: `id==5` (`src/rcv/ublox.c:1090`)
+/// and `pgn != 102` (`src/rcv/ublox.c:1092`). `decode_cnav` packs each word as the 30 bits of a
+/// subframe (`src/rcv/ublox.c:1059`): the id is the 3 bits at bit 15 of the first word, so bits
+/// 14 to 12 of the `u32`, and the page number is the 7 bits at bit 43, which is bit 13 of the
+/// second word, so bits 16 to 10 of the `u32`.
+const BEIDOU_UTC_SUBFRAME_ID: u32 = 5;
+const BEIDOU_UTC_PAGE: u32 = 102;
+const BEIDOU_ID_SHIFT: u32 = 12;
+const BEIDOU_ID_MASK: u32 = 0x7;
+const BEIDOU_PAGE_SHIFT: u32 = 10;
+const BEIDOU_PAGE_MASK: u32 = 0x7F;
 
 /// The class and the id of UBX-TRK-SFRBX: `ID_TRKSFRBX 0x030F` (`src/rcv/ublox.c:96`).
 const CLASS_TRK: u8 = 0x03;
 const ID_TRK_SFRBX: u8 = 0x0F;
 
-/// The frames of the log that the Galileo decoder of the library does not decode and C does
-/// (the premises E0B and E0C of the local test `local_galileo_records`).
-pub struct GalileoPremises {
+/// The frames of the log that the decoders of the library do not decode or treat differently
+/// from C (the premises E0B and E0C of the local test `local_galileo_records`, B0B and B0C of
+/// `local_beidou_records`, J0B of `local_qzss_records`).
+pub struct SfrbxPremises {
     /// The UBX-RXM-SFRBX frames of Galileo with `sigId` 3 (F/NAV pages): C decodes them with
     /// `decode_fnav` (`src/rcv/ublox.c:1225-1228`), the library gives `Ok(None)`.
     pub fnav_pages: usize,
-    /// The UBX-TRK-SFRBX frames: C decodes Galileo pages from them with `decode_inav`
-    /// (`src/rcv/ublox.c:1269`), the library has no decoder for the message.
+    /// The UBX-TRK-SFRBX frames: C decodes Galileo, BeiDou and QZSS data from them
+    /// (`src/rcv/ublox.c:1266-1270`), the library has no decoder for the message.
     pub trk_sfrbx_frames: usize,
+    /// The UBX-RXM-SFRBX frames of a BeiDou GEO satellite with the subframe 5 and the page
+    /// 102 (the UTC page), on a signal that C decodes (not `sigId` 6 and 8), with at least 10
+    /// words: C writes them 38 bytes after the end of its row of the satellite, into the row
+    /// of the next satellite number (`src/rcv/ublox.c:1090-1093`), which the library does not.
+    pub beidou_geo_utc_pages: usize,
+}
+
+/// Whether the frame is a BeiDou GEO UTC page of the premises.
+fn is_beidou_geo_utc_page(sfrbx: &Sfrbx) -> bool {
+    sfrbx.gnss_id == GNSS_ID_BEIDOU
+        && (sfrbx.sv_id <= BEIDOU_GEO_LAST_LOW_PRN || sfrbx.sv_id >= BEIDOU_GEO_FIRST_HIGH_PRN)
+        && sfrbx.sig_id != SIG_ID_BEIDOU_B1C
+        && sfrbx.sig_id != SIG_ID_BEIDOU_B2A
+        && sfrbx.words.len() >= BEIDOU_MIN_WORDS
+        && (sfrbx.words[0] >> BEIDOU_ID_SHIFT) & BEIDOU_ID_MASK == BEIDOU_UTC_SUBFRAME_ID
+        && (sfrbx.words[1] >> BEIDOU_PAGE_SHIFT) & BEIDOU_PAGE_MASK == BEIDOU_UTC_PAGE
 }
 
 /// Counts the frames of the premises in one pass of a `FrameReader` over the bytes of the
 /// log.
-pub fn galileo_premises(bytes: &[u8]) -> GalileoPremises {
+pub fn sfrbx_premises(bytes: &[u8]) -> SfrbxPremises {
     let mut reader = FrameReader::new();
     reader.push(bytes);
-    let mut premises = GalileoPremises {
+    let mut premises = SfrbxPremises {
         fnav_pages: 0,
         trk_sfrbx_frames: 0,
+        beidou_geo_utc_pages: 0,
     };
     while let Some(frame) = reader.next_frame() {
         if frame.class() == CLASS_TRK && frame.id() == ID_TRK_SFRBX {
             premises.trk_sfrbx_frames += 1;
-        } else if let Some(Ok(sfrbx)) = frame.decode::<Sfrbx>()
-            && sfrbx.gnss_id == GNSS_ID_GALILEO
-            && sfrbx.sig_id == SIG_ID_GALILEO_E5A
-        {
-            premises.fnav_pages += 1;
+        } else if let Some(Ok(sfrbx)) = frame.decode::<Sfrbx>() {
+            if sfrbx.gnss_id == GNSS_ID_GALILEO && sfrbx.sig_id == SIG_ID_GALILEO_E5A {
+                premises.fnav_pages += 1;
+            }
+            if is_beidou_geo_utc_page(&sfrbx) {
+                premises.beidou_geo_utc_pages += 1;
+            }
         }
     }
     premises
@@ -1074,6 +1124,37 @@ pub fn ttr_value(ttr: Time, week: i32) -> f64 {
     tow + f64::from(ttr_week - week) * WEEK_SECONDS
 }
 
+/// The weeks from the GPS origin (1980-01-06) to the BeiDou origin (2006-01-01): 9492 days of
+/// 7 per week (C: `gpst0` and `bdt0`, `src/rtkcmn.c:167`, `169`). Both origins are a Sunday
+/// 00:00, so the time of week is the same in both counts.
+const BDT_ORIGIN_GPS_WEEK: i32 = 1356;
+
+/// BDT is this many seconds behind GPS time (C: `gpst2bdt`, `src/rtkcmn.c:1948-1951`).
+const BDT_BEHIND_GPS_S: f64 = 14.0;
+
+/// Port of the transmission time of `outrnxnavb` for BeiDou (`src/rinex.c:2878-2880`): of
+/// `ttr` in BDT (`gpst2bdt`) take the BDT week and the time of week (`time2bdt`,
+/// `src/rtkcmn.c:1747-1755`); the value is the time of week plus (that week minus `week`)
+/// times 604800. The BDT week is the GPS week of the time minus the 1356 weeks between the
+/// origins.
+pub fn bdt_ttr_value(ttr: Time, week: i32) -> f64 {
+    let (gps_week, tow) = (ttr - BDT_BEHIND_GPS_S).to_gps_week();
+    tow + f64::from(gps_week - BDT_ORIGIN_GPS_WEEK - week) * WEEK_SECONDS
+}
+
+/// The `fit` of a QZSS record as the 3.04 file prints it: 1 when `fit` is above 2, else 0
+/// (`src/rinex.c:2886`).
+pub fn qzss_fit_value(fit: f64) -> f64 {
+    if fit > QZSS_FIT_PRINT_ABOVE_H {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// The `fit` above which the file prints 1 for QZSS (`src/rinex.c:2886`).
+const QZSS_FIT_PRINT_ABOVE_H: f64 = 2.0;
+
 /// The last SISA index of each range of `sisa_value` (`src/rinex.c:219-222`), and the value of
 /// the first index of the range and the step of the range (m): 0 to 49 in steps of 0.01 m, 50
 /// to 74 from 0.5 m in steps of 0.02 m, 75 to 99 from 1 m in steps of 0.04 m, 100 to 125 from
@@ -1126,7 +1207,12 @@ pub fn nav_value_matches(x: f64, p: &NavValue, digits: i32) -> bool {
 /// ephemeris in UTC (`src/rinex.c:2953-2958`). Galileo of the 3.04 file: 29 values (template
 /// (h): f0 f1 f2, iode, crs, deln, M0, cuc, e, cus, sqrt(A), toes, cic, OMG0, cis, i0, crc, omg,
 /// OMGd, idot, code, week, 0, the SISA in m, svh, BGD E5a/E1, BGD E5b/E1, the transmission time,
-/// 0; `src/rinex.c:2815-2893`), `prn` the PRN, `toc` the time of clock in GPS time.
+/// 0; `src/rinex.c:2815-2893`), `prn` the PRN, `toc` the time of clock in GPS time. BeiDou and
+/// QZSS of the 3.04 file: 29 values in the same positions (template (h)); BeiDou has the flag
+/// position 0, the URA, svh, TGD1, TGD2, the transmission time in BDT and the AODC
+/// (`src/rinex.c:2847-2889`), `toc` in BDT (`src/rinex.c:2797`); QZSS has the flag, the URA, svh,
+/// TGD, the IODC, the transmission time and 1 or 0 for `fit`; `prn` is the number in the code
+/// (`C%02d` and `J%02d` count from 1, `src/rinex.c:196-197`).
 pub struct RecordText {
     pub prn: u8,
     /// Year (4 digits), month, day, hour, minute, second of the time on line 1 (`toc` of
@@ -1469,11 +1555,18 @@ pub fn parse_gnav_211(text: &str) -> Result<GnavText, String> {
 /// The first letters of a record of the 3.04 file: `sat2code` writes G, R, E, S, J, C and I
 /// (`src/rinex.c:188-202`). The order is the one of the counts of the record file.
 pub const NAV_304_LETTERS: [char; 7] = ['G', 'R', 'E', 'S', 'J', 'C', 'I'];
-/// The letter of a Galileo record (`src/rinex.c:194`).
+/// The letters of a Galileo, a QZSS and a BeiDou record (`src/rinex.c:194`, `196`, `197`).
 const GALILEO_LETTER: char = 'E';
-/// Lines of a Galileo record of version 3.04: the same as a GPS record of version 2.11, with
-/// the 4 blanks of `sep` in place of 3 (`src/rinex.c:2799-2894`, template (h)).
-const GALILEO_RECORD_LINES: usize = NAV_RECORD_LINES;
+const QZSS_LETTER: char = 'J';
+const BEIDOU_LETTER: char = 'C';
+/// The number that `sat2code` subtracts from a QZSS PRN, plus one: `prn-MINPRNQZS+1`
+/// (`src/rinex.c:196`) with `MINPRNQZS` 193 (`src/rtklib.h:195`), so the PRN is the number of the
+/// code plus 192.
+pub const QZSS_RINEX_PRN_OFFSET: u8 = 192;
+/// Lines of a record of E, C or J in the 3.04 file: the same as a GPS record of version 2.11,
+/// with the 4 blanks of `sep` in place of 3 (`src/rinex.c:2799-2894`, template (h): one writer
+/// for GPS, Galileo, QZSS and BeiDou).
+const RECORD_LINES_304: usize = NAV_RECORD_LINES;
 /// Blank columns that start lines 2 to 8 of a 3.04 record: `sep` is 4 blanks
 /// (`src/rinex.c:2805`).
 const NAV_304_LINE_INDENT: usize = 4;
@@ -1489,19 +1582,23 @@ const NAV_304_YEAR_WIDTH: usize = 4;
 /// 2.11 line has one (`TOC_DECIMALS`).
 pub const NAV_304_SECOND_DECIMALS: usize = 0;
 
-/// The parsed 3.04 navigation file: only what the checks of Galileo need.
+/// The parsed 3.04 navigation file: only what the checks of Galileo, BeiDou and QZSS need.
 pub struct Nav304Text {
     /// The first letter of every record, in file order (G R E S J C I).
     pub letters: Vec<char>,
     /// The `E` records, in file order, with their 29 values (template (h)).
     pub galileo: Vec<RecordText>,
+    /// The `C` records (BeiDou), in file order, with their 29 values (template (h)).
+    pub beidou: Vec<RecordText>,
+    /// The `J` records (QZSS), in file order, with their 29 values (template (h)).
+    pub qzss: Vec<RecordText>,
 }
 
-/// Rule F7: line 1 of a Galileo record (template (h), `src/rinex.c:2803-2804`): the code
-/// `E` and a PRN of 2 digits in columns 1 to 3, a blank, the time of clock in columns 5 to
-/// 23 split at blanks (the year of 4 digits, then 5 fields of 2 digits; `%04.0f` and
-/// `%02.0f` have no decimals), then 3 values.
-fn parse_galileo_line_1(line: &str, number: usize) -> Result<RecordText, String> {
+/// Rule F7: line 1 of a record of E, C or J (template (h), `src/rinex.c:2803-2804`): the
+/// code (the letter is checked by the caller) and a PRN of 2 digits in columns 1 to 3, a blank,
+/// the time of clock in columns 5 to 23 split at blanks (the year of 4 digits, then 5 fields of
+/// 2 digits; `%04.0f` and `%02.0f` have no decimals), then 3 values.
+fn parse_line_1_304(line: &str, number: usize) -> Result<RecordText, String> {
     if line.len() <= NAV_304_TOC_END {
         return Err(fail("F7", number, "the first line is short"));
     }
@@ -1549,14 +1646,16 @@ fn parse_galileo_line_1(line: &str, number: usize) -> Result<RecordText, String>
 
 /// Rules F6 to F8: the body of a 3.04 navigation file. A line that starts with a blank
 /// continues the record above it; any other line starts a record with its first letter, one
-/// of G R E S J C I (F6). An `E` record must have 8 lines (F6) and is parsed (F7 line 1, F8
-/// the value lines); the records of the other letters are only counted. `header_end` is the
-/// index of the first body line.
+/// of G R E S J C I (F6). An `E`, `C` or `J` record must have 8 lines (F6) and is parsed (F7
+/// line 1, F8 the value lines); the records of the other letters are only counted.
+/// `header_end` is the index of the first body line.
 fn parse_nav_304_body(lines: &[&str], header_end: usize) -> Result<Nav304Text, String> {
     let body = &lines[header_end..];
     let mut parsed = Nav304Text {
         letters: Vec::new(),
         galileo: Vec::new(),
+        beidou: Vec::new(),
+        qzss: Vec::new(),
     };
     let mut start = 0;
     while start < body.len() {
@@ -1575,12 +1674,19 @@ fn parse_nav_304_body(lines: &[&str], header_end: usize) -> Result<Nav304Text, S
             end += 1;
         }
         parsed.letters.push(letter);
-        if letter == GALILEO_LETTER {
-            if end - start != GALILEO_RECORD_LINES {
-                return Err(fail("F6", number, "an E record has not 8 lines"));
+        // The list of the parsed records of the letter and the text of rule F6.
+        let target = match letter {
+            GALILEO_LETTER => Some((&mut parsed.galileo, "an E record has not 8 lines")),
+            BEIDOU_LETTER => Some((&mut parsed.beidou, "a C record has not 8 lines")),
+            QZSS_LETTER => Some((&mut parsed.qzss, "a J record has not 8 lines")),
+            _ => None,
+        };
+        if let Some((list, reason)) = target {
+            if end - start != RECORD_LINES_304 {
+                return Err(fail("F6", number, reason));
             }
-            let mut record = parse_galileo_line_1(body[start], number)?;
-            for offset in 1..GALILEO_RECORD_LINES {
+            let mut record = parse_line_1_304(body[start], number)?;
+            for offset in 1..RECORD_LINES_304 {
                 let values = parse_record_line(
                     body[start + offset],
                     number + offset,
@@ -1590,7 +1696,7 @@ fn parse_nav_304_body(lines: &[&str], header_end: usize) -> Result<Nav304Text, S
                 )?;
                 record.values.extend(values);
             }
-            parsed.galileo.push(record);
+            list.push(record);
         }
         start = end;
     }
@@ -1598,12 +1704,13 @@ fn parse_nav_304_body(lines: &[&str], header_end: usize) -> Result<Nav304Text, S
 }
 
 /// Parses a RINEX 3.04 navigation file as convbin writes it (template (h) of section 10 of
-/// `testdata/reference/commands.txt`; `src/rinex.c:2799-2894`), for the Galileo records:
+/// `testdata/reference/commands.txt`; `src/rinex.c:2799-2894`), for the Galileo, BeiDou and QZSS
+/// records:
 ///
 /// * V1 bytes and line ends; F2 an ION line of the 2.11 kind in the header (the 3.04 file
 ///   has none); F3 the end of the header;
-/// * F6 the structure of the body (the first letter of a record, 8 lines for an `E`
-///   record); F7 line 1 of an `E` record; F8 the value lines of an `E` record.
+/// * F6 the structure of the body (the first letter of a record, 8 lines for an `E`, a `C`
+///   and a `J` record); F7 line 1 of such a record; F8 the value lines of such a record.
 ///
 /// The error text starts with the rule id and names the line number.
 pub fn parse_nav_304(text: &str) -> Result<Nav304Text, String> {
