@@ -14,7 +14,7 @@
 //! A term whose factor is exactly 0.0 is skipped: for a finite other factor it is 0.0 and
 //! does not change a sum that starts at 0.0. Difference from C: when the other factor is
 //! infinite or NaN, C gets NaN (`0*inf`, `0*NaN`) and the port does not; this needs a `P`,
-//! `H` or `v` that is not finite.
+//! `H` or `v` that is not finite, or a product that overflows to infinity.
 //!
 //! Known difference K11: the inverse of `H' P H + R` is the LU decomposition of `nalgebra`
 //! (`geometry::invert_finite`), not `matinv`; the last bits can differ.
@@ -298,6 +298,16 @@ mod tests {
         let tiny = f64::MIN_POSITIVE / 8.0;
         assert_eq!(
             update(&mut s, &[row(1.0, &[(key(0), 1.0)])], &[tiny]),
+            Err(Error::SingularMatrix)
+        );
+        assert_eq!(s, before);
+        // A state that is used (value and variance above zero): `Q = 1e-160^2 = 1e-320`
+        // is a subnormal number, and its inverse overflows to infinity.
+        let mut s = States::new();
+        s.init(key(0), 1.0, 1.0);
+        let before = s.clone();
+        assert_eq!(
+            update(&mut s, &[row(1.0, &[(key(0), 1e-160)])], &[0.0]),
             Err(Error::SingularMatrix)
         );
         assert_eq!(s, before);
