@@ -46,6 +46,19 @@
 //!
 //! K11: the inverse of the measurement update is the LU of `nalgebra`, not `matinv`; the last
 //! bits can differ. D12: events have no length limit (C `MAXERRMSG`, `src/rtklib.h:290`).
+//!
+//! D14: only the bits 0 and 1 of the LLI are read. C puts the bits 0x40 and 0x80 of a decoder
+//! into the saved rover LLI by the OR of line 719 (`src/rtkpos.c`), and only in a forward run
+//! (693, 698). RINEX input is equal, because the C reader keeps only the bits 0 and 1
+//! (`src/rinex.c:834`). The full text is in the module `slip`.
+//!
+//! D19: when the navigation data has no record of a GLONASS satellite, C takes its channel
+//! from the observation header line `GLONASS SLOT / FRQ #` (`src/rtkcmn.c:780-782`,
+//! `src/rinex.c:490-497`); the port holds no such table and gives no carrier frequency then.
+//! Such a satellite has no position, so it gives no residual (C `src/rtkpos.c:1053`); with an
+//! elevation mask above 0 it is not a common satellite (its base elevation stays 0, lines
+//! 1996 and 475). With a mask of 0 or below, C can add a phase bias state for it that the
+//! port does not add; that state has no double difference.
 
 use crate::error::Error;
 use crate::sat::{Satellite, System};
@@ -180,9 +193,11 @@ pub struct RtkOptions {
     /// C: option `pos1-frequency` (`src/options.c:69`), default 2 (`src/rtkcmn.c:206`).
     pub frequencies: usize,
     /// The systems used. The default is the one of [`SppOptions::systems`].
-    /// C: option `pos1-navsys` (`src/options.c:90`), default GPS, GLONASS, Galileo, BeiDou (`src/rtkcmn.c:206`).
+    /// C: option `pos1-navsys` (`src/options.c:90`), default GPS, GLONASS, Galileo, BeiDou
+    /// (`src/rtkcmn.c:206`).
     pub systems: Vec<System>,
-    /// Elevation mask (rad; the C option is in degrees). The default is the one of [`SppOptions::elevation_mask`].
+    /// Elevation mask (rad; the C option is in degrees). The default is the one of
+    /// [`SppOptions::elevation_mask`].
     /// C: option `pos1-elmask` (`src/options.c:71`), default 15 degrees (`src/rtkcmn.c:207`).
     pub elevation_mask: f64,
     /// Estimate velocity and acceleration of the rover.
@@ -195,7 +210,8 @@ pub struct RtkOptions {
     /// C: option `pos1-tropopt` (`src/options.c:81`), default Saastamoinen (`src/rtkcmn.c:210`).
     pub troposphere: RtkTroposphere,
     /// RAIM of the single point position of the rover.
-    /// C: option `pos1-posopt5` (`posopt[4]`, `src/options.c:87`), default off (not set in `prcopt_default`, `src/rtkcmn.c:204-226`).
+    /// C: option `pos1-posopt5` (`posopt[4]`, `src/options.c:87`), default off (not set in
+    /// `prcopt_default`, `src/rtkcmn.c:204-226`).
     pub raim: bool,
     /// Epochs without a satellite before its phase bias is reset (C `maxout`).
     /// C: option `pos2-aroutcnt` (`src/options.c:113`), default 20 (`src/rtkcmn.c:209`).
@@ -206,12 +222,15 @@ pub struct RtkOptions {
     /// Largest age of the base observations (s) (C `maxtdiff`).
     /// C: option `pos2-maxage` (`src/options.c:114`), default 30 (`src/rtkcmn.c:220`).
     pub max_age: f64,
-    /// Threshold of the geometry-free phase jump (m). `None` turns the test off (the C value 0).
+    /// Threshold of the geometry-free phase jump (m). `None` turns the test off (the C value
+    /// 0). `Some(0.0)` turns it off too (C `if (rtk->opt.thresslip==0) return;`,
+    /// `src/rtkpos.c:733`), and `validate` accepts it.
     /// C: option `pos2-slipthres` (`src/options.c:116`), default 0.05 (`src/rtkcmn.c:219`).
     pub slip_threshold_gf: Option<f64>,
     /// Threshold of the Doppler slip test (cycles/s, Hz: C `detslp_dop` compares a phase
     /// rate with a Doppler, `src/rtkpos.c:775-796`; the "m" of `src/options.c:117` is a label).
-    /// `None` turns the test off (the C value 0).
+    /// `None` turns the test off (the C value 0). `Some(0.0)` turns it off too (C
+    /// `if (rtk->opt.thresdop<=0) return;`, `src/rtkpos.c:762`), and `validate` accepts it.
     /// C: option `pos2-dopthres` (`src/options.c:117`), default off (0) (`src/rtkcmn.c:219`).
     pub slip_threshold_doppler: Option<f64>,
     /// Innovation limit of a phase double difference (m) (C `maxinno[0]`).
@@ -224,15 +243,18 @@ pub struct RtkOptions {
     /// C: option `pos2-niter` (`src/options.c:121`), default 1 (`src/rtkcmn.c:211`).
     pub iterations: u32,
     /// Give the single point solution when the relative solution fails.
-    /// C: option `out-outsingle` (`src/options.c:134`), default off (not set in `prcopt_default`, `src/rtkcmn.c:204-226`).
+    /// C: option `out-outsingle` (`src/options.c:134`), default off (not set in `prcopt_default`,
+    /// `src/rtkcmn.c:204-226`).
     pub output_single: bool,
     /// Interpolate the base observations to the rover time (C `intpref`).
     /// C: option `misc-timeinterp` (`src/options.c:184`), default off (`src/rtkcmn.c:211`).
     pub interpolate_base: bool,
     /// The baseline length constraint, length (m) and standard deviation (m). `None` is C 0.
-    /// C: options `pos2-baselen` and `pos2-basesig` (`src/options.c:122-123`), default none (0) (`src/rtkcmn.c:222`).
+    /// C: options `pos2-baselen` and `pos2-basesig` (`src/options.c:122-123`), default none (0)
+    /// (`src/rtkcmn.c:222`).
     pub baseline: Option<BaselineConstraint>,
-    /// Code to phase error ratio of each frequency (C `eratio`); the keys are `stats-eratio1`, `-eratio2`, `-eratio5`, `-eratio6` (lines 142 to 145).
+    /// Code to phase error ratio of each frequency (C `eratio`); the keys are `stats-eratio1`,
+    /// `-eratio2`, `-eratio5`, `-eratio6` (lines 142 to 145).
     /// C: option `stats-eratio1` (`src/options.c:142`), default 300 each (`src/rtkcmn.c:213`).
     pub error_ratio: [f64; 4],
     /// Phase error, constant part (m) (C `err[1]`).
@@ -265,14 +287,14 @@ pub struct RtkOptions {
     /// Initial standard deviation of a troposphere delay (m) (C `std[2]`).
     /// C: option `stats-stdtrop` (`src/options.c:155`), default 0.3 (`src/rtkcmn.c:215`).
     pub troposphere_std: f64,
-    /// Process noise of a phase bias (cycles per square root of s; m per square root of s with `IonoFree`): the
-    /// variance grows by its square times the time step (C `prn[0]`, `src/rtkpos.c:862`).
+    /// Process noise of a phase bias (cycles per square root of s; m per square root of s with
+    /// `IonoFree`): the variance grows by its square times the time step (C `prn[0]`,
+    /// `src/rtkpos.c:862`).
     /// C: option `stats-prnbias` (`src/options.c:158`), default 1e-4 (`src/rtkcmn.c:216`).
     pub bias_noise: f64,
     /// Process noise of an ionosphere delay (m per square root of s per 10 km of baseline
-    /// length): the variance
-    /// grows by `(noise * bl/1E4 * cos(elevation))^2` times the time step (C `prn[1]`,
-    /// `src/rtkpos.c:596`).
+    /// length): the variance grows by `(noise * bl/1E4 * cos(elevation))^2` times the time
+    /// step (C `prn[1]`, `src/rtkpos.c:596`).
     /// C: option `stats-prniono` (`src/options.c:159`), default 1e-3 (`src/rtkcmn.c:216`).
     pub ionosphere_noise: f64,
     /// Process noise of a troposphere delay (m per square root of s): the variance grows by its
@@ -288,7 +310,8 @@ pub struct RtkOptions {
     /// `src/rtkpos.c:562`).
     /// C: option `stats-prnaccelv` (`src/options.c:157`), default 0.01 (`src/rtkcmn.c:216`).
     pub acceleration_noise_vertical: f64,
-    /// Position variance below which the time update has the acceleration term (m^2) (C `thresar[1]`; the test is `src/rtkpos.c:537`).
+    /// Position variance below which the time update has the acceleration term (m^2) (C
+    /// `thresar[1]`; the test is `src/rtkpos.c:537`).
     /// C: option `pos2-arthres1` (`src/options.c:99`), default 0.25 (`src/rtkcmn.c:218`).
     pub acceleration_variance_limit: f64,
 }
@@ -483,7 +506,8 @@ pub enum RtkEvent {
         /// The standard deviation of the residual (m) (C `sig`, `SQRT(R[i+i*nv])`, 1966).
         sigma: f64,
     },
-    /// The base position is not known. C: "initial base station position error", `src/rtkpos.c:2016`.
+    /// The base position is not known. C: "initial base station position error",
+    /// `src/rtkpos.c:2016`.
     BasePositionError,
     /// The base observations are too old. C: "age of differential error", `src/rtkpos.c:2032`.
     AgeOfDifferential {
@@ -494,14 +518,16 @@ pub enum RtkEvent {
     NoCommonSatellite,
     /// The rover position is not known. C: "rover initial position error", `src/rtkpos.c:2080`.
     RoverPositionError,
-    /// Fewer than 4 double differences. C: "not enough double-differenced residual", `src/rtkpos.c:2097`.
+    /// Fewer than 4 double differences. C: "not enough double-differenced residual",
+    /// `src/rtkpos.c:2097`.
     TooFewDoubleDifferences {
         /// Number of double differences (C `nv`).
         count: usize,
     },
     /// The filter update failed. C: "filter error", `src/rtkpos.c:2107`.
     FilterError,
-    /// The base has no observations. C: "no base station observation data for rtk", `src/rtkpos.c:2413`.
+    /// The base has no observations. C: "no base station observation data for rtk",
+    /// `src/rtkpos.c:2413`.
     NoBaseObservations,
     /// The position states were set again because their variance is too large. C: "reset rtk
     /// position due to large variance", `src/rtkpos.c:521`.
@@ -532,7 +558,8 @@ pub struct FrequencyStatus {
     pub phase_residual: Option<f64>,
     /// The satellite was used in the last update. C: `vsat` (`$SAT`, `src/rtkpos.c:314`).
     pub valid: bool,
-    /// SNR of the rover (dB-Hz). C: `snr_rover` (`$SAT`, `src/rtkpos.c:314`, printed with `%.0f`); `None` where C has 0.
+    /// SNR of the rover (dB-Hz). C: `snr_rover` (`$SAT`, `src/rtkpos.c:314`, printed with `%.0f`);
+    /// `None` where C has 0.
     pub snr_rover: Option<f64>,
     /// Cycle slip bits (C `slip`; `$SAT` prints `slip&(LLI_SLIP|LLI_HALFC)`, `src/rtkpos.c:315`).
     pub slip: u8,
@@ -561,9 +588,11 @@ pub struct SatelliteStatus {
     pub satellite: Satellite,
     /// The satellite was used by the single point position. C: `vs`.
     pub spp_valid: bool,
-    /// Azimuth (rad). C: `azel[0]` (`$SAT` `src/rtkpos.c:313`, `$ION` `src/rtkpos.c:281`); `None` when unknown.
+    /// Azimuth (rad). C: `azel[0]` (`$SAT` `src/rtkpos.c:313`, `$ION` `src/rtkpos.c:281`); `None`
+    /// when unknown.
     pub azimuth: Option<f64>,
-    /// Elevation (rad). C: `azel[1]` (`$SAT` `src/rtkpos.c:313`, `$ION` `src/rtkpos.c:281`); `None` when unknown.
+    /// Elevation (rad). C: `azel[1]` (`$SAT` `src/rtkpos.c:313`, `$ION` `src/rtkpos.c:281`); `None`
+    /// when unknown.
     pub elevation: Option<f64>,
     /// One entry for each frequency.
     pub frequencies: Vec<FrequencyStatus>,
@@ -578,17 +607,19 @@ pub struct SatelliteStatus {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct RtkStates {
-    /// Position (ECEF, m). C: `x[0..2]` (`$POS`, `src/rtkpos.c:240`); `None` before the first update.
+    /// Position (ECEF, m). C: `x[0..2]` (`$POS`, `src/rtkpos.c:240`); `None` before the first
+    /// update.
     pub position: Option<[f64; 3]>,
     /// Velocity (ECEF, m/s). C: `x[3..5]` (`$VELACC`, `src/rtkpos.c:251`); `None` without dynamics.
     pub velocity: Option<[f64; 3]>,
-    /// Acceleration (ECEF, m/s^2). C: `x[6..8]` (`$VELACC`, `src/rtkpos.c:252`); `None` without dynamics.
+    /// Acceleration (ECEF, m/s^2). C: `x[6..8]` (`$VELACC`, `src/rtkpos.c:252`); `None` without
+    /// dynamics.
     pub acceleration: Option<[f64; 3]>,
     /// Troposphere states of the rover and of the base, in this order: the zenith wet delay
     /// (m), then the two gradients (north, east; C states `Gn` and `Ge`, the comment of
     /// `src/rtkpos.c:1170`, stored in `x[i+1]` and `x[i+2]`, line 1174; they have no unit, and
-    /// `grad_n` and `grad_e` of lines 1172-1173 are their coefficients). C: `x[IT]` to `x[IT+2]`; `$TROP`
-    /// prints only the zenith wet delay (`src/rtkpos.c:291`), so the gradients have no
+    /// `grad_n` and `grad_e` of lines 1172-1173 are their coefficients). C: `x[IT]` to `x[IT+2]`;
+    /// `$TROP` prints only the zenith wet delay (`src/rtkpos.c:291`), so the gradients have no
     /// `rtkoutstat` source. `None` without the state.
     pub troposphere: [Option<[f64; 3]>; 2],
 }
