@@ -150,12 +150,7 @@ fn compare_with_c(
     let mut errors = 0;
     for (index, ((result, block), epoch)) in results.iter().zip(blocks).zip(epochs).enumerate() {
         // The block is the one of this epoch: `teph` of C is the observation time.
-        let teph_seconds = trace_seconds(&block.teph[11..]);
-        assert!(
-            (teph_seconds - epoch_seconds(epoch)).abs() < 1e-3,
-            "{name}: epoch {index}: teph {}",
-            block.teph
-        );
+        assert_eq!(epoch.time.format(3), block.teph, "{name}: epoch {index}");
         match result {
             Ok(solution) => {
                 assert!(
