@@ -20,7 +20,8 @@ use local_record::{
     LOCAL_FOLDER_PREFIX, LOCAL_RECORD, LocalRecord, RECORD_SYSTEM_ORDER, RECORD_SYSTEMS,
     ZEDF9P_20261205, ZEDF9P_20261205_COUNTS, data_set_files, local_file, quiet_panics,
     read_local_record, rinex2_gnav_relative, rinex2_nav_relative, rinex2_obs_relative,
-    rinex3_nav_relative, rinex3_obs_relative, spp_gps_pos_relative, ubx_log_relative,
+    rinex3_nav_relative, rinex3_obs_relative, spp_all_pos_relative, spp_gps_pos_relative,
+    spp_gre_pos_relative, ubx_log_relative,
 };
 use rtklib2_core::Error;
 use rtklib2_core::ephemeris::{GroupDelay, Navigation, ura_index};
@@ -1015,26 +1016,69 @@ fn local_qzss_records() {
     }
 }
 
-/// The counts of run 3 from the record: N01 (epochs of the file), N11 (solutions), N12
-/// (epochs without a solution) and N13 (the solutions of each Q); each id has the
-/// length of its entry in `ZEDF9P_20261205_COUNTS`.
-fn spp_counts(record: &LocalRecord) -> SppCounts {
-    let per_q = record.count("N13");
-    assert!(per_q.len() == Q_VALUES, "S3 N13 does not have 7 values");
+/// What differs between the runs 3, 4 and 5 of section 10 of
+/// `testdata/reference/commands.txt` in the record and in the files: the place of the run in
+/// the counts N01 (the 2.11 file is the first value, the 3.04 file the second), N11 and N12
+/// (one value for each run, in the order of the runs), the id of the count of the solutions
+/// of each Q (N13, N14, N15), and the name of the solution file.
+struct SppRunRecord {
+    /// The place in N01 of the observation file that the run reads.
+    epochs_at: usize,
+    /// The place in N11 and N12.
+    run_at: usize,
+    /// The id of the count of the solutions of each Q.
+    per_q_id: &'static str,
+    /// The solution file of the run, relative to the local folder.
+    pos_relative: fn(&str) -> String,
+}
+
+/// Run 3: `-sys G` on the 2.11 files.
+const RUN_3: SppRunRecord = SppRunRecord {
+    epochs_at: 0,
+    run_at: 0,
+    per_q_id: "N13",
+    pos_relative: spp_gps_pos_relative,
+};
+
+/// Run 4: `-sys G,R,E` on the 3.04 files.
+const RUN_4: SppRunRecord = SppRunRecord {
+    epochs_at: 1,
+    run_at: 1,
+    per_q_id: "N14",
+    pos_relative: spp_gre_pos_relative,
+};
+
+/// Run 5: `-sys G,R,E,J,C` on the 3.04 files.
+const RUN_5: SppRunRecord = SppRunRecord {
+    epochs_at: 1,
+    run_at: 2,
+    per_q_id: "N15",
+    pos_relative: spp_all_pos_relative,
+};
+
+/// The counts of a run from the record: N01 (epochs of the file), N11 (solutions), N12
+/// (epochs without a solution) and the count of the solutions of each Q (N13, N14 or N15);
+/// each id has the length of its entry in `ZEDF9P_20261205_COUNTS`.
+fn spp_counts(record: &LocalRecord, run: &SppRunRecord) -> SppCounts {
+    let per_q = record.count(run.per_q_id);
+    assert!(
+        per_q.len() == Q_VALUES,
+        "S3 the count of the solutions of each Q does not have 7 values"
+    );
     let mut counts_per_q = [0; Q_VALUES];
     counts_per_q.copy_from_slice(per_q);
     SppCounts {
-        epochs: record.count("N01")[0],
-        solutions: record.count("N11")[0],
-        without_solution: record.count("N12")[0],
+        epochs: record.count("N01")[run.epochs_at],
+        solutions: record.count("N11")[run.run_at],
+        without_solution: record.count("N12")[run.run_at],
         per_q: counts_per_q,
     }
 }
 
-/// The solution lines of the `.pos` file of run 3 (D18): the one parser of
+/// The solution lines of the `.pos` file of a run (D18): the one parser of
 /// `tests/common/mod.rs`. A read error and a missing file have a line of their own.
-fn local_pos_lines(folder: &Path) -> Vec<PosLine> {
-    let file = local_file(folder, &spp_gps_pos_relative(ZEDF9P_20261205));
+fn local_pos_lines(folder: &Path, run: &SppRunRecord) -> Vec<PosLine> {
+    let file = local_file(folder, &(run.pos_relative)(ZEDF9P_20261205));
     let text = std::fs::read_to_string(file);
     assert!(text.is_ok(), "S1 the solution file cannot be read");
     common::parse_pos_lines(&text.unwrap_or_default())
@@ -1130,8 +1174,8 @@ fn local_spp() {
     );
 
     let results = run_gps_spp(&epochs, &nav);
-    let lines = local_pos_lines(&folder);
-    check_spp_rules(&results, &lines, &spp_counts(&record));
+    let lines = local_pos_lines(&folder, &RUN_3);
+    check_spp_rules(&results, &lines, &spp_counts(&record, &RUN_3));
 }
 
 /// Rule S4 (RR-29, D17): the same run, but the inputs are the 2.11 files of run 1 read by
@@ -1162,8 +1206,8 @@ fn local_spp_rinex() {
     );
 
     let results = run_gps_spp(&obs.epochs, &nav);
-    let lines = local_pos_lines(&folder);
-    check_spp_rules(&results, &lines, &spp_counts(&record));
+    let lines = local_pos_lines(&folder, &RUN_3);
+    check_spp_rules(&results, &lines, &spp_counts(&record, &RUN_3));
 }
 
 /// Rules H0 to H5 (RR-72): the observations that the RAWX decoder gives for every system,
@@ -1297,4 +1341,180 @@ fn local_observations_304() {
             }
         }
     }
+}
+
+/// Rules M0 to M4 (RR-35, Link C): the SPP engine of `rtklib2-core` with `systems`, on the
+/// 3.04 files of run 2 read by the library (`read_obs_file`, `read_nav_file`), against the
+/// `.pos` file and the counts of `run` (4 or 5). The pattern is `local_spp_rinex`. `shown`
+/// lists the systems that the solutions must use (M4). The 3.04 reader sets the code
+/// selection and sorts the satellites, so the engine reads the files as `rnx2rtkp` does.
+fn check_spp_304(run: &SppRunRecord, systems: &[System], shown: &[System]) {
+    quiet_panics();
+    let folder = common::local_testdata_dir();
+    let record_file = local_file(&folder, LOCAL_RECORD);
+    let record = read_local_record(&record_file, ZEDF9P_20261205, &ZEDF9P_20261205_COUNTS);
+    let obs_file = local_file(&folder, &rinex3_obs_relative(ZEDF9P_20261205));
+    let nav_file = local_file(&folder, &rinex3_nav_relative(ZEDF9P_20261205));
+    let obs = read_obs_file(obs_file);
+    let Ok(obs) = obs else {
+        panic!("M0 the observation file cannot be read");
+    };
+    let nav = read_nav_file(nav_file);
+    let Ok(nav) = nav else {
+        panic!("M0 the navigation file cannot be read");
+    };
+    assert!(
+        convbin::epochs_apart(&obs.epochs),
+        "M0A P-S2 two epochs are not more than DTTOL apart"
+    );
+
+    // The records of the file per system, in the order of the record (N08). The reader
+    // keeps no SBAS record (doc of `SppOptions::systems`).
+    let in_record = |system: System| {
+        let place = RECORD_SYSTEM_ORDER
+            .iter()
+            .position(|listed| *listed == system);
+        place.map_or(0, |place| record.count("N08")[place])
+    };
+    let kepler_records: u64 = RECORD_SYSTEM_ORDER
+        .iter()
+        .filter(|system| !matches!(system, System::Glonass | System::Sbas))
+        .map(|system| in_record(*system))
+        .sum();
+    assert!(
+        as_record_count(nav.ephemerides().len()) == kepler_records,
+        "M0B the reader does not keep every record of the Kepler systems"
+    );
+    assert!(
+        as_record_count(nav.glonass_ephemerides().len()) == in_record(System::Glonass),
+        "M0C the reader does not keep every GLONASS record"
+    );
+    assert!(
+        convbin::unique_gps_toe(nav.ephemerides()),
+        "M0D P-S3 two records have the same satellite and the same toe"
+    );
+    assert!(
+        convbin::unique_glonass_toe(nav.glonass_ephemerides()),
+        "M0E two GLONASS records have the same satellite and the same toe"
+    );
+    assert!(
+        obs.epochs
+            .iter()
+            .all(|epoch| epoch.code_selection.is_some()),
+        "M0F an epoch of the reader has no code selection"
+    );
+
+    // M1 to M3: the rules S1 to S3 of `compare_spp_run` on the results of the engine.
+    let results = convbin::run_spp(convbin::options_of(systems), &obs.epochs, &nav);
+    let lines = local_pos_lines(&folder, run);
+    check_spp_rules(&results, &lines, &spp_counts(&record, run));
+
+    // M4: a system counts as shown when a solution uses one of its satellites (D5).
+    let is_shown = |system: System| {
+        results
+            .iter()
+            .filter_map(|result| result.as_ref().ok())
+            .any(|solution| {
+                solution
+                    .time_offsets
+                    .iter()
+                    .any(|offset| offset.system == system)
+            })
+    };
+    let wants = |system: System| shown.contains(&system);
+    assert!(
+        !wants(System::Glonass) || is_shown(System::Glonass),
+        "M4A no solution uses a GLONASS satellite"
+    );
+    assert!(
+        !wants(System::Galileo) || is_shown(System::Galileo),
+        "M4B no solution uses a Galileo satellite"
+    );
+    assert!(
+        !wants(System::BeiDou) || is_shown(System::BeiDou),
+        "M4C no solution uses a BeiDou satellite"
+    );
+}
+
+/// Rules M0 to M4 for run 4 (`rnx2rtkp -p 0 -sys G,R,E` on the 3.04 files): the shown systems
+/// are GLONASS and Galileo. Source of the run: section 10 of
+/// `testdata/reference/commands.txt`; the digit rule is the one of RR-29.
+#[test]
+#[ignore = "local data (Q3)"]
+fn local_spp_304_gre() {
+    check_spp_304(
+        &RUN_4,
+        &convbin::RUN_4_SYSTEMS,
+        &[System::Glonass, System::Galileo],
+    );
+}
+
+/// Rules M0 to M4 for run 5 (`rnx2rtkp -p 0 -sys G,R,E,J,C` on the 3.04 files): the shown
+/// systems are GLONASS, Galileo and BeiDou.
+#[test]
+#[ignore = "local data (Q3)"]
+fn local_spp_304_all() {
+    check_spp_304(
+        &RUN_5,
+        &convbin::RUN_5_SYSTEMS,
+        &[System::Glonass, System::Galileo, System::BeiDou],
+    );
+}
+
+/// The bridge premises B0 to B3 (RR-35): what the live path uses (the decoder data of the log)
+/// and what the 3.04 files hold agree where the session and `rnx2rtkp` could differ. B1: the
+/// live code choice equals the code selection of the 3.04 reader on every epoch (KC3). B2: the
+/// GLONASS health of the log survives the file (KC2). B3: the log has records of GLONASS,
+/// Galileo and BeiDou.
+#[test]
+#[ignore = "local data (Q3)"]
+fn local_live_inputs_304() {
+    quiet_panics();
+    let folder = common::local_testdata_dir();
+    let log_file = local_file(&folder, &ubx_log_relative(ZEDF9P_20261205));
+    let obs_file = local_file(&folder, &rinex3_obs_relative(ZEDF9P_20261205));
+    let log_bytes = std::fs::read(log_file);
+    assert!(log_bytes.is_ok(), "B0 the log can be read");
+    let log = convbin::decode_ubx_log(&log_bytes.unwrap_or_default());
+    let obs = read_obs_file(obs_file);
+    let Ok(obs) = obs else {
+        panic!("B0 the observation file cannot be read");
+    };
+
+    let Some(first) = obs.epochs.first() else {
+        panic!("B0A the reader gives no epoch");
+    };
+    let Some(selection) = first.code_selection else {
+        panic!("B0A the first epoch has no code selection");
+    };
+    assert!(
+        obs.epochs
+            .iter()
+            .all(|epoch| epoch.code_selection == Some(selection)),
+        "B0B an epoch has another code selection"
+    );
+    assert!(
+        log.epochs.iter().all(|epoch| convbin::same_code_choice(
+            epoch,
+            &selection,
+            &convbin::RUN_5_SYSTEMS
+        )),
+        "B1 the live code choice differs from the selection of the reader"
+    );
+    assert!(
+        convbin::glonass_health_kept(&log.glonass_ephemerides()),
+        "B2 a GLONASS record has the extended health bit that the file loses"
+    );
+    assert!(
+        !log.glonass_ephemerides().is_empty(),
+        "B3A the log has no GLONASS record"
+    );
+    assert!(
+        !log.ephemerides_of(System::Galileo).is_empty(),
+        "B3B the log has no Galileo record"
+    );
+    assert!(
+        !log.ephemerides_of(System::BeiDou).is_empty(),
+        "B3C the log has no BeiDou record"
+    );
 }
