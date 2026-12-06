@@ -3,12 +3,10 @@
 3 rtkpos  : time=2005/04/02 00:01:00.000 n=17
 2 00:01:00.00: slip detected GF jump (sat= 7 L1-L2 dGF=-0.013)
 3 rtkpos  : time=2005/04/02 00:01:30.000 n=17
-2 reset rtk position due to large variance: var=4632.255
 3 rtkpos  : time=2005/04/02 00:02:00.000 n=17
 2 00:02:00.00: slip detected GF jump (sat= 7 L1-L2 dGF=0.013)
 3 rtkpos  : time=2005/04/02 00:02:30.000 n=17
 3 rtkpos  : time=2005/04/02 00:03:00.000 n=17
-2 reset rtk position due to large variance: var=20000.437
 2 00:03:00.00: slip detected GF jump (sat= 8 L1-L2 dGF=0.011)
 3 rtkpos  : time=2005/04/02 00:03:30.000 n=17
 2 00:03:30.00: slip detected GF jump (sat= 7 L1-L2 dGF=-0.013)

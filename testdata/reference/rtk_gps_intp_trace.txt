@@ -120,8 +120,8 @@
 3 rtkpos  : time=2005/04/02 00:58:00.005 n=18
 2 00:58:00.00: point pos error (gdop error nv=10 gdop=34.9)
 3 rtkpos  : time=2005/04/02 00:58:30.005 n=18
+2 00:58:30.00: point pos error (gdop error nv=10 gdop=38.5)
 3 rtkpos  : time=2005/04/02 00:59:00.005 n=18
 2 00:59:00.00: point pos error (gdop error nv=10 gdop=42.8)
 3 rtkpos  : time=2005/04/02 00:59:30.005 n=9
 2 00:59:30.00: point pos error (gdop error nv=10 gdop=47.5)
-2 00:59:30.00: no base station observation data for rtk
