@@ -135,7 +135,9 @@ impl States {
     }
 
     /// Adds `delta` to the value of a held key and returns true; false for a key that is
-    /// not held. C adds to a state only when it has a value (`src/rtkpos.c:914`).
+    /// not held. It acts on every held key, also one with the value 0.0. C adds to a state
+    /// only when its value is not 0.0 (`src/rtkpos.c:914`): the caller tests
+    /// `value(key) != 0.0`.
     pub(crate) fn add_value(&mut self, key: StateKey, delta: f64) -> bool {
         self.keys
             .binary_search(&key)
@@ -188,7 +190,11 @@ impl States {
     /// The states of the time update: the held position keys below `position_states` (3 or
     /// 9), also with the value 0.0, and the [`States::filter_keys`] of the other keys. C:
     /// `udpos`, `src/rtkpos.c:526-529` (`i<9||(x[i]!=0.0&&P[i+i*nx]>0.0)`). A position key
-    /// that is not held has the value 0.0 and the variance 0.0 and is not listed.
+    /// that is not held has the value 0.0 and the variance 0.0 and is not listed. C lists
+    /// the 9 position states whether they are held or not; the difference cannot be
+    /// reached: the transition runs only with dynamics (static mode returns at
+    /// `src/rtkpos.c:505`, kinematic mode without dynamics at `508-511`), and before any
+    /// transition `initx` sets all 9 states with a variance above 0 (`498-502`, `518-520`).
     pub(crate) fn transition_keys(&self, position_states: usize) -> Vec<StateKey> {
         let used = |key: &StateKey| match key {
             StateKey::Position(i) if *i < position_states => true,
@@ -227,8 +233,9 @@ impl States {
     }
 }
 
-/// The status of a satellite. C: `ssat_t` without the ambiguity resolution fields (`icbias`,
-/// `mw`, `phw`), `src/rtklib.h:1191-1214`; one array entry for each frequency slot. The
+/// The status of a satellite. C: `ssat_t` without `icbias` (ambiguity resolution, S5), `mw`
+/// (the MW combination) and `phw` (the phase windup of PPP), `src/rtklib.h:1191-1214`; one
+/// array entry for each frequency slot. The
 /// saved loss of lock indicator of the rover is in the bits 7-6 of `slip` and the one of the
 /// base in the bits 5-4: C `getbitu` and `setbitu` count from the most significant bit
 /// (`src/rtkcmn.c:848-877`).
