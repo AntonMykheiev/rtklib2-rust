@@ -419,3 +419,17 @@ impl LocalRecord {
         self.files.iter().map(|(path, size)| (path.as_str(), *size))
     }
 }
+
+/// Sets a panic hook that writes only the location of the panic. So no text of an
+/// `assert!` and no value of a panic of a slice or of a parser reaches the output.
+///
+/// This is the one print of this module (the module documentation says that it prints
+/// nothing otherwise). Every local test calls it first.
+pub fn quiet_panics() {
+    std::panic::set_hook(Box::new(|info| {
+        let (file, line) = info
+            .location()
+            .map_or(("unknown", 0), |at| (at.file(), at.line()));
+        eprintln!("local test failed at {file}:{line}");
+    }));
+}
