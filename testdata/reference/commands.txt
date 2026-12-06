@@ -1249,9 +1249,17 @@ testdata/rinex/30400920_60s.05o (new, derived: the base file of the run gps_intp
            00:00:00, 00:01:00, ..., 00:59:00), 519 satellite records, and the event
            record at the end. The last epoch is 00:59:00, so the last rover epoch
            (00:59:30) has no base epoch with a later time. The header and every kept
-           record are byte equal to the lines of the source (checked with a script
-           that splits both files into records, and by the Rust test
-           rtk_reference_data).
+           record are byte equal to the lines of the source. Checked on 2026-12-06
+           with a Python 3 script (not stored) that splits both files into the header
+           and blocks (an epoch line with its satellite lines: 1 plus
+           ceil(n/12)-1 plus n lines; an event record: 1 plus n lines) and compares
+           the bytes: the headers are equal, the 60 epoch blocks are the epoch blocks
+           1, 3, ..., 119 of the 120 of the base file, and the last block is its event
+           record. The derive command above, run again, gives a file that is equal
+           to the stored one (cmp). The Rust test rtk_reference_data does less: it
+           compares the two headers as text up to END OF HEADER and the parsed epochs
+           (time and satellite records) of the 60 s file with every second epoch of
+           the base file; it does not compare the raw text of the records.
 
 (b) Multi-system pair: the rover is the station STR1 and the navigation file is the
 one of section 8; the base is the station STR2 (new).
@@ -1268,8 +1276,10 @@ International Licence, https://creativecommons.org/licenses/by/4.0/ , and the pa
 the data archive names the Creative Commons Attribution 3.0 Australia Licence,
 https://creativecommons.org/licenses/by/3.0/au/ ; both allow copying and
 redistribution with attribution, and the attribution is kept for both). The text of
-the two pages of Geoscience Australia in section 8 was read on 2026-12-05; the pages
-were not read again for STR2. The file has no copyright or license statement of its
+the two pages of Geoscience Australia in section 8 was read on 2026-12-05 and again on
+2026-12-06 (by the coordinator of the task RR-63): the quoted sentences have the
+same text; the copyright page shows "last updated 21 May 2026" and the data page
+"15 December 2023". The file has no copyright or license statement of its
 own (a search for "copyright" and "licen" finds 0 lines). Citation of the IGS: the data
 comes from the network of the International GNSS Service (IGS); the IGS "Data and
 Product Disclaimer and Terms of Use" of 5 August 2020 (the address is in section 8)
@@ -1342,9 +1352,18 @@ The table lists, for the base STR2 and for the rover STR1 (all records, 120 epoc
 the 120 records of the BeiDou satellite C56 are rejected by satid2no and are not
 counted, section 9), the code of each slot, the number of records of the system
 and, for the slots 0, 1 and 2, the number of records that have a pseudorange and a
-phase ("P and L"). The counts were made with a script (not stored) that applies the
-rules above to the two files; the Rust test rtk_reference_data counts the same with
-the Rust reader.
+phase ("P and L"). The counts were made with a Python 3 script (not stored) that
+reads the types of each system from the header lines "SYS / # / OBS TYPES" (with the
+continuation lines), applies the rules above (code2idx by the first character of
+the code, the priority of the second character, the two loops of set_index) and then
+reads each satellite line of the epochs (the fields of 16 characters, of which the
+first 14 are the value; a blank value is 0). A record counts for a slot when the
+value of the type with the letter C and the value of the type with the letter L of
+the code of that slot are both not 0. The rules above are enough to make the counts
+again with any tool. The Rust test rtk_reference_data does not count slots: for the
+STR2 file it checks only the number of epochs (120), the records of each system, the
+skipped records (0) and the first epoch (common GPS satellites); the slot tables of
+this section are not checked by a test.
 
   Base STR2:
     system  records  slot 0     slot 1     slot 2     slot 3     other slots
@@ -1374,8 +1393,8 @@ keys of the common option file of the record of RR-63 in the same order (the key
 are the names of the table sysopts of src/options.c lines 68 to 200; the keys that the
 list does not name keep the default of -k: -k sets all options to the defaults of the
 library before it loads the file, app/consapp/rnx2rtkp/rnx2rtkp.c lines 118 to 124).
-Each line is "<key>=<value>" with the key padded to 18 characters before "=" and the
-value directly after "=" (the reader of the enum values, str2enum, src/options.c lines
+Each line is "<key>=<value>" with the key padded to 18 characters, then one blank, then "=" (the C format
+"%-18s =%s", src/options.c line 325) and the value directly after "=" (the reader of the enum values, str2enum, src/options.c lines
 232 to 256, compares the text as it is, so a blank before the value would be an error;
 the C program printed no line "invalid option" for any file). The keys pos1-exclsats,
 ant1-anttype and ant2-anttype have an empty value. A key is found by a substring test
@@ -1405,6 +1424,7 @@ of the input files are:
 
   GPS_ROVER = testdata/rinex/07590920.05o
   GPS_BASE  = testdata/rinex/30400920.05o
+  GPS_BASE60= testdata/rinex/30400920_60s.05o
   GPS_NAV   = testdata/rinex/07590920.05n
   STR1_OBS  = testdata/rinex/STR100AUS_R_20263000000_01H_30S_MO.rnx
   STR2_OBS  = testdata/rinex/STR200AUS_R_20263000000_01H_30S_MO.rnx
@@ -1463,16 +1483,13 @@ is not stored.
               869 to 876). Target met. Kept; no other value was tried.
   gps_gf      pos2-slipthres=0.01: 28 lines "slip detected GF jump" (message 747).
               Target met. Kept; no other value was tried.
-  gps_mask    pos1-elmask=35: no solution line at all (the rover single point
-              positioning fails in all 120 epochs with "lack of valid sats" and
-              rtkpos then writes "rover initial position error" in all 120 epochs).
-              Neither Q=4 nor "not enough double-differenced residual" occurs.
-              40: the same, no solution line. 45: the same, no solution line.
-              30: 116 solution lines, all Q=2, and 4 lines "not enough
-              double-differenced residual" (message 2097). Target met. Kept: 30.
-              The value 35 had given no .pos line at all, which is the stop
-              condition of the record, so the next values of the list were tried
-              as rule 5 says.
+  gps_mask    The values 35, 40 and 45 of pos1-elmask gave no solution line at all
+              (the stop condition of the record, so the next values of the list were
+              tried as rule 5 says). The value 30 gave the stored output: 116 solution
+              lines, all Q=2, and 4 lines "not enough double-differenced residual"
+              (message 2097); no Q=4. The target is met with 30. Kept: 30. All four
+              values that were tried (35, 40, 45, 30) are recorded here; the output of
+              35, 40 and 45 is not stored.
   multi_dop   pos2-dopthres=1.0: 5142 lines "slip detected doppler" (message 798).
               Target met. Kept; no other value was tried.
 
@@ -1592,6 +1609,20 @@ Run rtk_gps_age
   extract:    218 lines: "3 rtkpos" 120, "2 hh:mm:ss.ss:" 95, "2 reset" 1, "3 udbias" 2,
               "3 sat=" L 0, "3 sat=" P 0, "3 constbl" 0
   messages:   "outlier rejected" 36, "large residual" 7, "age of differential error" 47, "point pos error" 5
+  Age epochs: 47 epochs have the message "age of differential error". 42 of them have a
+              .pos line (Q5) and 5 have none: the epochs 00:57:30, 00:58:00, 00:58:30,
+              00:59:00 and 00:59:30 (the last .pos line is 00:57:00). In each of these 5
+              epochs the extract has the message "point pos error (gdop error ...)"
+              and then "age of differential error". C: pntpos leaves sol.stat at NONE
+              (src/pntpos.c line 657), relpos returns at line 2034 and the state copy
+              of line 2124 and the assignment at line 2231 are not reached, so the
+              stat stays NONE and rtkoutstat writes nothing (line 219). Checked on the
+              stored files: the .pos file has 115 lines (the status file has 115
+              epochs) and the 5 epochs are the ones that have both messages. The 47
+              epochs are the epochs where the raw time of the first rover record
+              minus the raw time of the paired base record (from the two RINEX files,
+              rounded to 6 decimals) is above 0.005 s; 4 other epochs have exactly
+              0.005 s and no message.
 
 Run rtk_gps_outage
   Purpose:    short outage limit of the phase bias.
@@ -1815,8 +1846,8 @@ Run rtk_gps_baselen
 
 Run rtk_gps_intp
   Purpose:    base file of 60 s and interpolation of the base residuals. The last rover epoch has no base epoch.
-  Files:      rover, base, navigation = GPS_ROVER, GPS_BASE, GPS_NAV
-  Differences from the common option file (section 13): base file testdata/rinex/30400920_60s.05o, misc-timeinterp=on, pos2-maxage=60
+  Files:      rover, base, navigation = GPS_ROVER, GPS_BASE60, GPS_NAV
+  Differences from the common option file (section 13): misc-timeinterp=on, pos2-maxage=60
   Filter:     A
   Used by:    S4-9 (RR-71)
   Exit code:  0
@@ -1946,17 +1977,65 @@ the text of satno2id (Gnn, Rnn, Enn, Jnn, Cnn, Inn; src/rtkcmn.c lines 508 to 52
 
 (p) The .pos file. 15 fields as in section 9 (the list "The 15 fields of a solution
     line"); the time is the time of rtk->sol.time of the epoch (week and time of week,
-    3 decimals). Values of a float run: Q is 2 (float), 4 (DGPS: fewer than 4 satellites
-    with a valid phase, src/rtkpos.c line 2135) or 5 (single position, only with
-    out-outsingle=on, lines 2402 to 2404); ns is the number of satellites with a valid
-    phase on L1 (sol.ns, lines 2128 to 2133); the six deviations come from the
-    covariance of the position state (qr, float, lines 2193 to 2199); age is sol.age in
-    s with 2 decimals (the time difference between the solution time and the base
-    observation, relpos lines 2022 to 2030; the solution time is the observation time
-    minus the receiver clock of the single point solution of the epoch); ratio is 0.0
-    (the ambiguity resolution is off: manage_amb_LAMBDA sets the ratio to 0 at lines
-    1840 to 1847). An epoch whose sol.stat is NONE has no line. Order: the epochs in
-    time order, forward.
+    3 decimals). pntpos sets sol.time to the time of the first rover record minus the
+    receiver clock of the single point solution (src/pntpos.c line 441). Values of an
+    epoch that reaches the state copy (src/rtkpos.c line 2124; this is every epoch
+    that is not listed in the paragraph "Epochs that stop early" below): Q is 2
+    (float) or 4 (DGPS: fewer than 4 satellites with a valid phase, line 2135); ns is
+    the number of satellites with a valid phase on L1 (sol.ns, lines 2128 to 2133);
+    the six deviations come from the covariance of the position state (qr, float, lines
+    2193 to 2199); ratio is 0.0 (the ambiguity resolution is off: manage_amb_LAMBDA
+    sets the ratio to 0 at lines 1840 to 1847).
+    The age is sol.age in s with 2 decimals. C: relpos sets time=obs[0].time (src/
+    rtkpos.c line 1981), dt=timediff(time,obs[nu].time) (line 2025) and sol.age=dt
+    (line 2030); with misc-timeinterp=on the age is what intpres returns (lines 2024
+    and 1502, the value with the smaller absolute value of the two time differences).
+    So the age is the raw time of the first rover record minus the raw time of the
+    first base record that is paired with it, without any receiver clock correction;
+    it is not the difference of sol.time and the base time. Check on the stored files
+    (a Python 3 script, not stored): in the run gps_age (pos2-maxage=0.005) the 47
+    epochs with the message "age of differential error" are exactly the epochs where
+    the raw epoch time of 07590920.05o minus the raw epoch time of 30400920.05o
+    (epoch by epoch, rounded to 6 decimals) is above 0.005 s (4 more epochs have
+    exactly 0.005 s and no message). The age column of rtk_gps_age.pos has 73 lines
+    with 0.00 and 42 lines (all of Q5) with 0.01; the age column of rtk_gps_intp.pos
+    has 23 lines of -29.99, 36 of -30.00, 37 of 0.00 and 23 of 0.01.
+    Epochs that stop early. An epoch whose sol.stat is NONE at the end has no .pos
+    line and no line in the status file (src/rtkpos.c line 219). C: pntpos sets
+    sol.stat to NONE when it fails (src/pntpos.c line 657) and to SINGLE (Q5) when it
+    succeeds (line 460); rtkpos sets it to NONE when out-outsingle=off (lines 2402 to
+    2404); relpos sets it only at line 2231, when its own stat is not NONE. These
+    epochs of the stored runs stop early; each count was checked on the stored files
+    (a Python 3 script, not stored, that pairs each epoch of the extract with the
+    .pos lines by the time of week rounded to 1 s):
+    - "age of differential error" (relpos returns at line 2034, before udstate and
+      ddres; the state copy of line 2124 is not reached). Run gps_age (the only run with
+      out-outsingle=on): 42 epochs have a .pos line with Q=5 and 5 have no line
+      (see the run gps_age in section 14: the pntpos failure leaves NONE). The Q5
+      line holds the single point solution of the rover: the position, ns (the
+      number of satellites of the single point solution) and the six deviations come
+      from pntpos (src/pntpos.c lines 450 to 455); age is the age of line 2030
+      (0.01 in all 42 lines); ratio is 0.0 (line 456). Checked: ns of each of the
+      42 lines is equal to the number of $SAT lines of the first frequency of the
+      same epoch, and the position of each line is 0.25 m to 14.87 m from the $POS
+      position of the same epoch (the latter is the filter state, see (s)).
+    - "not enough double-differenced residual" (the loop of ddres stops at line 2097
+      with stat NONE; the state copy is not reached). With out-outsingle=off the epoch
+      has no line: run gps_mask 4 epochs and run gps_ztdgrad 54 epochs, each is an
+      epoch without a .pos line (these are all the epochs without a line in the two
+      runs).
+    - "no base station observation data for rtk" (line 2413, outsolstat at line 2414
+      with sol.stat NONE): run gps_intp, the last epoch (00:59:30), no line (it is the
+      only epoch without a line in that run; the extract of that epoch has the lines
+      (a), "point pos error" and this message and nothing else).
+    - "point pos error" with pos1-dynamics=off (rtkpos returns at line 2379 after
+      outsolstat): run gps_nodyn, 5 epochs, no line (these are all the epochs
+      without a line in the run). With dynamics on the epoch goes on to relpos, and
+      the lines are written when relpos gives a stat (for example run gps_kin: 4
+      messages "point pos error" and 120 lines).
+    No stored run has the messages "rover initial position error", "filter error",
+    "no common satellite" or "initial base station position error" (section 14).
+    Order: the epochs in time order, forward.
 
 (s) The status file <out>/rtk_<run>.pos.stat. Source: rtkoutstat, src/rtkpos.c lines
     217 to 323 (level 2). Called by outsolstat (line 348) at the end of rtkpos (line
@@ -1972,8 +2051,12 @@ the text of satno2id (Gnn, Rnn, Enn, Jnn, Cnn, Inn; src/rtkcmn.c lines 508 to 52
     the format at line 312; the format is the one that is stored.
     $POS,<week>,<tow>,<stat>,<x>,<y>,<z>,<xa>,<ya>,<za>
         lines 239 to 241. x, y, z: the state x[0..2] of the rover position (ECEF, m, 4
-        decimals) after the update of the epoch. xa, ya, za: the position state of the
-        fixed solution; 0.0000 in the runs here (the ambiguity resolution is off).
+        decimals) after the update of the epoch. In an epoch that stops before the
+        state copy of line 2124 (see the paragraph "Epochs that stop early" of (p)) the
+        state is the one that the last earlier epoch left: checked on the 42 epochs of
+        Q5 of the run gps_age, each has the same x, y, z as the last earlier epoch
+        with a Q other than 5. xa, ya, za: the position state of the fixed solution;
+        0.0000 in the runs here (the ambiguity resolution is off).
     $VELACC,<week>,<tow>,<stat>,<ve>,<vn>,<vu>,<ae>,<an>,<au>,<vae>,<van>,<vau>,<aae>,<aan>,<aau>
         lines 249 to 265. With dynamics (and a mode of DGPS or above): the state x[3..5]
         (velocity, 4 decimals, m/s) and x[6..8] (acceleration, 5 decimals, m/s2) turned
@@ -2025,6 +2108,22 @@ the text of satno2id (Gnn, Rnn, Enn, Jnn, Cnn, Inn; src/rtkcmn.c lines 508 to 52
         (cycles2 or m2), 6 decimals. icbias: the inter-channel bias of the satellite
         (GLONASS), 5 decimals; 0.00000 in these runs. Order of the file: the epochs in
         time order.
+        Epochs of Q5 (run gps_age, relpos returned at line 2034, before udstate and
+        ddres). Checked on the 42 epochs and their 502 lines $SAT: vsat is 0 in every
+        line (relpos clears vsat at line 2003 and ddres did not run). The lines of the
+        first frequency (251): resp is the single point pseudorange residual of the
+        satellite (pntpos sets resp[0] at src/pntpos.c lines 703 and 710; it is not
+        0.0000 in any of the 251 lines) and resc is 0.0000 (line 703; all 251 lines).
+        The lines of the second frequency (251): resp and resc keep the values of the
+        last ddres of an earlier epoch, because the clearing at src/rtkpos.c lines 1235
+        to 1237 does not run: in each of the 251 lines the pair resp, resc is equal
+        to the pair of the same satellite and frequency in the last earlier epoch
+        with a Q other than 5, or is 0.0000, 0.0000 when that epoch has no such line;
+        209 of the 251 lines have a value other than 0.0000. The satellites are the
+        ones of the single point solution of the epoch (sat.vs of pntpos).
+        Epochs without a line (not enough double-differenced residual, no base
+        station observation data, a point pos error with dynamics off): no line of any
+        kind, see (p).
 
 (t) The trace extract rtk_<run>_trace.txt (filter A, B or C of section 14). Source of
     the level and the space after it: src/trace.c lines 69 to 71. The lines are in the
@@ -2032,7 +2131,11 @@ the text of satno2id (Gnn, Rnn, Enn, Jnn, Cnn, Inn; src/rtkcmn.c lines 508 to 52
     line (a) to the next line (a). The first line of the file is a line (a). The order
     inside the group is the order of the C calls of rtkpos (lines 2355 to 2454): (a);
     then (b) of the rover single point positioning ("point pos error", line 2375);
-    then, of relpos, the messages (b) of the base ("initial base station position
+    then, when the epoch has no base record, (b) "no base station observation data for
+    rtk" (line 2413) and nothing else: relpos does not run, so none of the following
+    lines is in the group (checked on the last epoch of rtk_gps_intp_trace.txt, whose
+    last three lines are (a), "point pos error" and this message); otherwise, of
+    relpos, the messages (b) of the base ("initial base station position
     error"), of the age ("age of differential error"), of the satellite selection ("no
     common satellite"), then in udstate the line (c) of udpos (line 521), then in
     udbias the messages (b) of the slip detectors in the order of the calls (doppler,
@@ -2062,8 +2165,8 @@ the text of satno2id (Gnn, Rnn, Enn, Jnn, Cnn, Inn; src/rtkcmn.c lines 508 to 52
       Written by errmsg (lines 366 to 380: the time text of rtk->sol.time cut to
       hh:mm:ss with 2 decimals, a colon and a blank, then the message). The time is the
       time of rtk->sol.time when the message is written: the observation time of the
-      epoch minus the receiver clock of the single point solution of the epoch (so it
-      can differ from the time of (a) by the clock bias and by the rounding to 2
+      epoch minus the receiver clock of the single point solution of the epoch
+      (src/pntpos.c line 441; so it can differ from the time of (a) by the clock bias and by the rounding to 2
       decimals); after a failed single point positioning it is the time that estpos
       set before the check (section 6, line kind (e)). The 16 templates of the runs
       (C line of the format; the fields are as the C format says: %d is a number, %s a
@@ -2073,18 +2176,55 @@ the text of satno2id (Gnn, Rnn, Enn, Jnn, Cnn, Inn; src/rtkcmn.c lines 508 to 52
         695   slip detected forward (sat=%2d rcv=%d F=%d LLI=%x)
         702   slip detected backward (sat=%2d rcv=%d F=%d LLI=%x)
         710   slip detected half-cyc (sat=%2d rcv=%d F=%d LLI=%x->%x)
-        747   slip detected GF jump (sat=%2d L1-L%d dGF=%.3f)      (dGF in m)
+        747   slip detected GF jump (sat=%2d L1-L%d dGF=%.3f)
         798   slip detected doppler (sat=%2d rcv=%d dL%d=%.3f off=%.3f tt=%.2f)
-        1378  outlier rejected (sat=%3d-%3d %s%d v=%.3f)    (%s is L or P; v in m)
-        1965  large residual (sat=%2d-%2d %s%d v=%6.3f sig=%.3f)  (%s is L, P or C)
+        1378  outlier rejected (sat=%3d-%3d %s%d v=%.3f)
+        1965  large residual (sat=%2d-%2d %s%d v=%6.3f sig=%.3f)
         2016  initial base station position error
-        2032  age of differential error (age=%.1f)                (age in s)
+        2032  age of differential error (age=%.1f)
         2039  no common satellite
         2080  rover initial position error
         2097  not enough double-differenced residual, n=%d
         2107  filter error (info=%d)
         2375  point pos error (%s)   (the messages of section 6, line kind (e))
         2413  no base station observation data for rtk
+      Fields, units and numbering (C lines printed from the reference commit):
+      - sat is the C satellite number; rcv is 1 for the rover and 2 for the base.
+      - The frequency number F (and dL, L<k>, and the digit after L or P) is not the
+        same in every message. Counted from 0: F= of line 668 (C passes f). Counted
+        from 1 (C prints f+1, frq+1 or freq+1): F= of lines 695, 702 and 710, dL of line
+        798, the digit after %s of lines 1378 and 1965. Line 747 prints L1-L<k+1>: the
+        first frequency is always L1 and the number after the second L is the second
+        frequency counted from 1 (k runs from 1 to nf-1 at line 737).
+      - 668: code is the observation code number before and after the change, each
+        followed by its name (code2obs, %2s). The message is not written when the old
+        code is CODE_NONE (line 666).
+      - 695: LLI is printed in hex: the LLI byte of the observation (obs[i].LLI[f]); it
+        is written when bit 1 (cycle slip) is set and the time step tt is not
+        negative (forward).
+      - 702 (backward, tt below 0): LLI is printed in hex and is the 2 bits that C
+        kept in ssat.slip from the last epoch for that receiver (lines 689 and 690:
+        bits 0 and 1 for the rover, bits 2 and 3 for the base).
+      - 710: the first LLI (hex) is the kept 2 bits as in 702 and the second (hex) is
+        the LLI byte of the observation (line 711); it is written when the half-cycle
+        bit differs between the two.
+      - 747: dGF is the old geometry-free phase minus the new one (gf0-gf1, line 748),
+        in m (gfobs, lines 395 to 398: L1*c/f1-L2*c/f2).
+      - 798: dL is the Doppler-phase difference of the satellite minus the mean of the
+        epoch (dopdif-mean_dop), off is that mean (mean_dop), both in cycles/s
+        (lines 775 to 777: (phase difference)/tt minus (-Doppler)); tt is the time
+        since the last phase of that receiver, satellite and frequency, in s.
+      - 1378: sat is the reference satellite and then the other one; %s is L (phase) or
+        P (code); v is the double-difference residual in m.
+      - 1965: v is the residual and sig is the square root of its variance R, both
+        in m; %s is L (phase), P (code) or C (the baseline constraint row of line
+        1432, which has sat1 and sat2 0 and frequency 0: it prints as "sat= 0- 0 C1",
+        lines 1960 to 1964). No stored extract has the type C (checked: 0 lines
+        "sat= 0- 0" in the 20 extracts).
+      - 2032: age is the age of line 2030, in s (the same value as the age of (p)), with
+        1 decimal.
+      - 2097: n is the number of double differences (nv).
+      - 2107: info is the return code of filter().
       The number of each message in each run is in section 14. The messages 668, 702,
       710, 2016, 2039, 2080 and 2107 are in none of the 20 stored extracts.
   (c) 2 reset rtk position due to large variance: var=<%.3f>
@@ -2092,10 +2232,25 @@ the text of satno2id (Gnn, Rnn, Enn, Jnn, Cnn, Inn; src/rtkcmn.c lines 508 to 52
       variances of the state, m2, 3 decimals.
   (d) 3 udbias : obs outage counter overflow (sat=<%3d> L<%d> n=<%d>)
       lines 851 and 852 (udbias). sat: the satellite number; L<k>: the frequency
-      (1 to nf); n: the outage counter of that satellite and frequency (the value is
-      maxout+1: the line is written when the counter is above pos2-aroutcnt, and the
-      state of the phase bias is set to 0). The time of the epoch is the one of the
-      line (a) above.
+      (1 to nf); n: the outage counter of that satellite and frequency after the
+      increment of this epoch (line 844, reset=++outc>maxout; the value printed is the
+      one of line 852). The line is written when the counter is above pos2-aroutcnt
+      (maxout) and the phase bias state of the satellite and frequency is not 0 (line
+      849); the state is then set to 0 and the counter to 0 (lines 850 and 853). So n
+      is maxout+1 or more. The counter is set to 0 only here and at line 2131 (the
+      satellite was valid in ddres). Count of the stored lines: 148 lines in all; in
+      every run the lines have n=maxout+1 (maxout is 20, and 2 in run gps_outage)
+      except 9 lines that have n=70: run multi_kin 2, multi_static 2, multi_dop 2,
+      multi_l3 3 (for example rtk_multi_kin_trace.txt lines 13199 and 13200). All 9
+      are of satellite 73 (Galileo E14), in the 70th epoch of the run (00:34:30), and
+      satellite 73 is in no "sat=" row and in no $SAT line of the four runs (checked:
+      0 lines). Why the counter reached 70 is explained here only so far: it counted
+      once in each of the 70 epochs because the satellite was never valid in ddres
+      (so line 2131 did not clear it), and the line is written at the first epoch in
+      which the bias state is not 0; that the state of E14 became not 0 only in the
+      69th epoch is not shown by the stored files (the rover file has E14 in all 120
+      epochs, the base file in 43 records of the epochs 9 to 100) and is not explained
+      here. The time of the epoch is the one of the line (a) above.
   (e) 3 sat=<%3d>-<%3d> <L|P><%d> v=<%13.3f> R=<%9.6f> <%9.6f> icb=<%9.3f> lock=<%5d> x=<%9.3f> P=<%.3f>
       lines 1418 to 1420 (only in filter B and C). One line for each double difference
       that passed the outlier test, in each pass. The first number is the reference
